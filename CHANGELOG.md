@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+**Changes**
+- **The index is about 60% smaller.** Measured on a fresh index, against v0.64.8: prism 35 → 14 MiB, django 366 → 147 MiB, grafana 915 → 383 MiB.
+  - Graph edges are stored with integer endpoints. Each endpoint name is kept once in a dictionary (`edge_nodes`); the edge table (`edges3`, `WITHOUT ROWID`) and its indexes hold integers. Text endpoints of about 70 bytes were repeated in the table, its unique key and the reverse index.
+  - Symbol bodies, docstrings and call-site lists are stored deflated when that is smaller. The stored text stays exact.
+  - Speed is unchanged on django: cold first query 0.91 s both, change-impact 3.0 s both. Bulk reads scan integers against an in-memory dictionary, and symbol fields are decoded across cores.
+- **An existing index rebuilds once** on first open (resolver version change). The old `graph_edges` table is converted, then dropped.
+- **An upgraded index is compacted when more than a quarter of it and 8 MB is free.** The floor was 64 MB, which left a small upgraded index at twice its size.
+- The post-write edge fingerprint is order-independent (a sum of per-edge hashes), so neither side sorts every edge.
+
 ## v0.64.8 - 2026-11-28
 
 **Fixes**
