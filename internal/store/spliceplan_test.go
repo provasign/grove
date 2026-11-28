@@ -19,9 +19,11 @@ func TestNativeEdgeRangeQueriesUseNodeIndexes(t *testing.T) {
 	defer st.Close()
 	ctx := context.Background()
 	plans := map[string]string{
-		sqlDeleteNativeFromFile:   "sqlite_autoindex_graph_edges_1",
-		sqlDeleteNativeFromFileID: "sqlite_autoindex_graph_edges_1",
-		sqlNativeEdgesInto:        "idx_gedge_to",
+		// Integer endpoints (IDX-02): edges by primary key / to_id index,
+		// the name range by the dictionary's name index.
+		sqlDeleteNativeFromFile:   "PRIMARY KEY (from_id=?)",
+		sqlDeleteNativeFromFileID: "PRIMARY KEY (from_id=?)",
+		sqlNativeEdgesInto:        "idx_e3_to",
 	}
 	for q, want := range plans {
 		rows, err := st.db.QueryContext(ctx, "EXPLAIN QUERY PLAN "+q, "a::", "a:;", "a::", "a:;")

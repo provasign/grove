@@ -36,11 +36,11 @@ func TestPurgeTestsEdgesRunsOnceAndDropsItsIndex(t *testing.T) {
 
 	// ...and the index the delta carry path actually reads must exist.
 	if err := st.db.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_gedge_source'`).Scan(&n); err != nil {
+		`SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_e3_source'`).Scan(&n); err != nil {
 		t.Fatal(err)
 	}
 	if n != 1 {
-		t.Error("idx_gedge_source missing — EdgesBySource falls back to a full-table scan")
+		t.Error("idx_e3_source missing — EdgesBySource falls back to a full-table scan")
 	}
 }
 
@@ -50,11 +50,19 @@ func TestPurgeTestsEdgesStillPurgesLegacyRows(t *testing.T) {
 	st := openStore(t)
 	ctx := context.Background()
 
-	// Simulate a legacy database: a persisted tests edge, marker cleared.
-	if _, err := st.db.ExecContext(ctx,
+	// Simulate a legacy database: a text-endpoint graph_edges table (v0.64.8
+	// and earlier) holding a persisted tests edge, marker cleared. Migrate
+	// must convert it to the integer layout and still purge the tests edge.
+	for _, q := range []string{
+		`CREATE TABLE graph_edges (from_node TEXT NOT NULL, to_node TEXT NOT NULL, edge_type TEXT NOT NULL,
+		 confidence REAL NOT NULL DEFAULT 1.0, source TEXT NOT NULL DEFAULT 'unknown', reason TEXT NOT NULL DEFAULT '',
+		 lines TEXT NOT NULL DEFAULT '', UNIQUE (from_node, edge_type, to_node))`,
 		`INSERT INTO graph_edges (from_node, to_node, edge_type, confidence, source, reason)
-		 VALUES ('a.go::A@s','b.go::B@s','tests',1.0,'heuristic','')`); err != nil {
-		t.Fatal(err)
+		 VALUES ('a.go::A@s','b.go::B@s','tests',1.0,'heuristic',''), ('a.go::A@s','b.go::B@s','calls',0.9,'native','r')`,
+	} {
+		if _, err := st.db.ExecContext(ctx, q); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if _, err := st.db.ExecContext(ctx, `DELETE FROM meta WHERE key = ?`, purgeTestsEdgesKey); err != nil {
 		t.Fatal(err)
@@ -70,5 +78,12 @@ func TestPurgeTestsEdgesStillPurgesLegacyRows(t *testing.T) {
 		if e.Type == core.EdgeType("tests") {
 			t.Fatalf("legacy tests edge survived the gated migration: %+v", e)
 		}
+	}
+	if len(edges) != 1 || edges[0].From != "a.go::A@s" || edges[0].To != "b.go::B@s" || edges[0].Confidence != 0.9 || edges[0].Reason != "r" {
+		t.Fatalf("calls edge not carried into the integer layout: %+v", edges)
+	}
+	var n int
+	if err := st.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='graph_edges'`).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("graph_edges table left behind (n=%d, %v)", n, err)
 	}
 }

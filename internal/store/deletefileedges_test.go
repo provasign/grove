@@ -13,8 +13,12 @@ import (
 func seedEdges(t *testing.T, st *Store, edges [][2]string) {
 	t.Helper()
 	for _, e := range edges {
+		if _, err := st.db.Exec(`INSERT OR IGNORE INTO edge_nodes (name) VALUES (?), (?)`, e[0], e[1]); err != nil {
+			t.Fatalf("seed nodes %v: %v", e, err)
+		}
 		if _, err := st.db.Exec(
-			`INSERT INTO graph_edges (from_node, to_node, edge_type, confidence, source) VALUES (?, ?, 'calls', 1.0, 'astkit')`,
+			`INSERT INTO edges3 (from_id, to_id, edge_type, confidence, source) VALUES
+			 ((SELECT id FROM edge_nodes WHERE name = ?), (SELECT id FROM edge_nodes WHERE name = ?), 'calls', 1.0, 'astkit')`,
 			e[0], e[1],
 		); err != nil {
 			t.Fatalf("seed edge %v: %v", e, err)
@@ -24,7 +28,7 @@ func seedEdges(t *testing.T, st *Store, edges [][2]string) {
 
 func edgeNodes(t *testing.T, st *Store) []string {
 	t.Helper()
-	rows, err := st.db.Query(`SELECT from_node || ' -> ' || to_node FROM graph_edges ORDER BY from_node, edge_type, to_node`)
+	rows, err := st.db.Query(`SELECT from_node || ' -> ' || to_node FROM edges_v ORDER BY from_node, edge_type, to_node`)
 	if err != nil {
 		t.Fatalf("query edges: %v", err)
 	}
@@ -130,9 +134,11 @@ func TestDeleteFileEdgesUsesIndexes(t *testing.T) {
 		args      []any
 		wantIndex string
 	}{
-		{`DELETE FROM graph_edges WHERE from_node = ?`, []any{"file:x.go"}, "sqlite_autoindex_graph_edges_1"},
-		{`DELETE FROM graph_edges WHERE from_node >= ? AND from_node < ?`, []any{"x.go::", "x.go:;"}, "sqlite_autoindex_graph_edges_1"},
-		{`DELETE FROM graph_edges WHERE to_node >= ? AND to_node < ?`, []any{"x.go::", "x.go:;"}, "idx_gedge_to"},
+		// Integer endpoints (IDX-02): the name range is served by the
+		// dictionary's name index, the edges by the primary key / to_id index.
+		{`DELETE FROM edges3 WHERE from_id = (SELECT id FROM edge_nodes WHERE name = ?)`, []any{"file:x.go"}, "PRIMARY KEY (from_id=?)"},
+		{`DELETE FROM edges3 WHERE from_id IN (SELECT id FROM edge_nodes WHERE name >= ? AND name < ?)`, []any{"x.go::", "x.go:;"}, "PRIMARY KEY (from_id=?)"},
+		{`DELETE FROM edges3 WHERE to_id IN (SELECT id FROM edge_nodes WHERE name >= ? AND name < ?)`, []any{"x.go::", "x.go:;"}, "idx_e3_to"},
 	}
 	for _, p := range plans {
 		rows, err := st.db.Query("EXPLAIN QUERY PLAN "+p.sql, p.args...)

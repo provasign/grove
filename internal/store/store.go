@@ -9,11 +9,14 @@ import (
 	"fmt"
 	"hash"
 	"math"
+	"math/bits"
 	"os"
 	"path/filepath"
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -209,7 +212,7 @@ func (s *Store) ExternalContracts(ctx context.Context, ifaces []string) ([]Exter
 	}
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT e.lines, y.file_path, y.qualified_name, y.span_start
-		FROM graph_edges e JOIN symbols y ON y.id = e.from_node
+		FROM edges_v e JOIN symbols y ON y.id = e.from_node
 		WHERE e.edge_type = 'external-contract' AND (`+strings.Join(conds, " OR ")+`)
 		ORDER BY y.file_path, y.span_start`, args...)
 	if err != nil {
@@ -230,7 +233,7 @@ func (s *Store) ExternalContracts(ctx context.Context, ifaces []string) ([]Exter
 // AllExternalRefRecords returns every external-reference record.
 func (s *Store) AllExternalRefRecords(ctx context.Context) ([]core.Edge, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT from_node, lines FROM graph_edges WHERE edge_type = 'external-ref' ORDER BY from_node`)
+		`SELECT from_node, lines FROM edges_v WHERE edge_type = 'external-ref' ORDER BY from_node`)
 	if err != nil {
 		return nil, err
 	}
@@ -271,7 +274,7 @@ func (s *Store) ExternalRefRecords(ctx context.Context, keys []string) ([]core.E
 	// partial index idx_gedge_extref only when the query repeats its
 	// predicate verbatim.
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT from_node, lines FROM graph_edges WHERE edge_type = 'external-ref' AND (`+strings.Join(conds, " OR ")+`) ORDER BY from_node`, args...)
+		`SELECT from_node, lines FROM edges_v WHERE edge_type = 'external-ref' AND (`+strings.Join(conds, " OR ")+`) ORDER BY from_node`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -346,6 +349,9 @@ func (s *Store) runAlterMigrations(ctx context.Context) error {
 			}
 		}
 	}
+	if err := s.migrateTextEdges(ctx); err != nil {
+		return err
+	}
 	if err := s.migrateLegacyEdges(ctx); err != nil {
 		return err
 	}
@@ -362,7 +368,7 @@ func (s *Store) runAlterMigrations(ctx context.Context) error {
 	if done, err := s.migrationDone(ctx, purgeTestsEdgesKey); err != nil {
 		return err
 	} else if !done {
-		if _, err := s.db.ExecContext(ctx, `DELETE FROM graph_edges WHERE edge_type = 'tests'`); err != nil {
+		if _, err := s.db.ExecContext(ctx, `DELETE FROM edges3 WHERE edge_type = 'tests'`); err != nil {
 			return fmt.Errorf("migration (purge tests edges): %w", err)
 		}
 		if err := s.markMigrationDone(ctx, purgeTestsEdgesKey); err != nil {
@@ -405,10 +411,7 @@ func (s *Store) migrateLegacyEdges(ctx context.Context) error {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.ExecContext(ctx, `
-		INSERT OR IGNORE INTO graph_edges (from_node, to_node, edge_type, confidence, source, reason, lines)
-		SELECT from_node, to_node, edge_type, confidence, COALESCE(source, 'unknown'), COALESCE(reason, ''), COALESCE(lines, '')
-		FROM edges`); err != nil {
+	if err := copyTextEdges(ctx, tx, "edges"); err != nil {
 		return fmt.Errorf("migration (copy edges): %w", err)
 	}
 	if _, err := tx.ExecContext(ctx, `DROP TABLE edges`); err != nil {
@@ -431,6 +434,117 @@ func (s *Store) migrateLegacyEdges(ctx context.Context) error {
 	// later instead.
 	_, _ = s.db.ExecContext(ctx, `VACUUM`)
 	return nil
+}
+
+// migrateTextEdges moves a graph_edges table (text endpoints, v0.64.8 and
+// earlier) into edge_nodes/edges3, then drops it. Every column is copied, so
+// the edge set is unchanged and no re-extract is needed.
+func (s *Store) migrateTextEdges(ctx context.Context) error {
+	var n int
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'graph_edges'`).Scan(&n); err != nil || n == 0 {
+		return err
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := copyTextEdges(ctx, tx, "graph_edges"); err != nil {
+		return fmt.Errorf("migration (integer edges): %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `DROP TABLE graph_edges`); err != nil {
+		return fmt.Errorf("migration (drop graph_edges): %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	_, _ = s.db.ExecContext(ctx, `VACUUM`) // best effort, as migrateLegacyEdges
+	return nil
+}
+
+// copyTextEdges copies a text-endpoint edge table (from_node, to_node,
+// edge_type, ...) into the integer layout.
+func copyTextEdges(ctx context.Context, tx *sql.Tx, table string) error {
+	for _, q := range []string{
+		`INSERT OR IGNORE INTO edge_nodes (name) SELECT from_node FROM ` + table + ` UNION SELECT to_node FROM ` + table,
+		`INSERT OR IGNORE INTO edges3 (from_id, edge_type, to_id, confidence, source, reason, lines)
+		 SELECT f.id, e.edge_type, t.id, e.confidence, COALESCE(e.source, 'unknown'), COALESCE(e.reason, ''), COALESCE(e.lines, '')
+		 FROM ` + table + ` e JOIN edge_nodes f ON f.name = e.from_node JOIN edge_nodes t ON t.name = e.to_node`,
+	} {
+		if _, err := tx.ExecContext(ctx, q); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// edgeNames loads the endpoint dictionary, indexed by id. Bulk edge reads
+// scan edges3 as integers and look names up here: joining edge_nodes twice
+// per row in SQL made django's first query 42% slower (IDX-02 measurement).
+func (s *Store) edgeNames(ctx context.Context) ([]string, error) {
+	var maxID int64
+	if err := s.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(id), 0) FROM edge_nodes`).Scan(&maxID); err != nil {
+		return nil, err
+	}
+	names := make([]string, maxID+1)
+	rows, err := s.db.QueryContext(ctx, `SELECT id, name FROM edge_nodes`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		var name string
+		if err := rows.Scan(&id, &name); err != nil {
+			return nil, err
+		}
+		if id >= 0 && id < int64(len(names)) {
+			names[id] = name
+		}
+	}
+	return names, rows.Err()
+}
+
+// scanEdges streams edges3 rows (optionally filtered by where, written
+// against edges3's columns) with endpoint names from the dictionary.
+func (s *Store) scanEdges(ctx context.Context, where string, visit func(core.Edge), args ...any) error {
+	names, err := s.edgeNames(ctx)
+	if err != nil {
+		return err
+	}
+	name := func(id int64) string {
+		if id >= 0 && id < int64(len(names)) {
+			return names[id]
+		}
+		return ""
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT from_id, to_id, edge_type, confidence, source, reason, lines FROM edges3 `+where, args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var from, to int64
+		var e core.Edge
+		var typ, source, reason string
+		if err := rows.Scan(&from, &to, &typ, &e.Confidence, &source, &reason, &e.Lines); err != nil {
+			return err
+		}
+		e.From, e.To = name(from), name(to)
+		e.Type, e.Source, e.Reason = core.EdgeType(typ), core.EvidenceSource(source), core.EdgeReason(reason)
+		visit(e)
+	}
+	return rows.Err()
+}
+
+// gcEdgeNodes deletes endpoint names no edge uses any more.
+func gcEdgeNodes(ctx context.Context, q interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}) error {
+	_, err := q.ExecContext(ctx, `DELETE FROM edge_nodes WHERE NOT EXISTS (SELECT 1 FROM edges3 WHERE from_id = edge_nodes.id)
+		AND NOT EXISTS (SELECT 1 FROM edges3 WHERE to_id = edge_nodes.id)`)
+	return err
 }
 
 // purgeTestsEdgesKey marks the one-shot removal of persisted heuristic
@@ -731,10 +845,10 @@ func execInsertSymbolWith(ctx context.Context, stmt *sql.Stmt, symbol *core.Symb
 	}
 	_, err = stmt.ExecContext(ctx,
 		symbol.ID, symbol.FilePath, symbol.BlobSHA, symbol.Language, string(symbol.Kind),
-		symbol.Name, symbol.QualifiedName, symbol.Signature, symbol.Docstring,
+		symbol.Name, symbol.QualifiedName, symbol.Signature, encodeField(symbol.Docstring),
 		symbol.Span.Start, symbol.Span.End, string(imports), exports,
-		symbol.RawText, symbol.ParentSymbol, symbol.TokenEstimate,
-		string(modifiers), string(typeParams), string(annotations), string(callSites), string(attrSites))
+		encodeField(symbol.RawText), symbol.ParentSymbol, symbol.TokenEstimate,
+		string(modifiers), string(typeParams), string(annotations), encodeField(string(callSites)), encodeField(string(attrSites)))
 	return err
 }
 
@@ -752,22 +866,9 @@ func (s *Store) ReplaceEdges(ctx context.Context, edges []core.Edge) error {
 		lines      string
 	}
 	stored := map[edgeKey]edgeMeta{}
-	rows, err := s.db.QueryContext(ctx, `SELECT from_node, edge_type, to_node, confidence, source, COALESCE(reason, ''), COALESCE(lines, '') FROM graph_edges`)
-	if err != nil {
-		return err
-	}
-	for rows.Next() {
-		var k edgeKey
-		var source, reason, lines string
-		var conf float64
-		if err := rows.Scan(&k.from, &k.typ, &k.to, &conf, &source, &reason, &lines); err != nil {
-			rows.Close()
-			return err
-		}
-		stored[k] = edgeMeta{confidence: conf, source: source, reason: reason, lines: lines}
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
+	if err := s.scanEdges(ctx, "", func(e core.Edge) {
+		stored[edgeKey{from: e.From, typ: string(e.Type), to: e.To}] = edgeMeta{confidence: e.Confidence, source: string(e.Source), reason: string(e.Reason), lines: e.Lines}
+	}); err != nil {
 		return err
 	}
 
@@ -814,8 +915,8 @@ func (s *Store) ReplaceEdges(ctx context.Context, edges []core.Edge) error {
 		for _, p := range []string{
 			`PRAGMA cache_size=-262144`, // 256MB
 			`PRAGMA wal_autocheckpoint=0`,
-			`DROP INDEX IF EXISTS idx_gedge_to`,
-			`DROP INDEX IF EXISTS idx_gedge_source`,
+			`DROP INDEX IF EXISTS idx_e3_to`,
+			`DROP INDEX IF EXISTS idx_e3_source`,
 		} {
 			if _, err := s.db.ExecContext(ctx, p); err != nil {
 				return err
@@ -831,7 +932,7 @@ func (s *Store) ReplaceEdges(ctx context.Context, edges []core.Edge) error {
 	defer func() { _ = tx.Rollback() }()
 
 	if len(deletes) > 0 {
-		del, err := tx.PrepareContext(ctx, `DELETE FROM graph_edges WHERE from_node = ? AND edge_type = ? AND to_node = ?`)
+		del, err := tx.PrepareContext(ctx, `DELETE FROM edges3 WHERE from_id = (SELECT id FROM edge_nodes WHERE name = ?) AND edge_type = ? AND to_id = (SELECT id FROM edge_nodes WHERE name = ?)`)
 		if err != nil {
 			return err
 		}
@@ -853,12 +954,18 @@ func (s *Store) ReplaceEdges(ctx context.Context, edges []core.Edge) error {
 		return err
 	}
 	tick("commit")
+	if len(deletes) > 0 {
+		if err := gcEdgeNodes(ctx, s.db); err != nil {
+			return err
+		}
+		tick("gc-nodes")
+	}
 	if bulk {
 		// Rebuild what the bulk path dropped, restore steady-state pragmas,
 		// and truncate the WAL the disabled autocheckpoint let grow.
 		for _, p := range []string{
-			`CREATE INDEX IF NOT EXISTS idx_gedge_to     ON graph_edges(to_node)`,
-			`CREATE INDEX IF NOT EXISTS idx_gedge_source ON graph_edges(source)`,
+			`CREATE INDEX IF NOT EXISTS idx_e3_to     ON edges3(to_id)`,
+			`CREATE INDEX IF NOT EXISTS idx_e3_source ON edges3(source)`,
 			`PRAGMA wal_autocheckpoint=1000`,
 			`PRAGMA wal_checkpoint(TRUNCATE)`,
 			`PRAGMA cache_size=-2000`,
@@ -888,26 +995,75 @@ func edgeKeyLess(a, b *core.Edge) bool {
 }
 
 // upsertEdges writes edges in multi-row statements; an existing (from, type,
-// to) row takes the incoming metadata.
+// to) row takes the incoming metadata. Endpoint names are registered in
+// edge_nodes first, then each row resolves its ids through the name index.
 func upsertEdges(ctx context.Context, tx *sql.Tx, edges []core.Edge) error {
-	const insertChunk = 342 // 7 columns × 342 = 2394 parameters per statement
-	for start := 0; start < len(edges); start += insertChunk {
-		end := start + insertChunk
-		if end > len(edges) {
-			end = len(edges)
+	const nodeChunk = 900
+	names := make([]string, 0, 2*len(edges))
+	seen := make(map[string]bool, 2*len(edges))
+	for _, e := range edges {
+		for _, n := range [2]string{e.From, e.To} {
+			if !seen[n] {
+				seen[n] = true
+				names = append(names, n)
+			}
 		}
+	}
+	sort.Strings(names) // append-like inserts into the name index
+	for start := 0; start < len(names); start += nodeChunk {
+		end := min(start+nodeChunk, len(names))
+		part := names[start:end]
+		args := make([]any, len(part))
+		for i, n := range part {
+			args[i] = n
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO edge_nodes (name) VALUES `+
+			strings.TrimSuffix(strings.Repeat("(?),", len(part)), ","), args...); err != nil {
+			return err
+		}
+	}
+	ids := make(map[string]int64, len(names))
+	for start := 0; start < len(names); start += nodeChunk {
+		end := min(start+nodeChunk, len(names))
+		part := names[start:end]
+		args := make([]any, len(part))
+		for i, n := range part {
+			args[i] = n
+		}
+		rows, err := tx.QueryContext(ctx, `SELECT id, name FROM edge_nodes WHERE name IN (`+
+			strings.TrimSuffix(strings.Repeat("?,", len(part)), ",")+`)`, args...)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var id int64
+			var n string
+			if err := rows.Scan(&id, &n); err != nil {
+				rows.Close()
+				return err
+			}
+			ids[n] = id
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+	}
+	const insertChunk = 342 // 7 parameters × 342 = 2394 per statement
+	for start := 0; start < len(edges); start += insertChunk {
+		end := min(start+insertChunk, len(edges))
 		chunk := edges[start:end]
 		var sb strings.Builder
-		sb.WriteString(`INSERT INTO graph_edges (from_node, to_node, edge_type, confidence, source, reason, lines) VALUES `)
+		sb.WriteString(`INSERT INTO edges3 (from_id, to_id, edge_type, confidence, source, reason, lines) VALUES `)
 		args := make([]any, 0, len(chunk)*7)
 		for i, edge := range chunk {
 			if i > 0 {
 				sb.WriteString(",")
 			}
 			sb.WriteString("(?,?,?,?,?,?,?)")
-			args = append(args, edge.From, edge.To, string(edge.Type), edge.Confidence, string(edge.Source), string(edge.Reason), edge.Lines)
+			args = append(args, ids[edge.From], ids[edge.To], string(edge.Type), edge.Confidence, string(edge.Source), string(edge.Reason), edge.Lines)
 		}
-		sb.WriteString(` ON CONFLICT(from_node, edge_type, to_node) DO UPDATE SET confidence = excluded.confidence, source = excluded.source, reason = excluded.reason, lines = excluded.lines`)
+		sb.WriteString(` ON CONFLICT(from_id, edge_type, to_id) DO UPDATE SET confidence = excluded.confidence, source = excluded.source, reason = excluded.reason, lines = excluded.lines`)
 		if _, err := tx.ExecContext(ctx, sb.String(), args...); err != nil {
 			return err
 		}
@@ -971,6 +1127,9 @@ func (s *Store) DeleteFilesNotIn(ctx context.Context, current map[string]bool) (
 			return 0, err
 		}
 	}
+	if err := gcEdgeNodes(ctx, tx); err != nil {
+		return 0, err
+	}
 	if err := tx.Commit(); err != nil {
 		return 0, err
 	}
@@ -1007,12 +1166,12 @@ func (s *Store) SymbolKeysForFile(ctx context.Context, filePath string) ([]core.
 // the source index and scanned every native edge once per file (guava: 172k
 // rows x 216 files x 2 per edit, 25s). spliceplan_test pins the plans.
 const (
-	sqlDeleteNativeFromFile   = `DELETE FROM graph_edges WHERE from_node >= ? AND from_node < ? AND +source = 'native'`
-	sqlDeleteNativeFromFileID = `DELETE FROM graph_edges WHERE from_node = ? AND +source = 'native'`
-	sqlNativeEdgesInto        = `SELECT from_node, to_node, edge_type, confidence, source, COALESCE(reason, ''), COALESCE(lines, '')
-		FROM graph_edges
-		WHERE to_node >= ? AND to_node < ? AND +source = 'native'
-		  AND NOT (from_node >= ? AND from_node < ?)`
+	sqlDeleteNativeFromFile   = `DELETE FROM edges3 WHERE from_id IN (SELECT id FROM edge_nodes WHERE name >= ? AND name < ?) AND +source = 'native'`
+	sqlDeleteNativeFromFileID = `DELETE FROM edges3 WHERE from_id = (SELECT id FROM edge_nodes WHERE name = ?) AND +source = 'native'`
+	sqlNativeEdgesInto        = `SELECT f.name, t.name, e.edge_type, e.confidence, e.source, COALESCE(e.reason, ''), COALESCE(e.lines, '')
+		FROM edge_nodes t JOIN edges3 e ON e.to_id = t.id JOIN edge_nodes f ON f.id = e.from_id
+		WHERE t.name >= ? AND t.name < ? AND +e.source = 'native'
+		  AND NOT (f.name >= ? AND f.name < ?)`
 )
 
 // NativeEdgesInto returns the stored compiler (native) edges pointing into
@@ -1058,7 +1217,7 @@ func (s *Store) AllSymbols(ctx context.Context) ([]core.SymbolRecord, error) {
 // EdgeCountBySource returns the number of stored edges with the given
 // evidence source.
 func (s *Store) EdgeCountBySource(ctx context.Context, source string) int {
-	return s.countRows(ctx, `SELECT COUNT(*) FROM graph_edges WHERE source = ?`, source)
+	return s.countRows(ctx, `SELECT COUNT(*) FROM edges3 WHERE source = ?`, source)
 }
 
 // SymbolCount returns COUNT(*) of the symbols table.
@@ -1123,36 +1282,66 @@ func (s *Store) querySymbols(ctx context.Context, capHint int, tail string, args
 
 	symbols := make([]core.SymbolRecord, 0, capHint)
 	var fromFile []int // symbols whose imports live on the file row
+	// The JSON lists and the stored (possibly deflated) text fields are kept
+	// raw while scanning and decoded afterwards across cores: decoding every
+	// compressed body on one goroutine made django's first query 38% slower
+	// than v0.64.8 (IDX-03 measurement); decoded in parallel it is not.
+	type rawSym struct{ imports, modifiers, typeParams, annotations, callSites, attrSites string }
+	raws := make([]rawSym, 0, capHint)
 	for rows.Next() {
 		var symbol core.SymbolRecord
-		var kind, importsJSON, modifiersJSON, typeParamsJSON, annotationsJSON, callSitesJSON, attrSitesJSON string
+		var kind string
+		var r rawSym
 		var exports int
 		if err := rows.Scan(
 			&symbol.ID, &symbol.FilePath, &symbol.BlobSHA, &symbol.Language,
 			&kind, &symbol.Name, &symbol.QualifiedName, &symbol.Signature,
 			&symbol.Docstring, &symbol.Span.Start, &symbol.Span.End,
-			&importsJSON, &exports, &symbol.RawText, &symbol.ParentSymbol,
+			&r.imports, &exports, &symbol.RawText, &symbol.ParentSymbol,
 			&symbol.TokenEstimate,
-			&modifiersJSON, &typeParamsJSON, &annotationsJSON, &callSitesJSON,
-			&attrSitesJSON,
+			&r.modifiers, &r.typeParams, &r.annotations, &r.callSites,
+			&r.attrSites,
 		); err != nil {
 			return nil, err
 		}
-		if importsJSON == fileImportsMarker {
+		if r.imports == fileImportsMarker {
 			fromFile = append(fromFile, len(symbols))
-		} else {
-			_ = json.Unmarshal([]byte(importsJSON), &symbol.Imports)
 		}
-		_ = json.Unmarshal([]byte(modifiersJSON), &symbol.Modifiers)
-		_ = json.Unmarshal([]byte(typeParamsJSON), &symbol.TypeParameters)
-		_ = json.Unmarshal([]byte(annotationsJSON), &symbol.Annotations)
-		_ = json.Unmarshal([]byte(callSitesJSON), &symbol.CallSites)
-		_ = json.Unmarshal([]byte(attrSitesJSON), &symbol.AttrSites)
 		symbol.Kind = core.SymbolKind(kind)
 		symbol.Exports = exports == 1
 		symbols = append(symbols, symbol)
+		raws = append(raws, r)
 	}
 	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if err := decodeSymbolsParallel(symbols, len(symbols), func(i int) error {
+		sym, r := &symbols[i], &raws[i]
+		if r.imports != fileImportsMarker {
+			_ = json.Unmarshal([]byte(r.imports), &sym.Imports)
+		}
+		_ = json.Unmarshal([]byte(r.modifiers), &sym.Modifiers)
+		_ = json.Unmarshal([]byte(r.typeParams), &sym.TypeParameters)
+		_ = json.Unmarshal([]byte(r.annotations), &sym.Annotations)
+		var err error
+		if sym.Docstring, err = decodeField(sym.Docstring); err != nil {
+			return fmt.Errorf("symbol %s docstring: %w", sym.ID, err)
+		}
+		if sym.RawText, err = decodeField(sym.RawText); err != nil {
+			return fmt.Errorf("symbol %s raw_text: %w", sym.ID, err)
+		}
+		calls, err := decodeField(r.callSites)
+		if err != nil {
+			return fmt.Errorf("symbol %s call_sites: %w", sym.ID, err)
+		}
+		attrs, err := decodeField(r.attrSites)
+		if err != nil {
+			return fmt.Errorf("symbol %s attr_sites: %w", sym.ID, err)
+		}
+		_ = json.Unmarshal([]byte(calls), &sym.CallSites)
+		_ = json.Unmarshal([]byte(attrs), &sym.AttrSites)
+		return nil
+	}); err != nil {
 		return nil, err
 	}
 	if len(fromFile) > 0 {
@@ -1161,6 +1350,44 @@ func (s *Store) querySymbols(ctx context.Context, capHint int, tail string, args
 		}
 	}
 	return symbols, nil
+}
+
+// decodeSymbolsParallel runs decode(i) for i in [0, n) on GOMAXPROCS
+// goroutines and returns the first error.
+func decodeSymbolsParallel(_ []core.SymbolRecord, n int, decode func(int) error) error {
+	workers := min(runtime.GOMAXPROCS(0), max(1, n/256))
+	if workers <= 1 {
+		for i := 0; i < n; i++ {
+			if err := decode(i); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	var next atomic.Int64
+	errs := make(chan error, workers)
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				start := int(next.Add(512)) - 512
+				if start >= n {
+					return
+				}
+				for i := start; i < min(start+512, n); i++ {
+					if err := decode(i); err != nil {
+						errs <- err
+						return
+					}
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	return <-errs
 }
 
 // fillFileImports sets Imports on symbols[idx...] from their files'
@@ -1220,32 +1447,13 @@ func (s *Store) fillFileImports(ctx context.Context, symbols []core.SymbolRecord
 }
 
 func (s *Store) AllEdges(ctx context.Context) ([]core.Edge, error) {
-	nEdges := s.countRows(ctx, `SELECT COUNT(*) FROM graph_edges`) // before the cursor: see AllSymbols
+	nEdges := s.countRows(ctx, `SELECT COUNT(*) FROM edges3`) // before the cursor: see AllSymbols
 	// No ORDER BY: SQLite answered it with an index scan plus a temp B-tree
 	// sort, the bulk of a session's first-query hydration. A table scan
 	// sorted in Go yields the same order (the key is unique and BINARY
 	// collation compares bytes like Go strings).
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT from_node, to_node, edge_type, confidence, COALESCE(source, 'unknown'), COALESCE(reason, ''), COALESCE(lines, '')
-		FROM graph_edges
-	`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
 	edges := make([]core.Edge, 0, nEdges)
-	for rows.Next() {
-		var edge core.Edge
-		var typ, source, reason string
-		if err := rows.Scan(&edge.From, &edge.To, &typ, &edge.Confidence, &source, &reason, &edge.Lines); err != nil {
-			return nil, err
-		}
-		edge.Type = core.EdgeType(typ)
-		edge.Source = core.EvidenceSource(source)
-		edge.Reason = core.EdgeReason(reason)
-		edges = append(edges, edge)
-	}
-	if err := rows.Err(); err != nil {
+	if err := s.scanEdges(ctx, "", func(e core.Edge) { edges = append(edges, e) }); err != nil {
 		return nil, err
 	}
 	sort.Slice(edges, func(i, j int) bool { return edgeKeyLess(&edges[i], &edges[j]) })
@@ -1293,7 +1501,7 @@ func (s *Store) SpliceEdges(ctx context.Context, deleteOwners []string, nativeFi
 		for i, id := range part {
 			args[i] = id
 		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM graph_edges WHERE from_node IN (`+ph+`)`, args...); err != nil {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM edges3 WHERE from_id IN (SELECT id FROM edge_nodes WHERE name IN (`+ph+`))`, args...); err != nil {
 			return err
 		}
 	}
@@ -1367,66 +1575,58 @@ func (s *Store) countRows(ctx context.Context, query string, args ...any) int {
 // invariant check.
 func (s *Store) EdgeCount(ctx context.Context) (int, error) {
 	var n int
-	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM graph_edges`).Scan(&n)
+	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM edges3`).Scan(&n)
 	return n, err
 }
 
 // FingerprintEdges returns a deterministic fingerprint of an in-memory edge
 // set. The input is copied before sorting so callers retain their graph order.
 func FingerprintEdges(edges []core.Edge) EdgeFingerprint {
-	ordered := append([]core.Edge(nil), edges...)
-	sort.Slice(ordered, func(i, j int) bool {
-		if ordered[i].From != ordered[j].From {
-			return ordered[i].From < ordered[j].From
-		}
-		if ordered[i].Type != ordered[j].Type {
-			return ordered[i].Type < ordered[j].Type
-		}
-		return ordered[i].To < ordered[j].To
-	})
-
-	h := sha256.New()
-	for _, edge := range ordered {
-		writeEdgeFingerprint(h, edge)
+	var sum fingerprintSum
+	for _, edge := range edges {
+		sum.add(edge)
 	}
-	var digest [sha256.Size]byte
-	copy(digest[:], h.Sum(nil))
-	return EdgeFingerprint{Count: len(ordered), Digest: digest}
+	return EdgeFingerprint{Count: len(edges), Digest: sum.digest()}
 }
 
 // EdgeFingerprint returns the fingerprint of the persisted edge set without
-// materializing every row. The query order matches FingerprintEdges.
+// materializing every row. The digest is the sum of per-edge hashes (mod
+// 2^256), so it does not depend on row order: the integer-endpoint layout
+// has no index ordered by endpoint names, and sorting every edge to stream
+// them in name order would cost more than the check.
 func (s *Store) EdgeFingerprint(ctx context.Context) (EdgeFingerprint, error) {
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT from_node, to_node, edge_type, confidence, COALESCE(source, 'unknown'), COALESCE(reason, ''), COALESCE(lines, '')
-		FROM graph_edges
-		ORDER BY from_node, edge_type, to_node
-	`)
-	if err != nil {
-		return EdgeFingerprint{}, err
-	}
-	defer rows.Close()
-
-	h := sha256.New()
+	var sum fingerprintSum
 	count := 0
-	for rows.Next() {
-		var edge core.Edge
-		var typ, source, reason string
-		if err := rows.Scan(&edge.From, &edge.To, &typ, &edge.Confidence, &source, &reason, &edge.Lines); err != nil {
-			return EdgeFingerprint{}, err
-		}
-		edge.Type = core.EdgeType(typ)
-		edge.Source = core.EvidenceSource(source)
-		edge.Reason = core.EdgeReason(reason)
-		writeEdgeFingerprint(h, edge)
-		count++
-	}
-	if err := rows.Err(); err != nil {
+	if err := s.scanEdges(ctx, "", func(e core.Edge) { sum.add(e); count++ }); err != nil {
 		return EdgeFingerprint{}, err
 	}
-	var digest [sha256.Size]byte
-	copy(digest[:], h.Sum(nil))
-	return EdgeFingerprint{Count: count, Digest: digest}, nil
+	return EdgeFingerprint{Count: count, Digest: sum.digest()}, nil
+}
+
+// fingerprintSum adds per-edge SHA-256 digests as 256-bit integers.
+type fingerprintSum [4]uint64
+
+func (f *fingerprintSum) add(edge core.Edge) {
+	h := sha256.New()
+	writeEdgeFingerprint(h, edge)
+	var d [sha256.Size]byte
+	copy(d[:], h.Sum(nil))
+	var carry uint64
+	for i := 3; i >= 0; i-- {
+		w := binary.BigEndian.Uint64(d[i*8 : i*8+8])
+		var c1, c2 uint64
+		f[i], c1 = bits.Add64(f[i], w, 0)
+		f[i], c2 = bits.Add64(f[i], carry, 0)
+		carry = c1 + c2
+	}
+}
+
+func (f *fingerprintSum) digest() [sha256.Size]byte {
+	var d [sha256.Size]byte
+	for i := 0; i < 4; i++ {
+		binary.BigEndian.PutUint64(d[i*8:i*8+8], f[i])
+	}
+	return d
 }
 
 func writeEdgeFingerprint(h hash.Hash, edge core.Edge) {
@@ -1447,30 +1647,13 @@ func writeEdgeFingerprint(h hash.Hash, edge core.Edge) {
 // this avoids materializing millions of rows the caller would discard (the
 // delta carry path keeps only native edges — ~1/6 of the table).
 func (s *Store) EdgesBySource(ctx context.Context, source string) ([]core.Edge, error) {
-	nEdges := s.countRows(ctx, `SELECT COUNT(*) FROM graph_edges WHERE source = ?`, source) // before the cursor: see AllSymbols
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT from_node, to_node, edge_type, confidence, COALESCE(source, 'unknown'), COALESCE(reason, ''), COALESCE(lines, '')
-		FROM graph_edges
-		WHERE source = ?
-		ORDER BY from_node, edge_type, to_node
-	`, source)
-	if err != nil {
+	nEdges := s.countRows(ctx, `SELECT COUNT(*) FROM edges3 WHERE source = ?`, source) // before the cursor: see AllSymbols
+	edges := make([]core.Edge, 0, nEdges)
+	if err := s.scanEdges(ctx, "WHERE source = ?", func(e core.Edge) { edges = append(edges, e) }, source); err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	edges := make([]core.Edge, 0, nEdges)
-	for rows.Next() {
-		var edge core.Edge
-		var typ, src, reason string
-		if err := rows.Scan(&edge.From, &edge.To, &typ, &edge.Confidence, &src, &reason, &edge.Lines); err != nil {
-			return nil, err
-		}
-		edge.Type = core.EdgeType(typ)
-		edge.Source = core.EvidenceSource(src)
-		edge.Reason = core.EdgeReason(reason)
-		edges = append(edges, edge)
-	}
-	return edges, rows.Err()
+	sort.Slice(edges, func(i, j int) bool { return edgeKeyLess(&edges[i], &edges[j]) })
+	return edges, nil
 }
 
 // Vacuum rebuilds the database file, returning the pages a re-index's
@@ -1504,7 +1687,7 @@ func (s *Store) Status(ctx context.Context) (core.Status, error) {
 	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM symbols`).Scan(&status.SymbolCount); err != nil {
 		return status, err
 	}
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM graph_edges`).Scan(&status.EdgeCount); err != nil {
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM edges3`).Scan(&status.EdgeCount); err != nil {
 		return status, err
 	}
 	// Run state the indexer records as it goes (see index.indexProgress):
@@ -1606,13 +1789,13 @@ func deleteFileEdges(ctx context.Context, tx *sql.Tx, filePath string) error {
 	fileNode := "file:" + filePath
 	lo := filePath + "::"
 	hi := filePath + ":;"
-	if _, err := tx.ExecContext(ctx, `DELETE FROM graph_edges WHERE from_node = ?`, fileNode); err != nil {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM edges3 WHERE from_id = (SELECT id FROM edge_nodes WHERE name = ?)`, fileNode); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM graph_edges WHERE from_node >= ? AND from_node < ?`, lo, hi); err != nil {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM edges3 WHERE from_id IN (SELECT id FROM edge_nodes WHERE name >= ? AND name < ?)`, lo, hi); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM graph_edges WHERE to_node >= ? AND to_node < ?`, lo, hi); err != nil {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM edges3 WHERE to_id IN (SELECT id FROM edge_nodes WHERE name >= ? AND name < ?)`, lo, hi); err != nil {
 		return err
 	}
 	return nil
@@ -1688,38 +1871,39 @@ CREATE INDEX IF NOT EXISTS idx_sym_lang      ON symbols(language);
 CREATE INDEX IF NOT EXISTS idx_sym_qualified ON symbols(qualified_name);
 CREATE INDEX IF NOT EXISTS idx_sym_parent    ON symbols(parent_symbol);
 
--- graph_edges (was: edges). An edge is identified by (from_node,
--- edge_type, to_node); the old TEXT id column was exactly
--- from||'::'||type||'::'||to (checked over 3.4M edges in 8 repos,
--- 2026-10-13), stored once in the row and again in its PRIMARY KEY index.
--- Dropping it took django's index 427MB -> 316MB. The unique index leads
--- with from_node, so it also serves every from_node lookup and range
--- (no separate idx_edge_from). The table was renamed so an older binary
--- never reads this layout as its own: it finds no "edges" table, creates
--- an empty one, and its stamp mismatch makes it rebuild.
-CREATE TABLE IF NOT EXISTS graph_edges (
-    from_node  TEXT NOT NULL,
-    to_node    TEXT NOT NULL,
+-- Edges are stored with integer endpoints (IDX-02, 2026-11-28). Each
+-- endpoint name ("path::Qualified@blob", "file:path", "npm:pkg#X") is kept
+-- once in edge_nodes; edges3 and its indexes hold integers. Text endpoints,
+-- about 70 bytes each, were repeated in the table, its unique key and the
+-- to_node index: most of a large index (grafana 895 -> ~550 MiB compacted).
+-- edges_v is the old row shape for reads. The tables are named so an older
+-- binary finds no graph_edges table, creates an empty one, and its resolver
+-- stamp mismatch makes it rebuild.
+CREATE TABLE IF NOT EXISTS edge_nodes (
+    id   INTEGER PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE
+);
+CREATE TABLE IF NOT EXISTS edges3 (
+    from_id    INTEGER NOT NULL,
     edge_type  TEXT NOT NULL,
+    to_id      INTEGER NOT NULL,
     confidence REAL NOT NULL DEFAULT 1.0,
     source     TEXT NOT NULL DEFAULT 'unknown',
     reason     TEXT NOT NULL DEFAULT '',
     lines      TEXT NOT NULL DEFAULT '',
-    UNIQUE (from_node, edge_type, to_node)
-);
-
-CREATE INDEX IF NOT EXISTS idx_gedge_to     ON graph_edges(to_node);
+    PRIMARY KEY (from_id, edge_type, to_id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_e3_to     ON edges3(to_id);
 -- edges(source): EdgesBySource('native') is the delta carry path's read, and
--- native rows are ~5% of the table (30k of 612k on guava) — without this it
--- scanned all 612k to return 30k. Measured 1.3-3.2s -> 0.8-1.0s, for a 0.9s
--- build. No index on edge_type: 7 distinct values over 600k rows, and its one
--- caller (the legacy tests-edge purge) now runs once per database.
-CREATE INDEX IF NOT EXISTS idx_gedge_source ON graph_edges(source);
+-- native rows are ~5% of the table. No index on edge_type: 7 distinct values.
+CREATE INDEX IF NOT EXISTS idx_e3_source ON edges3(source);
 -- External-reference records are a few percent of the edges and are read by
--- a second repository asking "who names this symbol". Without this the
--- question scans every edge: over a second on a 1.3M-edge index.
-CREATE INDEX IF NOT EXISTS idx_gedge_extref ON graph_edges(from_node) WHERE edge_type = 'external-ref';
-CREATE INDEX IF NOT EXISTS idx_gedge_extcontract ON graph_edges(from_node) WHERE edge_type = 'external-contract';
+-- a second repository asking "who names this symbol".
+CREATE INDEX IF NOT EXISTS idx_e3_extref ON edges3(from_id) WHERE edge_type = 'external-ref';
+CREATE INDEX IF NOT EXISTS idx_e3_extcontract ON edges3(from_id) WHERE edge_type = 'external-contract';
+CREATE VIEW IF NOT EXISTS edges_v AS
+    SELECT f.name AS from_node, t.name AS to_node, e.edge_type, e.confidence, e.source, e.reason, e.lines
+    FROM edges3 e JOIN edge_nodes f ON f.id = e.from_id JOIN edge_nodes t ON t.id = e.to_id;
 
 CREATE TABLE IF NOT EXISTS icr_locks (
     lock_key    TEXT PRIMARY KEY,
