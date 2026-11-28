@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.65.0 - 2026-11-28
 
 **Changes**
 - **The index is about 60% smaller.** Measured on a fresh index, against v0.64.8: prism 35 → 14 MiB, django 366 → 147 MiB, grafana 915 → 383 MiB.
