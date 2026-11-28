@@ -349,11 +349,14 @@ func (i *Indexer) IndexWithOptions(ctx context.Context, root string, opts Option
 	// SQLite keeps freed pages: after a full re-extract (an upgrade that
 	// changes the stored format) the file stays at its old size, mostly
 	// partly empty. Compact automatically when over a quarter of the file
-	// and over 64MB is free space (django upgrade 2026-10-13: 27% free,
-	// VACUUM 3.5s after a 22s rebuild, 593MB -> 420MB).
+	// and over 8MB is free space (django upgrade 2026-10-13: 27% free,
+	// VACUUM 3.5s after a 22s rebuild, 593MB -> 420MB). The floor was 64MB,
+	// which left an upgraded small index at twice its size for good (prism
+	// after the integer-edge format: 26MB, 14MB fresh, 2026-11-28); a VACUUM
+	// of a file that size takes well under a second.
 	autoVacuum := false
 	if err == nil && !opts.Vacuum {
-		if frac, size := i.store.FreeFraction(ctx); frac > 0.25 && frac*float64(size) > 64<<20 {
+		if frac, size := i.store.FreeFraction(ctx); frac > 0.25 && frac*float64(size) > 8<<20 {
 			autoVacuum = true
 		}
 	}
