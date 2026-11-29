@@ -5,6 +5,12 @@
 **Changes**
 - **The freshness check before each query is about four times faster on large repositories.** Every file was matched against every ignore rule, splitting the pattern and the path again per rule and calling `path.Match` per segment: 0.73 s of grafana's 1.3 s refresh. Patterns are now split and compiled once; literal names and `*x`, `x*`, `*x*` globs compare as plain strings; anything else still uses `path.Match`. grafana's incremental refresh 1.33 → 0.35 s, so a CLI call there is about 1 s faster. Matching results are unchanged (checked against the previous matcher over 3,000 random rule sets).
 
+**Fixes**
+- **SCIP export: names outside ASCII are escaped, and invalid UTF-8 is replaced.** SCIP's simple identifiers are ASCII letters, digits and `_+-$`; a name such as `名前` was written unescaped and its symbol did not parse. A file name or identifier with invalid UTF-8 made the whole index undecodable (protobuf strings must be UTF-8); such bytes are now written as U+FFFD. Both found by a new fuzz target.
+
+**Tests**
+- Fuzz targets for the symbol-field codec (round trip; corrupt stored values return an error), the ignore matcher (agrees with the previous matcher for any rule set and path), and the SCIP export (any names and paths pass the official SCIP grammar and type checks, `eval/cmd/scip-check`).
+
 ## v0.65.0 - 2026-11-28
 
 **Changes**
