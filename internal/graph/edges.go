@@ -1260,6 +1260,21 @@ func (idx *edgeIndex) importedFiles(fromFile string) map[string]struct{} {
 		}
 		visited := map[string]bool{}
 		queue := []string{ownRoot}
+		// Cargo links a package's library into its integration tests,
+		// benches and examples with no dependency line, and a library at
+		// the repository root (src/lib.rs) has no directory name to
+		// resolve `use <package>::*` by: tests/report.rs reached nothing in
+		// it (GAP-11, 2026-11-28).
+		switch baseOf(ownRoot) {
+		case "tests", "benches", "examples":
+			lib := "src"
+			if p := dirOf(ownRoot); p != "" {
+				lib = p + "/src"
+			}
+			if _, ok := idx.rustCrateFiles[lib]; ok {
+				queue = append(queue, lib)
+			}
+		}
 		for len(queue) > 0 {
 			root := queue[0]
 			queue = queue[1:]

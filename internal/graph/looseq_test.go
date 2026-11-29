@@ -189,3 +189,20 @@ func TestParseChangeImpactQuery(t *testing.T) {
 		}
 	}
 }
+
+// C++, Rust and PHP spell members Type::method; the query takes it and keeps
+// the parameter list's own spelling (GAP-11).
+func TestResolveLooseQuery_ColonColonIsADot(t *testing.T) {
+	g := looseFixture()
+	for q, want := range map[string]string{
+		"JSON::Render":              "JSON.Render",
+		"ns::JSON::Render":          "ns::JSON.Render",
+		"JSON::Render(std::string)": "JSON.Render(std::string)",
+		"Solo::only":                "Solo.only",
+	} {
+		got, err := g.resolveLooseQueryLocked(q)
+		if err != nil || got != want {
+			t.Errorf("%q: got %q, %v; want %q", q, got, err, want)
+		}
+	}
+}

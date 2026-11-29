@@ -346,6 +346,22 @@ func (g *CodeGraph) changeImpactScoped(query, file string) (*ChangeImpactResult,
 		}
 		sort.Strings(typeIDs)
 	}
+	// A Rust or PHP path owner ("crate::shapes::Shape") is not a C++
+	// qualified name: fall back to its simple name.
+	if len(typeIDs) == 0 && strings.Contains(typeName, "::") {
+		simple := typeName[strings.LastIndex(typeName, "::")+2:]
+		for _, id := range g.idsNamed(simple) {
+			switch g.symbols[id].Kind {
+			case core.KindClass, core.KindInterface, core.KindType, core.KindStruct, core.KindTrait, core.KindEnum:
+				if g.seedInFileLocked(id, methodName, file) {
+					typeIDs = append(typeIDs, id)
+				}
+			}
+		}
+		if len(typeIDs) > 0 {
+			typeName = simple
+		}
+	}
 	if len(typeIDs) == 0 && file != "" {
 		return nil, fmt.Errorf("change-impact: no type named %q declared in a file matching %q — drop file= to search every declaration", typeName, file)
 	}
@@ -1065,6 +1081,33 @@ func (g *CodeGraph) containedMethods(typeIDs []string, methodName string) []core
 				out = append(out, s)
 			}
 		}
+		out = g.outOfLineDefinitions(tid, methodName, seen, out)
+	}
+	return out
+}
+
+// outOfLineDefinitions adds a C/C++ type's member definitions written
+// outside the class body ("double Circle::area() const { ... }" in a .cpp
+// next to the class in its header). They carry ParentSymbol but no contains
+// edge, so the family listed only the header declarations and named the
+// definitions "code naming another area (not in this change)" (GAP-11,
+// 2026-11-28).
+func (g *CodeGraph) outOfLineDefinitions(tid, methodName string, seen map[string]bool, out []core.SymbolRecord) []core.SymbolRecord {
+	t, ok := g.symbols[tid]
+	if !ok || (t.Language != "cpp" && t.Language != "c") {
+		return out
+	}
+	for _, id := range g.idsNamed(methodName) {
+		s := g.symbols[id]
+		if seen[s.ID] || s.Language != t.Language || s.FilePath == t.FilePath ||
+			(s.ParentSymbol != t.Name && s.ParentSymbol != t.QualifiedName) {
+			continue
+		}
+		if s.Kind != core.KindMethod && s.Kind != core.KindFunction && s.Kind != core.KindConstructor {
+			continue
+		}
+		seen[s.ID] = true
+		out = append(out, s)
 	}
 	return out
 }
@@ -1110,6 +1153,16 @@ func (g *CodeGraph) resolveLooseQueryScopedLocked(query, file string) (string, e
 	head := q
 	if i := strings.IndexByte(head, '('); i >= 0 {
 		head = head[:i]
+	}
+	// C++, Rust and PHP spell a member Type::method; symbols are indexed
+	// with dots. lookup took the native spelling and change-impact did not
+	// ("no method or function named Shape::area", GAP-11, 2026-11-28). The
+	// parameter list keeps its own spelling (std::string).
+	// Only the member separator changes: a C++ owner keeps its namespace
+	// ("ns::Shape.area"), which the type lookup below resolves.
+	if i := strings.LastIndex(head, "::"); i > 0 && !strings.Contains(head[i+2:], ".") {
+		dotted := head[:i] + "." + head[i+2:]
+		q, head = dotted+q[len(head):], dotted
 	}
 	if dot := strings.LastIndexByte(head, '.'); dot > 0 && dot < len(head)-1 {
 		if !looksLikeFileRef(head) {
@@ -1848,7 +1901,9 @@ func (g *CodeGraph) seedInFileLocked(id, methodName, file string) bool {
 	if file == "" || strings.Contains(g.symbols[id].FilePath, file) {
 		return true
 	}
-	if g.symbols[id].Language != "go" {
+	// Go methods and C/C++ out-of-line definitions live outside the type's
+	// file: the type is in scope when the file holds its member.
+	if lang := g.symbols[id].Language; lang != "go" && lang != "cpp" && lang != "c" {
 		return false
 	}
 	for _, m := range g.containedMethods([]string{id}, methodName) {

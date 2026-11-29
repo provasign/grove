@@ -8,6 +8,10 @@
 **Fixes**
 - **SCIP export: names outside ASCII are escaped, and invalid UTF-8 is replaced.** SCIP's simple identifiers are ASCII letters, digits and `_+-$`; a name such as `名前` was written unescaped and its symbol did not parse. A file name or identifier with invalid UTF-8 made the whole index undecodable (protobuf strings must be UTF-8); such bytes are now written as U+FFFD. Both found by a new fuzz target.
 
+- **C++: member definitions outside the class body are part of the change.** `double Circle::area() const { ... }` in a `.cpp` next to its class in a header has no contains edge, so change-impact listed only the header declarations and named the definitions as other code. They now join the declaration and the override family, and a query scoped to the `.cpp` file finds the type declared in the header.
+- **change-impact takes `Type::method`.** C++, Rust and PHP spell members with `::`; `lookup` took the native spelling and change-impact said "no method or function named". The member separator becomes a dot; a C++ namespace owner (`ns::Shape::area`) keeps its namespace, and a Rust path owner falls back to its simple name.
+- **Rust: integration tests, benches and examples see their package's library.** Cargo links the library into them with no dependency line. A library at the repository root (`src/lib.rs`) has no directory name for `use <package>::*` to resolve, so calls from `tests/*.rs` into it were not linked.
+
 **Tests**
 - Fuzz targets for the symbol-field codec (round trip; corrupt stored values return an error), the ignore matcher (agrees with the previous matcher for any rule set and path), and the SCIP export (any names and paths pass the official SCIP grammar and type checks, `eval/cmd/scip-check`).
 
