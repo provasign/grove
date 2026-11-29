@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+**Changes**
+- **The freshness check before each query is about four times faster on large repositories.** Every file was matched against every ignore rule, splitting the pattern and the path again per rule and calling `path.Match` per segment: 0.73 s of grafana's 1.3 s refresh. Patterns are now split and compiled once; literal names and `*x`, `x*`, `*x*` globs compare as plain strings; anything else still uses `path.Match`. grafana's incremental refresh 1.33 → 0.35 s, so a CLI call there is about 1 s faster. Matching results are unchanged (checked against the previous matcher over 3,000 random rule sets).
+
 ## v0.65.0 - 2026-11-28
 
 **Changes**
