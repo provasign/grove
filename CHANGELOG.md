@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.66.0 - 2026-11-28
 
 **Changes**
 - **The freshness check before each query is about four times faster on large repositories.** Every file was matched against every ignore rule, splitting the pattern and the path again per rule and calling `path.Match` per segment: 0.73 s of grafana's 1.3 s refresh. Patterns are now split and compiled once; literal names and `*x`, `x*`, `*x*` globs compare as plain strings; anything else still uses `path.Match`. grafana's incremental refresh 1.33 → 0.35 s, so a CLI call there is about 1 s faster. Matching results are unchanged (checked against the previous matcher over 3,000 random rule sets).
@@ -11,6 +11,8 @@
 - **C++: member definitions outside the class body are part of the change.** `double Circle::area() const { ... }` in a `.cpp` next to its class in a header has no contains edge, so change-impact listed only the header declarations and named the definitions as other code. They now join the declaration and the override family, and a query scoped to the `.cpp` file finds the type declared in the header.
 - **change-impact takes `Type::method`.** C++, Rust and PHP spell members with `::`; `lookup` took the native spelling and change-impact said "no method or function named". The member separator becomes a dot; a C++ namespace owner (`ns::Shape::area`) keeps its namespace, and a Rust path owner falls back to its simple name.
 - **Rust: integration tests, benches and examples see their package's library.** Cargo links the library into them with no dependency line. A library at the repository root (`src/lib.rs`) has no directory name for `use <package>::*` to resolve, so calls from `tests/*.rs` into it were not linked.
+
+- **An existing index rebuilds once** on first open (resolver version change), so Rust test crates get the new edges.
 
 **Tests**
 - Fuzz targets for the symbol-field codec (round trip; corrupt stored values return an error), the ignore matcher (agrees with the previous matcher for any rule set and path), and the SCIP export (any names and paths pass the official SCIP grammar and type checks, `eval/cmd/scip-check`).
