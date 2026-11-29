@@ -135,7 +135,7 @@ func Export(symbols []core.SymbolRecord, edges []core.Edge, opt Options) ([]byte
 		}
 		infoDone[name] = true
 		d := doc(s)
-		info := symbolInfo{symbol: name, display: s.Name, kind: scipKind[s.Kind], implements: dedupe(implements[s.ID])}
+		info := symbolInfo{symbol: name, display: validUTF8(s.Name), kind: scipKind[s.Kind], implements: dedupe(implements[s.ID])}
 		if s.ParentSymbol != "" {
 			info.enclosing = parentName(s)
 		}
@@ -242,15 +242,16 @@ func exported(s *core.SymbolRecord) bool {
 // as a namespace, then the qualified name. A member's owners are types (#);
 // a callable ends in "()."; anything else is a term (".").
 func symbolName(s *core.SymbolRecord) string {
+	file, qual := validUTF8(s.FilePath), validUTF8(s.QualifiedName)
 	var b strings.Builder
 	b.WriteString("prism . . . ")
-	for _, seg := range strings.Split(s.FilePath, "/") {
+	for _, seg := range strings.Split(file, "/") {
 		b.WriteString(escape(seg))
 		b.WriteByte('/')
 	}
-	parts := strings.Split(s.QualifiedName, ".")
-	if s.QualifiedName == "" {
-		parts = []string{s.Name}
+	parts := strings.Split(qual, ".")
+	if qual == "" {
+		parts = []string{validUTF8(s.Name)}
 	}
 	for _, p := range parts[:len(parts)-1] {
 		b.WriteString(escape(p))
@@ -280,11 +281,19 @@ func parentName(s *core.SymbolRecord) string {
 	return symbolName(&owner)
 }
 
-// escape backquotes a descriptor that is not a simple identifier.
+// validUTF8 replaces invalid UTF-8 with U+FFFD: protobuf string fields must
+// be valid UTF-8, and a file name or identifier with stray bytes made the
+// whole index undecodable (found by FuzzExportPassesCheck, 2026-11-28).
+func validUTF8(s string) string { return strings.ToValidUTF8(s, "\uFFFD") }
+
+// escape backquotes a descriptor that is not a simple identifier. SCIP's
+// simple identifiers are ASCII letters, digits and _+-$ only: a name in
+// another script ("名前") must be escaped, or the symbol does not parse
+// (found by FuzzExportPassesCheck, 2026-11-28).
 func escape(id string) string {
 	simple := id != ""
 	for _, r := range id {
-		if !(r == '_' || r == '+' || r == '-' || r == '$' || unicode.IsLetter(r) || unicode.IsDigit(r)) {
+		if !(r == '_' || r == '+' || r == '-' || r == '$' || (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9')) {
 			simple = false
 			break
 		}
@@ -467,7 +476,7 @@ func metadata(opt Options) []byte {
 	m = protowire.AppendTag(m, metaToolInfo, protowire.BytesType)
 	m = protowire.AppendBytes(m, tool)
 	m = protowire.AppendTag(m, metaProjectRoot, protowire.BytesType)
-	m = protowire.AppendString(m, "file://"+filepath.ToSlash(opt.Root))
+	m = protowire.AppendString(m, validUTF8("file://"+filepath.ToSlash(opt.Root)))
 	m = protowire.AppendTag(m, metaTextEncoding, protowire.VarintType)
 	m = protowire.AppendVarint(m, textEncodingUTF8)
 	return m
@@ -486,7 +495,7 @@ func encodeDocument(d *document) []byte {
 	})
 	var out []byte
 	out = protowire.AppendTag(out, docPath, protowire.BytesType)
-	out = protowire.AppendString(out, d.path)
+	out = protowire.AppendString(out, validUTF8(d.path))
 	seen := map[string]bool{}
 	for _, o := range d.occs {
 		key := fmt.Sprintf("%d:%d:%s:%d", o.line, o.col, o.symbol, o.roles)

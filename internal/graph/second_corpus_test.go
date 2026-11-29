@@ -67,6 +67,25 @@ func TestRustIntegrationTestsAreACrate(t *testing.T) {
 	}
 }
 
+// Cargo links the package library into its integration tests: a root
+// library (src/lib.rs) has no directory name, so tests/report.rs's
+// `use geo::*` could not reach it (GAP-11).
+func TestRustIntegrationTestsSeeTheRootLibrary(t *testing.T) {
+	r := func(id, file string, kind core.SymbolKind, name, sig, raw string, sites ...core.CallSite) core.SymbolRecord {
+		return core.SymbolRecord{ID: id, FilePath: file, BlobSHA: "sha", Language: "rust", Kind: kind,
+			Name: name, QualifiedName: name, Signature: sig, RawText: raw, CallSites: sites}
+	}
+	g := New()
+	g.Replace([]core.SymbolRecord{
+		r("src/lib.rs::helper@sha", "src/lib.rs", core.KindFunction, "helper", "pub fn helper() -> i32", ""),
+		r("tests/report.rs::total_adds@sha", "tests/report.rs", core.KindFunction, "total_adds", "fn total_adds()",
+			"fn total_adds() { helper(); }", core.CallSite{Callee: "helper", Line: 1}),
+	}, 2)
+	if !hasEdge(g, core.EdgeCalls, "tests/report.rs::total_adds@sha", "src/lib.rs::helper@sha") {
+		t.Fatal("tests/report.rs must reach the package library in src/")
+	}
+}
+
 // Swift: a typealias constructs the aliased type; a property declared on
 // the enclosing type (or as a protocol requirement) types the receiver,
 // generic arguments dropped; an in-repo extension of an external type is
