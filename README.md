@@ -90,7 +90,7 @@ The grammar tier always runs. The native tier runs a language's own toolchain an
 
 ### Sizing
 
-Indexing holds every symbol (with its source text) and every edge in memory while edges are resolved, then writes them in one transaction. Before v0.53.0, files of whole-repo-scope languages (C#, PHP, C/C++, Swift, Objective-C) and Rust crates each held their own copy of the visible-file set — O(files²): a 25,849-file C# monorepo (353k symbols, 3.9M edges) peaked at 19.5 GB RSS, and `GOMEMLIMIT` could not lower it (live data, not garbage). Those sets are now shared, and the resolve phase no longer copies class bodies per call site. Measured on a synthetic 4,800-file / 848k-edge C# corpus: peak heap 3.99 GB → 1.3 GB, max RSS 4.45 → 2.24 GB, wall 78 → 57 s, identical output. What remains is roughly 300 KB of peak heap per file (the symbol load plus three transient copies of the edge set), so expect a few GB on a 10k-file repository. `grove.db` is about 5× the working tree on C# (the `edges` table and its three indexes are the bulk, not the stored source text); `cmd/memprobe` reproduces these measurements on any repository. Plan one `grove index` at a time per host, and expect `edges` to hold millions of rows on large repositories — read it with a streaming cursor, not `SELECT *` into memory. Edges are already unique per (from, type, to) with the best-confidence copy kept.
+Indexing holds every symbol (with its source text) and every edge in memory while edges are resolved, then writes them in one transaction. Before v0.53.0, files of whole-repo-scope languages (C#, PHP, C/C++, Swift, Objective-C) and Rust crates each held their own copy of the visible-file set — O(files²): a 25,849-file C# monorepo (353k symbols, 3.9M edges) peaked at 19.5 GB RSS, and `GOMEMLIMIT` could not lower it (live data, not garbage). Those sets are now shared, and the resolve phase no longer copies class bodies per call site. Measured on a synthetic 4,800-file / 848k-edge C# corpus: peak heap 3.99 GB → 1.3 GB, max RSS 4.45 → 2.24 GB, wall 78 → 57 s, identical output. What remains is roughly 300 KB of peak heap per file (the symbol load plus three transient copies of the edge set), so expect a few GB on a 10k-file repository. Since v0.65.0, edges are stored with integer endpoints (`edges3`, names kept once in `edge_nodes`) and large symbol text is stored compressed, which made a fresh index about 60% smaller (django 366 → 147 MiB, grafana 915 → 383 MiB). `cmd/memprobe` reproduces the memory measurements on any repository. Plan one `grove index` at a time per host. To read edges directly, use the `edges_v` view, which has the old row shape; expect millions of rows on large repositories and read them with a streaming cursor, not `SELECT *` into memory. Edges are already unique per (from, type, to) with the best-confidence copy kept.
 
 Two `grove index` flags trade graph breadth for size:
 
@@ -106,7 +106,6 @@ Two `grove index` flags trade graph breadth for size:
 | What must change with this method signature? | `grove change-impact 'Type.method(Params)'` |
 | Which types lack an interface member? | `grove missing-implementations 'Type.method'` |
 | Which exact lines participate in a rename? | `grove rename-plan 'Type.method' NewName` |
-| Which affected code lacks test evidence? | `grove untested-surface 'Type.method'` |
 | Which production symbols appear unreachable? | `grove dead-code` |
 | Can a structural diff be certified? | `grove certify <diff-file-or->` |
 
@@ -124,7 +123,7 @@ Start the stdio server in a repository:
 grove mcp .
 ```
 
-The MCP surface exposes indexing, symbol search, semantic query, impact, dependency, isolated-change-region, conflict, and diff-certification operations. [Prism](https://github.com/provasign/prism) is the recommended agent-facing layer when you want token-budgeted source delivery, complete method change sets, and diff verification in a focused six-tool surface.
+The MCP surface exposes indexing, symbol search, semantic query, impact, dependency, isolated-change-region, conflict, and diff-certification operations. [Prism](https://github.com/provasign/prism) is the recommended agent-facing layer when you want token-budgeted source delivery, complete method change sets, and diff verification through one compact tool or its CLI.
 
 ## Go API
 
