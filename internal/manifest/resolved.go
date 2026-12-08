@@ -123,7 +123,9 @@ func ScanResolvedRepository(root string) []Resolved { return scanResolved(root, 
 
 func scanResolved(root string, followWork bool) []Resolved {
 	root = filepath.Clean(root)
-	dirs := append([]string{root}, nestedManifestDirs(root)...)
+	// The as-indexed view keeps the index's bounds; the repository's own
+	// view (a bill of materials) walks every directory.
+	dirs := append([]string{root}, manifestDirs(root, followWork)...)
 	var out []Resolved
 	for _, dir := range dirs {
 		scope := filepath.ToSlash(relOr(root, dir))

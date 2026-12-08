@@ -273,17 +273,22 @@ func scanDir(dir string, r *Result) {
 }
 
 var manifestNames = []string{"go.mod", "package.json", "Cargo.toml", "pyproject.toml", "requirements.txt", "pom.xml",
-	"build.gradle", "build.gradle.kts", "composer.json"}
+	"build.gradle", "build.gradle.kts", "composer.json", "Pipfile"}
 
 // nestedManifestDirs finds directories below root that hold a manifest, to
 // a bounded depth and count, skipping dependency and build output trees.
-func nestedManifestDirs(root string) []string {
+func nestedManifestDirs(root string) []string { return manifestDirs(root, true) }
+
+// manifestDirs is nestedManifestDirs; unbounded, it walks every directory
+// but the skipped trees: a bill of materials may not drop a build unit for
+// its depth or for the repository's size.
+func manifestDirs(root string, bounded bool) []string {
 	const maxDepth, maxDirs, maxVisited = 4, 200, 20000
 	var out []string
 	visited := 0
 	var walk func(dir string, depth int)
 	walk = func(dir string, depth int) {
-		if depth > maxDepth || len(out) >= maxDirs || visited >= maxVisited {
+		if bounded && (depth > maxDepth || len(out) >= maxDirs || visited >= maxVisited) {
 			return
 		}
 		entries, err := os.ReadDir(dir)
@@ -315,7 +320,8 @@ func nestedManifestDirs(root string) []string {
 			}
 			switch name := e.Name(); {
 			case strings.HasPrefix(name, "."), name == "node_modules", name == "vendor", name == "target",
-				name == "build", name == "dist", name == "out", name == "testdata", name == "__pycache__":
+				name == "build", name == "dist", name == "out", name == "testdata", name == "__pycache__",
+				strings.EqualFold(name, "fixtures"), name == "__fixtures__":
 				continue
 			}
 			walk(filepath.Join(dir, e.Name()), depth+1)

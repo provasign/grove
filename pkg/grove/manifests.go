@@ -104,6 +104,16 @@ func RepositoryDependencies(root string) []ResolvedDependency {
 	return manifest.ScanResolvedRepository(filepath.Clean(root))
 }
 
+// UnlockedManifest is a build file whose dependencies no lockfile pins.
+type UnlockedManifest = manifest.Unlocked
+
+// UnlockedManifests lists the build files RepositoryDependencies cannot
+// list every package for: what the package manager would install for them
+// is not recorded in the repository.
+func UnlockedManifests(root string) []UnlockedManifest {
+	return manifest.UnlockedManifests(filepath.Clean(root))
+}
+
 // DependencyOf names the dependency, and its version, that the reference at
 // file (repo-relative) to key builds against. deps is
 // ResolvedDependencies(root). ok is false when nothing in the repository's

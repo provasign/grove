@@ -229,12 +229,17 @@ func resolvedPNPM(root, dir, scope string) []Resolved {
 	for n, d := range direct {
 		r := Resolved{Scope: scope, Ecosystem: "npm", Name: n, Version: d.version, Evidence: EvidenceLocked,
 			Source: source, Path: "node_modules/" + n, Direct: true, Dev: d.dev}
+		// An alias ("x": "npm:real@1.0.0") locks as version "real@1.0.0".
+		if at := strings.LastIndexByte(strings.TrimPrefix(d.version, "/"), '@'); at > 0 && !strings.Contains(d.version, ":") {
+			v := strings.TrimPrefix(d.version, "/")
+			r.Name, r.Version = v[:at], v[at+1:]
+		}
 		if v, ok := strings.CutPrefix(d.version, "link:"); ok {
 			r.Version, r.Local, r.Note = "", true, "linked to "+v
 		} else if strings.HasPrefix(d.version, "file:") {
 			r.Version, r.Local, r.Note = "", true, "installed from "+strings.TrimPrefix(d.version, "file:")
 		}
-		seen[n+"@"+r.Version] = true
+		seen[r.Name+"@"+r.Version] = true
 		out = append(out, r)
 	}
 	if lockDir != dir {
@@ -260,15 +265,29 @@ func resolvedPNPM(root, dir, scope string) []Resolved {
 	return out
 }
 
-// yarnSpec splits one yarn.lock descriptor: "name@range", "@scope/name@range",
-// "name@npm:range" (berry).
+// yarnSpec splits one yarn.lock descriptor at the "@" ending the name:
+// "name@range", "@scope/name@range", "name@npm:range" (berry), an alias
+// "name@npm:real@range", a patch "name@patch:name@npm%3Arange#...".
 func yarnSpec(s string) (name, rng string) {
 	s = strings.Trim(strings.TrimSpace(s), `"`)
-	at := strings.LastIndex(s, "@")
+	at := strings.IndexByte(s[min(1, len(s)):], '@') + 1
 	if at <= 0 {
 		return "", ""
 	}
 	return s[:at], s[at+1:]
+}
+
+// yarnAliasOf is the package an alias range installs: "npm:real@range"
+// gives "real"; "" when the range is not an alias.
+func yarnAliasOf(rng string) string {
+	rest, ok := strings.CutPrefix(rng, "npm:")
+	if !ok {
+		return ""
+	}
+	if at := strings.IndexByte(rest[min(1, len(rest)):], '@') + 1; at > 0 {
+		return rest[:at]
+	}
+	return ""
 }
 
 // resolvedYarn reads yarn.lock, classic (v1) or berry, for the build unit
@@ -285,7 +304,7 @@ func resolvedYarn(root, dir, scope string) []Resolved {
 		return nil
 	}
 	source := strings.TrimPrefix(filepath.ToSlash(filepath.Join(relOr(root, lockDir), "yarn.lock")), "./")
-	type entry struct{ name, version string }
+	type entry struct{ name, version, note string }
 	bySpec := map[string]*entry{}
 	var all []*entry
 	var cur []*entry
@@ -308,6 +327,12 @@ func resolvedYarn(root, dir, scope string) []Resolved {
 				}
 				if e == nil {
 					e = &entry{name: n}
+					if real := yarnAliasOf(r); real != "" {
+						e.name = real
+					}
+					if strings.HasPrefix(r, "patch:") {
+						e.note = "patched by the project (yarn patch:)"
+					}
 					all = append(all, e)
 				}
 				bySpec[n+"@"+r] = e
@@ -339,8 +364,8 @@ func resolvedYarn(root, dir, scope string) []Resolved {
 			continue
 		}
 		directSeen[e] = true
-		r := Resolved{Scope: scope, Ecosystem: "npm", Name: n, Version: e.version, Evidence: EvidenceLocked,
-			Source: source, Path: "node_modules/" + n, Direct: true, Dev: dev[n]}
+		r := Resolved{Scope: scope, Ecosystem: "npm", Name: e.name, Version: e.version, Evidence: EvidenceLocked,
+			Source: source, Path: "node_modules/" + n, Direct: true, Dev: dev[n], Note: e.note}
 		if strings.HasPrefix(rng, "workspace:") || strings.HasPrefix(rng, "file:") || strings.HasPrefix(rng, "link:") || strings.HasPrefix(rng, "portal:") {
 			r.Version, r.Local, r.Note = "", true, "a workspace or local package"
 		}
@@ -358,8 +383,12 @@ func resolvedYarn(root, dir, scope string) []Resolved {
 		if directSeen[e] || strings.HasSuffix(e.version, "-use.local") {
 			continue
 		}
+		note := "in the lockfile; which copy a transitive import loads is not recorded"
+		if e.note != "" {
+			note = e.note + "; " + note
+		}
 		out = append(out, Resolved{Scope: scope, Ecosystem: "npm", Name: e.name, Version: e.version, Evidence: EvidenceLocked, Source: source,
-			Note: "in the lockfile; which copy a transitive import loads is not recorded"})
+			Note: note})
 	}
 	return out
 }
@@ -875,6 +904,10 @@ var msbuildItem = regexp.MustCompile(`(?s)<(PackageReference|PackageVersion)\s+I
 
 func msbuildVersion(attrs string) string {
 	if m := msbuildVersionAttr.FindStringSubmatch(attrs); m != nil {
+		// "[1.2.3]" is NuGet's exact version.
+		if v, ok := strings.CutPrefix(strings.TrimSpace(m[1]), "["); ok && strings.HasSuffix(v, "]") && !strings.Contains(v, ",") {
+			return strings.TrimSpace(strings.TrimSuffix(v, "]"))
+		}
 		return m[1]
 	}
 	return ""

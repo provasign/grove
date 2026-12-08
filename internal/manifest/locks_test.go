@@ -263,6 +263,7 @@ func TestResolvedNuGet(t *testing.T) {
   <PackageReference Include="Newtonsoft.Json" Version="13.0.3" />
   <PackageReference Include="Serilog" />
   <PackageReference Include="Polly"><Version>[8.0,9.0)</Version></PackageReference>
+  <PackageReference Include="Aspire.Hosting" Version="[13.6.5]" />
 </ItemGroup></Project>`)
 	write(t, filepath.Join(root, "src/Worker/Worker.csproj"), `<Project Sdk="Microsoft.NET.Sdk"><ItemGroup><PackageReference Include="Newtonsoft.Json" Version="12.0.1" /></ItemGroup></Project>`)
 	write(t, filepath.Join(root, "src/Worker/packages.lock.json"), `{"version":1,"dependencies":{"net8.0":{
@@ -278,6 +279,9 @@ func TestResolvedNuGet(t *testing.T) {
 	}
 	if p := findResolved(rs, "src/Api", "Polly", ""); p == nil || p.Note == "" {
 		t.Errorf("ranged Polly = %+v", p)
+	}
+	if a := findResolved(rs, "src/Api", "Aspire.Hosting", ""); a == nil || a.Version != "13.6.5" || a.Note != "" {
+		t.Errorf("exact Aspire.Hosting = %+v", a)
 	}
 	if w := findResolved(rs, "src/Worker", "Newtonsoft.Json", ""); w == nil || w.Version != "12.0.3" || w.Evidence != EvidenceLocked || !w.Direct {
 		t.Errorf("Worker Newtonsoft.Json = %+v", w)
