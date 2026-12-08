@@ -140,3 +140,29 @@ func TestResolvedNPMLockV1(t *testing.T) {
 		t.Errorf("top b = %+v", b)
 	}
 }
+
+// A go.work inside the repository is part of it and not followed; a record
+// that the Go pass ran without the workspace above wins over the file.
+func TestResolvedGoWorkScope(t *testing.T) {
+	root := t.TempDir()
+	write(t, filepath.Join(root, "go.work"), "go 1.22\n\nuse (\n\t.\n\t./other\n)\n")
+	write(t, filepath.Join(root, "go.mod"), "module example.com/app\n\ngo 1.22\n\nrequire example.com/x v1.1.0\n")
+	write(t, filepath.Join(root, "other/go.mod"), "module example.com/other\n\ngo 1.22\n\nrequire example.com/x v1.4.0\n")
+	if x := findResolved(ScanResolved(root), "", "example.com/x", ""); x == nil || x.Version != "v1.1.0" {
+		t.Errorf("a go.work inside the repository changed the version: %+v", x)
+	}
+
+	parent := t.TempDir()
+	write(t, filepath.Join(parent, "go.work"), "go 1.22\n\nuse (\n\t./app\n\t./other\n)\n")
+	write(t, filepath.Join(parent, "app/go.mod"), "module example.com/app\n\ngo 1.22\n\nrequire example.com/x v1.1.0\n")
+	write(t, filepath.Join(parent, "other/go.mod"), "module example.com/other\n\ngo 1.22\n\nrequire example.com/x v1.4.0\n")
+	app := filepath.Join(parent, "app")
+	WriteGoWorkspaceUsed(app, "") // the pass fell back to the module alone
+	if x := findResolved(ScanResolved(app), "", "example.com/x", ""); x == nil || x.Version != "v1.1.0" || x.Source != "go.mod" {
+		t.Errorf("recorded no-workspace mode ignored: %+v", x)
+	}
+	WriteGoWorkspaceUsed(app, filepath.Join(parent, "go.work"))
+	if x := findResolved(ScanResolved(app), "", "example.com/x", ""); x == nil || x.Version != "v1.4.0" {
+		t.Errorf("recorded workspace not followed: %+v", x)
+	}
+}

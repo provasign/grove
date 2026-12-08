@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"golang.org/x/mod/modfile"
 	"golang.org/x/mod/semver"
@@ -43,6 +44,58 @@ type Resolved struct {
 	Local bool `json:"local,omitempty"`
 	// Note says how the version was chosen when that is not plain.
 	Note string `json:"note,omitempty"`
+}
+
+// GoWorkspaceUsedFile records, under .grove, the go.work the last Go pass
+// listed packages with ("" when it ran without one): a go.work above the
+// repository that uses it, unless untrusted mode or a failed listing turned
+// it off.
+const GoWorkspaceUsedFile = "go-workspace-used.json"
+
+// GoWorkspaceUsed is the content of GoWorkspaceUsedFile.
+type GoWorkspaceUsed struct {
+	GoWork string `json:"goWork"` // absolute path, or "" for none
+	At     string `json:"at"`
+}
+
+// WriteGoWorkspaceUsed records the go.work the Go pass used under root.
+func WriteGoWorkspaceUsed(root, goWork string) {
+	b, err := json.Marshal(GoWorkspaceUsed{GoWork: goWork, At: time.Now().UTC().Format(time.RFC3339)})
+	if err != nil {
+		return
+	}
+	_ = os.MkdirAll(filepath.Join(root, ".grove"), 0o755)
+	_ = os.WriteFile(filepath.Join(root, ".grove", GoWorkspaceUsedFile), b, 0o644)
+}
+
+// goWorkFor is the go.work that decides the root module's versions: the one
+// the Go pass recorded, else the nearest go.work strictly above root that
+// uses it (a go.work inside the repository is part of it and not followed).
+func goWorkFor(root string) (string, bool) {
+	if b, err := os.ReadFile(filepath.Join(root, ".grove", GoWorkspaceUsedFile)); err == nil {
+		var rec GoWorkspaceUsed
+		if json.Unmarshal(b, &rec) == nil {
+			return rec.GoWork, rec.GoWork != ""
+		}
+	}
+	workDir, data := findUp(filepath.Dir(root), "go.work")
+	if data == nil {
+		return "", false
+	}
+	w, err := modfile.ParseWork("go.work", data, nil)
+	if err != nil {
+		return "", false
+	}
+	for _, u := range w.Use {
+		d := u.Path
+		if !filepath.IsAbs(d) {
+			d = filepath.Join(workDir, filepath.FromSlash(d))
+		}
+		if filepath.Clean(d) == root {
+			return filepath.Join(workDir, "go.work"), true
+		}
+	}
+	return "", false
 }
 
 // ScanResolved reads the versions the repository's build units use: Go
@@ -124,25 +177,30 @@ func resolvedGo(root, dir, scope string) []Resolved {
 		}
 	}
 
-	// go.work: this module is a member when a use line names its directory.
-	if workDir, wdata := findUp(dir, "go.work"); wdata != nil {
+	// go.work: only the repository's root module is built in a workspace,
+	// and only one above the repository (as the Go pass decides).
+	workFile, inWork := "", false
+	if filepath.Clean(dir) == filepath.Clean(root) {
+		workFile, inWork = goWorkFor(filepath.Clean(root))
+	}
+	var wdata []byte
+	if inWork {
+		wdata, _ = os.ReadFile(workFile)
+	}
+	if workDir := filepath.Dir(workFile); wdata != nil {
 		if w, err := modfile.ParseWork("go.work", wdata, nil); err == nil {
 			members := map[string]string{} // module path -> dir
-			isMember := false
 			for _, u := range w.Use {
 				d := u.Path
 				if !filepath.IsAbs(d) {
 					d = filepath.Join(workDir, filepath.FromSlash(d))
 				}
 				d = filepath.Clean(d)
-				if d == filepath.Clean(dir) {
-					isMember = true
-				}
 				if mod := goModulePath(filepath.Join(d, "go.mod")); mod != "" {
 					members[mod] = d
 				}
 			}
-			if isMember {
+			{
 				workFile := filepath.ToSlash(relOr(root, filepath.Join(workDir, "go.work")))
 				highest := map[string]string{}
 				for _, d := range members {

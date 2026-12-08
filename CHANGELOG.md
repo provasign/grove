@@ -11,6 +11,7 @@
 - **`DependencyOf`**: the dependency and version one reference site builds against: the file's Go module and the longest required module path; the npm copy Node's resolution loads from the file; for Java, the classpath entry or linked source javac took the top-level type from.
 - **The Java pass records the classpath it gave javac** (`.grove/java-classpath-used.json`, on every pass, with the reason when empty). `JavaClasspath` reads it with each jar's Maven coordinates (its `pom.properties`, else its place in the Maven or Gradle cache; a jar bundling several artifacts is marked shaded); `JavaOriginOf` finds which entry holds a key's type.
 - **`Reader.FileImports`**: each file's imports as written.
+- **The Go pass records the go.work it listed packages with** (`.grove/go-workspace-used.json`; empty when untrusted mode or a failed workspace listing made it run on the module alone). Resolved Go versions follow it: a go.work inside the repository is never followed, and only the root module is built in a workspace.
 - The Java classpath cache is invalidated by a `gradle.lockfile` change.
 
 **Changes**

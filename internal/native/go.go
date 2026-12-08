@@ -24,6 +24,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"github.com/provasign/grove/internal/core"
+	"github.com/provasign/grove/internal/manifest"
 	"runtime"
 	"sort"
 	"sync"
@@ -210,6 +211,13 @@ func (goAnalyzer) Analyze(ctx context.Context, req Request) Result {
 			return Result{Diagnostics: []string{diagnostic}}
 		}
 		saveGoListCache(cachePath, topoKey, out)
+	}
+	// Which go.work the listing used decides which module versions the
+	// analysis saw; dependency answers read it back.
+	if ws, ok := goWorkspaceFor(req.Root); ok {
+		manifest.WriteGoWorkspaceUsed(req.Root, ws.file)
+	} else {
+		manifest.WriteGoWorkspaceUsed(req.Root, "")
 	}
 	dec := json.NewDecoder(bytesReader(out))
 	var pkgs []goListPackage

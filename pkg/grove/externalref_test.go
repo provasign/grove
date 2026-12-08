@@ -290,6 +290,10 @@ func TestExternalRefsFollowParentGoWork(t *testing.T) {
 		"main.go": "package main\n\nimport \"example.com/wslib\"\n\nfunc main() {\n\tprintln(wslib.OnlyInCheckout())\n}\n",
 	})
 	indexRepo(t, app)
+	// The Go pass recorded the workspace it listed packages with.
+	if b, err := os.ReadFile(filepath.Join(app, ".grove", "go-workspace-used.json")); err != nil || !strings.Contains(string(b), "go.work") {
+		t.Errorf("go workspace record = %q, %v", b, err)
+	}
 	r, err := OpenReader(app)
 	if err != nil {
 		t.Fatal(err)
