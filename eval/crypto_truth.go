@@ -40,7 +40,14 @@ type CryptoSite struct {
 	Col  int      `json:"col"`
 	Call bool     `json:"call,omitempty"` // the reference is the called function
 	Args []string `json:"args,omitempty"` // each argument's constant value, "" when not constant
+	// An argument the oracle could not determine is ArgUnknown; it is not
+	// compared. ArgsUnknown: none of the call's arguments is known (two
+	// calls of one key on one line, told apart by no column).
+	ArgsUnknown bool `json:"argsUnknown,omitempty"`
 }
+
+// ArgUnknown marks an argument the oracle could not determine.
+const ArgUnknown = "\x00"
 
 // CryptoScore compares grove's records with the oracle.
 type CryptoScore struct {
@@ -51,7 +58,11 @@ type CryptoScore struct {
 	Matched  int          `json:"matched"`
 	Missing  []CryptoSite `json:"missing,omitempty"`
 	Extra    []string     `json:"extra,omitempty"`
-	Sites    []CryptoSite `json:"sites"` // the oracle's, for checking a CBOM
+	// ArgsChecked: capability calls whose constant arguments were
+	// compared; ArgMismatch: those where grove's differ from the oracle's.
+	ArgsChecked int          `json:"argsChecked"`
+	ArgMismatch []string     `json:"argMismatch,omitempty"`
+	Sites       []CryptoSite `json:"sites"` // the oracle's, for checking a CBOM
 }
 
 // GoCryptoKey: a grove key ("go:crypto/sha256#New") in the Go
@@ -429,6 +440,71 @@ func ScoreCrypto(ctx context.Context, root, language string, oracle func() ([]Cr
 		}
 	}
 	sort.Strings(score.Extra)
+	score.ArgsChecked, score.ArgMismatch = compareCryptoArgs(truth, caps)
 	score.Truth, score.Recorded = len(want), len(got)
 	return score, nil
+}
+
+// compareCryptoArgs compares each oracle call's known constant arguments
+// with those grove recorded at the same capability call: by column when the
+// oracle has one, else only when the line holds one such call on each side.
+func compareCryptoArgs(truth []CryptoSite, caps []grove.ExternalRef) (int, []string) {
+	byLine := map[string][]grove.ExternalRef{}
+	for _, c := range caps {
+		id := fmt.Sprintf("%s %s:%d", c.Key, c.File, c.Line)
+		byLine[id] = append(byLine[id], c)
+	}
+	oracleCount := map[string]int{}
+	for _, t := range truth {
+		if t.Call {
+			oracleCount[fmt.Sprintf("%s %s:%d", t.Key, t.File, t.Line)]++
+		}
+	}
+	checked := 0
+	var bad []string
+	for _, t := range truth {
+		if !t.Call || t.ArgsUnknown {
+			continue
+		}
+		id := fmt.Sprintf("%s %s:%d", t.Key, t.File, t.Line)
+		var ref *grove.ExternalRef
+		for i, c := range byLine[id] {
+			if t.Col > 0 && c.Col == t.Col || t.Col == 0 && len(byLine[id]) == 1 && oracleCount[id] == 1 {
+				ref = &byLine[id][i]
+			}
+		}
+		if ref == nil {
+			continue // not a capability record (golang.org/x/crypto), or ambiguous
+		}
+		n := len(t.Args)
+		if len(ref.Args) > 0 && len(ref.Args) != n {
+			// A variadic call: the compiled call passes one array where the
+			// source lists several arguments. The fixed ones still line up.
+			n = min(n, len(ref.Args)) - 1
+		}
+		known := false
+		ok := true
+		for i := 0; i < n; i++ {
+			if t.Args[i] == ArgUnknown {
+				continue
+			}
+			known = true
+			g := ""
+			if i < len(ref.Args) {
+				g = ref.Args[i]
+			}
+			if g != t.Args[i] {
+				ok = false
+			}
+		}
+		if !known {
+			continue
+		}
+		checked++
+		if !ok {
+			bad = append(bad, fmt.Sprintf("%s:%d oracle %q grove %q", id, t.Col, t.Args, ref.Args))
+		}
+	}
+	sort.Strings(bad)
+	return checked, bad
 }

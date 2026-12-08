@@ -256,6 +256,12 @@ func (s *Store) AllCapabilityRefRecords(ctx context.Context) ([]core.Edge, error
 	return s.markerRecords(ctx, core.EdgeCapabilityRef)
 }
 
+// AllCapabilityArgRecords returns every capability-argument record
+// (core.EdgeCapabilityArg).
+func (s *Store) AllCapabilityArgRecords(ctx context.Context) ([]core.Edge, error) {
+	return s.markerRecords(ctx, core.EdgeCapabilityArg)
+}
+
 // AllExternalCopyRecords returns every declaring-copy record
 // (core.EdgeExternalCopy).
 func (s *Store) AllExternalCopyRecords(ctx context.Context) ([]core.Edge, error) {

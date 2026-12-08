@@ -71,6 +71,10 @@ type ExternalRef struct {
 	// the target, when it is not the copy Node's resolution loads from
 	// File (a package re-exported through another). DependencyOfRef uses it.
 	Declared string `json:"declared,omitempty"`
+	// Args: for a capability call (CapabilityRefs), each argument's
+	// compile-time constant value, "" for one that is not a constant; nil
+	// when none is.
+	Args []string `json:"args,omitempty"`
 }
 
 // withDeclaringCopies fills ExternalRef.Declared from the declaring-copy
@@ -214,7 +218,26 @@ func (r *Reader) CapabilityRefs(ctx context.Context) ([]ExternalRef, error) {
 	if err != nil {
 		return nil, err
 	}
-	return parseExternalRefs(records, nil), nil
+	refs := parseExternalRefs(records, nil)
+	argRecords, err := r.st.AllCapabilityArgRecords(ctx)
+	if err != nil || len(argRecords) == 0 {
+		return refs, err
+	}
+	type site struct {
+		file, from, key string
+		line, col       int
+	}
+	args := map[site][]string{}
+	for _, x := range parseExternalRefs(argRecords, nil) {
+		if key, values, ok := core.ParseCapabilityArgKey(x.Key); ok {
+			args[site{x.File, x.From, key, x.Line, x.Col}] = values
+		}
+	}
+	for i := range refs {
+		x := &refs[i]
+		x.Args = args[site{x.File, x.From, x.Key, x.Line, x.Col}]
+	}
+	return refs, nil
 }
 
 // FileImports returns, per indexed file, the modules and packages it

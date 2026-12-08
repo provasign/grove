@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"go/ast"
+	"go/constant"
 	"go/build"
 	"go/parser"
 	"go/token"
@@ -832,6 +833,7 @@ func goSemanticPackageEdges(root, pkgPath, dir string, files []string, symbolIdx
 	ifaceCalls := resolvedMarks{} // caller -> "pkg.Iface.Method@line:col" (core.EdgeExternalIfaceCall)
 	extRefs := resolvedMarks{}    // caller -> "go:path#Type.Method@line:col" (core.EdgeExternalRef)
 	capRefs := resolvedMarks{}    // caller -> "go:crypto/md5#Sum@line:col" (core.EdgeCapabilityRef)
+	capArgs := resolvedMarks{}    // caller -> "go:crypto/rsa#GenerateKey=&2048@line:col" (core.EdgeCapabilityArg)
 	var fieldStores []core.Edge
 	add := func(edge core.Edge) { pe.add(edge, 0, 0) }
 	lines := goLineReader(fset)
@@ -884,9 +886,13 @@ func goSemanticPackageEdges(root, pkgPath, dir string, files []string, symbolIdx
 					for _, v := range vs.Values {
 						parts = append(parts, v)
 					}
+					// The arguments of each call, by its called name's position.
+					callArgs := map[token.Pos][]ast.Expr{}
 					for _, part := range parts {
 						ast.Inspect(part, func(inner ast.Node) bool {
 							switch n := inner.(type) {
+							case *ast.CallExpr:
+								callArgs[goCalledName(n.Fun)] = n.Args
 							case *ast.Ident:
 								obj := info.Uses[n]
 								l, c := lines(n.Pos())
@@ -895,6 +901,9 @@ func goSemanticPackageEdges(root, pkgPath, dir string, files []string, symbolIdx
 										extRefs.add(owner.ID, key, l, c)
 									} else if key, ok := goCapabilityRefKey(fnObj); ok {
 										capRefs.add(owner.ID, key, l, c)
+										if args, ok := callArgs[n.Pos()]; ok {
+											capArgs.add(owner.ID, core.CapabilityArgKey(key, goConstArgs(args, info)), l, c)
+										}
 									}
 									return true
 								}
@@ -989,6 +998,7 @@ func goSemanticPackageEdges(root, pkgPath, dir string, files []string, symbolIdx
 						extRefs.add(caller.ID, key, line, col)
 					} else if key, ok := goCapabilityRefKey(goCalledFunc(n.Fun, info)); ok {
 						capRefs.add(caller.ID, key, line, col)
+						capArgs.add(caller.ID, core.CapabilityArgKey(key, goConstArgs(n.Args, info)), line, col)
 					}
 					for _, key := range flow.callKeys(n.Fun, info, dir, pkgDirsByImport, pkg) {
 						fieldCalls.add(caller.ID, key, line, col)
@@ -1158,6 +1168,7 @@ func goSemanticPackageEdges(root, pkgPath, dir string, files []string, symbolIdx
 	out = append(out, ifaceCalls.edgesOf(core.EdgeExternalIfaceCall)...)
 	out = append(out, extRefs.edgesOf(core.EdgeExternalRef)...)
 	out = append(out, capRefs.edgesOf(core.EdgeCapabilityRef)...)
+	out = append(out, capArgs.edgesOf(core.EdgeCapabilityArg)...)
 	if importsC(parsed) {
 		// FakeImportC leaves every C.x reference untyped, so a cgo package
 		// always has type errors; they are not a partial analysis.
@@ -2530,6 +2541,23 @@ func goFileImports(root string, files []string) []string {
 			if p, err := strconv.Unquote(imp.Path.Value); err == nil {
 				out = append(out, p)
 			}
+		}
+	}
+	return out
+}
+
+// goConstArgs is each argument's compile-time constant (a string's value, a
+// number's exact text), "" for one that is not a constant.
+func goConstArgs(args []ast.Expr, info *types.Info) []string {
+	out := make([]string, len(args))
+	for i, a := range args {
+		v := info.Types[a].Value
+		switch {
+		case v == nil:
+		case v.Kind() == constant.String:
+			out[i] = constant.StringVal(v)
+		default:
+			out[i] = v.ExactString()
 		}
 	}
 	return out

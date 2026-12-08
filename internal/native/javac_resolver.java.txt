@@ -440,11 +440,81 @@ public class GroveJavacResolver {
                 (at > 0 ? ",\"line\":" + at + ",\"col\":" + col : "") +
                 target_ +
                 (write == null ? "" : ",\"write\":" + write) + (inLambda() ? ",\"lambda\":true" + (lambdaAt() == null ? "" : ",\"lambdaAt\":" + q(lambdaAt())) : "") +
-                (inMethodRef ? ",\"ref\":true" : "") + "}";
+                (inMethodRef ? ",\"ref\":true" : "") +
+                (to == null && write == null && posOverride == null ? constArgs(leaf, target) : "") + "}";
             if (!seen.add(json)) return;
             if (out.length() > 0) out.append(',');
             out.append(json);
             if (write == null) nCalls++; else nMembers++;
+        }
+        // constArgs: for a call or construction of a platform (java.*,
+        // javax.*) method, each argument's compile-time constant as javac
+        // folds it (a literal, a constant field, an operator over those),
+        // "" for one that is not; nothing when none is. Grove keeps them for
+        // capability calls: Cipher.getInstance("AES/GCM/NoPadding").
+        String constArgs(Tree leaf, Element target) {
+            List<? extends ExpressionTree> args = leaf instanceof MethodInvocationTree ? ((MethodInvocationTree) leaf).getArguments()
+                : leaf instanceof NewClassTree ? ((NewClassTree) leaf).getArguments() : null;
+            if (args == null || args.isEmpty()) return "";
+            String[] pt = pkgType(target.getEnclosingElement());
+            if (pt == null || !(pt[0].startsWith("java.") || pt[0].startsWith("javax."))) return "";
+            StringBuilder b = new StringBuilder();
+            boolean any = false;
+            for (ExpressionTree a : args) {
+                Object c = constValue(new TreePath(getCurrentPath(), a));
+                String text = c == null ? "" : String.valueOf(c);
+                any |= c != null;
+                b.append(b.length() == 0 ? "" : ",").append(q(text));
+            }
+            return any ? ",\"args\":[" + b + "]" : "";
+        }
+        Object constValue(TreePath p) {
+            Tree t = p.getLeaf();
+            switch (t.getKind()) {
+                case PARENTHESIZED: return constValue(new TreePath(p, ((ParenthesizedTree) t).getExpression()));
+                case TYPE_CAST: return constValue(new TreePath(p, ((TypeCastTree) t).getExpression()));
+                case NULL_LITERAL: return null;
+                case IDENTIFIER: case MEMBER_SELECT: {
+                    Element e = trees.getElement(p);
+                    return e instanceof VariableElement ? ((VariableElement) e).getConstantValue() : null;
+                }
+                case UNARY_MINUS: case UNARY_PLUS: case BITWISE_COMPLEMENT: {
+                    Object x = constValue(new TreePath(p, ((UnaryTree) t).getExpression()));
+                    if (!(x instanceof Integer || x instanceof Long)) return t.getKind() == Tree.Kind.UNARY_PLUS ? x : null;
+                    long v = ((Number) x).longValue();
+                    long r = t.getKind() == Tree.Kind.UNARY_MINUS ? -v : t.getKind() == Tree.Kind.BITWISE_COMPLEMENT ? ~v : v;
+                    return x instanceof Integer ? (Object) (int) r : (Object) r;
+                }
+                default:
+                    if (t instanceof LiteralTree) return ((LiteralTree) t).getValue();
+                    if (t instanceof BinaryTree) {
+                        BinaryTree bt = (BinaryTree) t;
+                        Object l = constValue(new TreePath(p, bt.getLeftOperand()));
+                        Object r = constValue(new TreePath(p, bt.getRightOperand()));
+                        if (l == null || r == null) return null;
+                        if (t.getKind() == Tree.Kind.PLUS && (l instanceof String || r instanceof String)) return String.valueOf(l) + r;
+                        if (!(l instanceof Integer || l instanceof Long) || !(r instanceof Integer || r instanceof Long)) return null;
+                        long a = ((Number) l).longValue(), c = ((Number) r).longValue();
+                        boolean isLong = l instanceof Long || r instanceof Long;
+                        long v;
+                        switch (t.getKind()) {
+                            case PLUS: v = a + c; break;
+                            case MINUS: v = a - c; break;
+                            case MULTIPLY: v = a * c; break;
+                            case DIVIDE: if (c == 0) return null; v = a / c; break;
+                            case REMAINDER: if (c == 0) return null; v = a % c; break;
+                            case AND: v = a & c; break;
+                            case OR: v = a | c; break;
+                            case XOR: v = a ^ c; break;
+                            case LEFT_SHIFT: isLong = l instanceof Long; v = isLong ? a << c : (long) ((int) a << c); break;
+                            case RIGHT_SHIFT: isLong = l instanceof Long; v = isLong ? a >> c : (long) ((int) a >> c); break;
+                            case UNSIGNED_RIGHT_SHIFT: isLong = l instanceof Long; v = isLong ? a >>> c : (long) ((int) a >>> c); break;
+                            default: return null;
+                        }
+                        return isLong ? (Object) v : (Object) (int) v;
+                    }
+                    return null;
+            }
         }
         String extName(Element type) {
             String[] pt = pkgType(type);

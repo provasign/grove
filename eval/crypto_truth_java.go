@@ -44,8 +44,6 @@ func javaCryptoPackage(pkg string) bool {
 }
 
 var (
-	javapLdcStringRe = regexp.MustCompile(`^\s+\d+: ldc(?:_w)?\s+#\d+\s+// String (.*)$`)
-	javapAnyInvokeRe = regexp.MustCompile(`^\s+\d+: invoke\w+`)
 	// the member's descriptor at the end of an instruction's comment
 	jvmInsnDescRe = regexp.MustCompile(`:(\(.*\)\S*|[^:()\s]+)$`)
 	javaPackageRe = regexp.MustCompile(`(?m)^\s*package\s+([\w.]+)\s*;`)
@@ -146,12 +144,40 @@ type javapInsn struct {
 	args []string
 }
 
+var (
+	javapOpRe       = regexp.MustCompile(`^\s+(\d+): (\w+)\s*(.*)$`)
+	javapCaseRe     = regexp.MustCompile(`^\s+(?:-?\d+|default): (\d+)$`)
+	javapExcRowRe   = regexp.MustCompile(`^\s+(\d+)\s+(\d+)\s+(\d+)\s+\S`)
+	javapBranchOpRe = regexp.MustCompile(`^(?:if\w*|goto(?:_w)?|jsr(?:_w)?)$`)
+	javapLoadOpRe   = regexp.MustCompile(`^[ailfd]load(?:_\d)?$`)
+	javapStoreOpRe  = regexp.MustCompile(`^[ailfd]store(?:_\d)?$`)
+	javapConstOpRe  = regexp.MustCompile(`^[il]const_(m1|\d)$`)
+	javapLdcRe      = regexp.MustCompile(`// (String|int|long|float|double|class|MethodType|MethodHandle|Dynamic) ?(.*)$`)
+)
+
+// javapMethod is one method's code as javap prints it: the instruction
+// lines, and the pcs a branch, switch or exception handler jumps to.
+type javapMethod struct {
+	lines   []string
+	targets map[int]bool
+}
+
+// readJavapCrypto lists the cryptography references in a javap -c -l -p
+// dump. A call's arguments come from simulating the operand stack in
+// straight-line code: a constant javac folded (ldc, iconst, bipush, sipush)
+// is known, a load, field read or call result is not a constant, and
+// anything the simulation does not model, a branch, or a jump target makes
+// every value below it ArgUnknown (never compared).
 func readJavapCrypto(dump string, byPkgFile map[string]string, decl *jdkDeclarer, seen map[string]bool, out []CryptoSite) []CryptoSite {
 	file := ""
 	var insns []javapInsn
 	var lineTable [][2]int // (line, pc)
-	var ldc []string       // strings loaded since the last call
+	var code *javapMethod
+	index := map[string]int{} // site id -> position in out
 	flush := func() {
+		if code != nil {
+			insns = append(insns, simulateJavap(code, decl)...)
+		}
 		if file != "" && len(insns) > 0 {
 			for _, in := range insns {
 				line, best := 0, -1
@@ -161,16 +187,26 @@ func readJavapCrypto(dump string, byPkgFile map[string]string, decl *jdkDeclarer
 					}
 				}
 				id := fmt.Sprintf("%s %s:%d", in.key, file, line)
-				if line == 0 || seen[id] {
+				if line == 0 {
+					continue
+				}
+				if seen[id] {
+					// Two references of one key on one line: their arguments
+					// cannot be told apart without a column.
+					if k, ok := index[id]; ok && in.call {
+						out[k].ArgsUnknown, out[k].Args = true, nil
+					}
 					continue
 				}
 				seen[id] = true
+				index[id] = len(out)
 				out = append(out, CryptoSite{Key: in.key, File: file, Line: line, Call: in.call, Args: in.args})
 			}
 		}
-		insns, lineTable, ldc = nil, nil, nil
+		insns, lineTable, code = nil, nil, nil
 	}
 	cls := ""
+	inCode, inSwitch := false, false
 	for _, l := range strings.Split(dump, "\n") {
 		if m := javapCompiledRe.FindStringSubmatch(l); m != nil {
 			flush()
@@ -190,8 +226,17 @@ func readJavapCrypto(dump string, byPkgFile map[string]string, decl *jdkDeclarer
 			}
 			continue
 		}
-		if strings.HasPrefix(l, "    Code:") || strings.HasPrefix(l, "  ") && strings.HasSuffix(l, ";") && !strings.HasPrefix(l, "    ") {
+		if strings.HasPrefix(l, "    Code:") {
+			if code != nil {
+				insns = append(insns, simulateJavap(code, decl)...)
+			}
+			code = &javapMethod{targets: map[int]bool{}}
+			inCode, inSwitch = true, false
+			continue
+		}
+		if strings.HasPrefix(l, "  ") && strings.HasSuffix(l, ";") && !strings.HasPrefix(l, "    ") {
 			flush() // a new member
+			inCode = false
 			continue
 		}
 		if m := javapLineNumRe.FindStringSubmatch(l); m != nil {
@@ -199,57 +244,240 @@ func readJavapCrypto(dump string, byPkgFile map[string]string, decl *jdkDeclarer
 			fmt.Sscan(m[1], &ln)
 			fmt.Sscan(m[2], &pc)
 			lineTable = append(lineTable, [2]int{ln, pc})
+			inCode = false
 			continue
 		}
-		if m := javapLdcStringRe.FindStringSubmatch(l); m != nil {
-			ldc = append(ldc, m[1])
+		if !inCode || code == nil {
 			continue
 		}
-		if m := javapInsnRe.FindStringSubmatch(l); m != nil {
-			var pc int
-			fmt.Sscan(m[1], &pc)
-			op, kind, ref := m[2], m[3], m[4]
-			if op == "invokedynamic" {
-				continue
+		if inSwitch {
+			if strings.TrimSpace(l) == "}" {
+				inSwitch = false
+			} else if m := javapCaseRe.FindStringSubmatch(l); m != nil {
+				var t int
+				fmt.Sscan(m[1], &t)
+				code.targets[t] = true
 			}
-			ref = strings.ReplaceAll(ref, `"`, "")
-			i := strings.LastIndexByte(ref, '.')
-			if i < 0 {
-				continue
+			continue
+		}
+		if m := javapOpRe.FindStringSubmatch(l); m != nil {
+			code.lines = append(code.lines, l)
+			op := m[2]
+			if op == "tableswitch" || op == "lookupswitch" {
+				inSwitch = true
+			} else if javapBranchOpRe.MatchString(op) {
+				var t int
+				fmt.Sscan(m[3], &t)
+				code.targets[t] = true
 			}
-			owner, member := ref[:i], ref[i+1:]
-			method := kind != "Field"
+			continue
+		}
+		if m := javapExcRowRe.FindStringSubmatch(l); m != nil {
+			var t int
+			fmt.Sscan(m[3], &t)
+			code.targets[t] = true
+		}
+	}
+	flush()
+	return out
+}
+
+// simulateJavap runs one method's operand stack and returns its
+// cryptography references with their arguments.
+func simulateJavap(code *javapMethod, decl *jdkDeclarer) []javapInsn {
+	var stack []string
+	pop := func(n int) []string {
+		vals := make([]string, n)
+		for i := n - 1; i >= 0; i-- {
+			if len(stack) > 0 {
+				vals[i] = stack[len(stack)-1]
+				stack = stack[:len(stack)-1]
+			} else {
+				vals[i] = ArgUnknown
+			}
+		}
+		return vals
+	}
+	push := func(v string) { stack = append(stack, v) }
+	var out []javapInsn
+	for _, l := range code.lines {
+		m := javapOpRe.FindStringSubmatch(l)
+		var pc int
+		fmt.Sscan(m[1], &pc)
+		op, rest := m[2], m[3]
+		if code.targets[pc] {
+			stack = nil
+		}
+		switch {
+		case op == "ldc" || op == "ldc_w" || op == "ldc2_w":
+			c := javapLdcRe.FindStringSubmatch(rest)
+			switch {
+			case c == nil:
+				push(ArgUnknown)
+			case c[1] == "String":
+				if strings.Contains(c[2], "\\") {
+					push(ArgUnknown) // javap's escapes are not the value
+				} else {
+					push(c[2])
+				}
+			case c[1] == "int" || c[1] == "long":
+				push(strings.TrimSuffix(c[2], "l"))
+			case c[1] == "class":
+				push("")
+			default:
+				push(ArgUnknown)
+			}
+		case javapConstOpRe.MatchString(op):
+			v := javapConstOpRe.FindStringSubmatch(op)[1]
+			if v == "m1" {
+				v = "-1"
+			}
+			push(v)
+		case op == "bipush" || op == "sipush":
+			push(strings.TrimSpace(rest))
+		case op == "aconst_null" || op == "new" || op == "getstatic" || javapLoadOpRe.MatchString(op) ||
+			strings.HasPrefix(op, "aload") || strings.HasPrefix(op, "iload") || strings.HasPrefix(op, "lload") ||
+			strings.HasPrefix(op, "fload") || strings.HasPrefix(op, "dload"):
+			push("")
+		case op == "dup":
+			if len(stack) > 0 {
+				push(stack[len(stack)-1])
+			} else {
+				push(ArgUnknown)
+			}
+		case op == "getfield":
+			pop(1)
+			push("")
+		case op == "putstatic" || op == "pop" || javapStoreOpRe.MatchString(op) ||
+			strings.HasPrefix(op, "astore") || strings.HasPrefix(op, "istore") || strings.HasPrefix(op, "lstore") ||
+			strings.HasPrefix(op, "fstore") || strings.HasPrefix(op, "dstore"):
+			pop(1)
+		case op == "putfield":
+			pop(2)
+		case op == "checkcast":
+		case strings.HasPrefix(op, "invoke"):
 			desc := ""
 			if d := jvmInsnDescRe.FindStringSubmatch(l); d != nil {
 				desc = d[1]
 			}
-			if !strings.HasPrefix(owner, "[") && strings.Contains(owner, "/") {
-				owner = decl.declaring(owner, member, desc, method)
-			}
-			if strings.HasPrefix(owner, "[") || !javaCryptoPackage(strings.ReplaceAll(owner[:max(strings.LastIndexByte(owner, '/'), 0)], "/", ".")) {
-				if strings.HasPrefix(op, "invoke") {
-					ldc = nil
-				}
+			params, ret, ok := jvmMethodDesc(desc)
+			if !ok {
+				stack = nil
 				continue
 			}
-			k := strings.LastIndexByte(owner, '/')
-			pkg, typ := strings.ReplaceAll(owner[:k], "/", "."), strings.ReplaceAll(owner[k+1:], "$", ".")
-			name := member
-			if member == "<init>" {
-				name = typ[strings.LastIndexByte(typ, '.')+1:]
+			args := pop(len(params))
+			if op != "invokestatic" && op != "invokedynamic" {
+				pop(1)
 			}
-			in := javapInsn{pc: pc, key: "jvm:" + pkg + "#" + typ + "." + name, call: method, args: ldc}
-			insns = append(insns, in)
-			if method {
-				ldc = nil
+			if in, ok := javapCryptoRef(l, pc, decl); ok {
+				in.args = renderJavapArgs(args, params)
+				out = append(out, in)
 			}
-			continue
+			if ret != "V" {
+				push("")
+			}
+		default:
+			stack = nil // not modelled: nothing below is known
 		}
-		if javapAnyInvokeRe.MatchString(l) {
-			ldc = nil
+		if javapBranchOpRe.MatchString(op) || op == "tableswitch" || op == "lookupswitch" ||
+			strings.HasSuffix(op, "return") || op == "athrow" {
+			stack = nil
+		}
+		// A field reference in scope (no call): recorded without arguments.
+		if op == "getstatic" || op == "putstatic" || op == "getfield" || op == "putfield" {
+			if in, ok := javapCryptoRef(l, pc, decl); ok {
+				out = append(out, in)
+			}
 		}
 	}
-	flush()
+	return out
+}
+
+// javapCryptoRef: the cryptography reference an invoke or field
+// instruction makes, keyed as grove keys it (the declaring JDK type).
+func javapCryptoRef(l string, pc int, decl *jdkDeclarer) (javapInsn, bool) {
+	m := javapInsnRe.FindStringSubmatch(l)
+	if m == nil {
+		return javapInsn{}, false
+	}
+	kind, ref := m[3], strings.ReplaceAll(m[4], `"`, "")
+	i := strings.LastIndexByte(ref, '.')
+	if i < 0 {
+		return javapInsn{}, false
+	}
+	owner, member := ref[:i], ref[i+1:]
+	method := kind != "Field"
+	desc := ""
+	if d := jvmInsnDescRe.FindStringSubmatch(l); d != nil {
+		desc = d[1]
+	}
+	if !strings.HasPrefix(owner, "[") && strings.Contains(owner, "/") {
+		owner = decl.declaring(owner, member, desc, method)
+	}
+	if strings.HasPrefix(owner, "[") || !javaCryptoPackage(strings.ReplaceAll(owner[:max(strings.LastIndexByte(owner, '/'), 0)], "/", ".")) {
+		return javapInsn{}, false
+	}
+	k := strings.LastIndexByte(owner, '/')
+	pkg, typ := strings.ReplaceAll(owner[:k], "/", "."), strings.ReplaceAll(owner[k+1:], "$", ".")
+	name := member
+	if member == "<init>" {
+		name = typ[strings.LastIndexByte(typ, '.')+1:]
+	}
+	return javapInsn{pc: pc, key: "jvm:" + pkg + "#" + typ + "." + name, call: method}, true
+}
+
+// jvmMethodDesc splits "(Ljava/lang/String;I[B)V" into its parameter
+// types and return type, one entry per parameter (long and double too).
+func jvmMethodDesc(desc string) (params []string, ret string, ok bool) {
+	if !strings.HasPrefix(desc, "(") {
+		return nil, "", false
+	}
+	end := strings.IndexByte(desc, ')')
+	if end < 0 {
+		return nil, "", false
+	}
+	p := desc[1:end]
+	for i := 0; i < len(p); {
+		j := i
+		for j < len(p) && p[j] == '[' {
+			j++
+		}
+		if j >= len(p) {
+			return nil, "", false
+		}
+		if p[j] == 'L' {
+			k := strings.IndexByte(p[j:], ';')
+			if k < 0 {
+				return nil, "", false
+			}
+			j += k
+		}
+		params = append(params, p[i:j+1])
+		i = j + 1
+	}
+	return params, desc[end+1:], true
+}
+
+// renderJavapArgs writes stack values as the source's constants: a
+// boolean parameter's 0/1 as false/true, a char's code as the character.
+func renderJavapArgs(vals, params []string) []string {
+	out := make([]string, len(vals))
+	for i, v := range vals {
+		out[i] = v
+		if v == "" || v == ArgUnknown {
+			continue
+		}
+		var n int64
+		if _, err := fmt.Sscan(v, &n); err != nil {
+			continue
+		}
+		switch params[i] {
+		case "Z":
+			out[i] = map[bool]string{true: "true", false: "false"}[n != 0]
+		case "C":
+			out[i] = string(rune(n))
+		}
+	}
 	return out
 }
 

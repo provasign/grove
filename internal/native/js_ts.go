@@ -352,6 +352,9 @@ func (jsTSAnalyzer) Analyze(ctx context.Context, req Request) Result {
 			// ExtDir: the declaring copy's install directory, when Node's
 			// resolution from the calling file loads another copy.
 			ExtDir string `json:"extDir"`
+			// Args: a call into Node's own modules: each argument's literal
+			// value as the checker types it, "" when it has none.
+			Args []string `json:"args"`
 		} `json:"calls"`
 		// Exts: constructions and type uses of another package's class,
 		// interface or type.
@@ -367,6 +370,8 @@ func (jsTSAnalyzer) Analyze(ctx context.Context, req Request) Result {
 			// ExtOwner: the class or interface of a member read (Node's
 			// KeyObject.type), as for a call.
 			ExtOwner string `json:"extOwner"`
+			// Args: a construction's constant arguments, as for a call.
+			Args []string `json:"args"`
 		} `json:"exts"`
 		Types []struct {
 			From     string `json:"from"`
@@ -415,7 +420,7 @@ func (jsTSAnalyzer) Analyze(ctx context.Context, req Request) Result {
 	}
 	calls := newPositionedEdges()
 	marks := resolvedMarks{}
-	extRefs := jsRefMarks{ext: resolvedMarks{}, cap: resolvedMarks{}, copies: resolvedMarks{}} // "npm:pkg#name@line:col" (core.EdgeExternalRef; node: modules core.EdgeCapabilityRef)
+	extRefs := jsRefMarks{ext: resolvedMarks{}, cap: resolvedMarks{}, copies: resolvedMarks{}, args: resolvedMarks{}} // "npm:pkg#name@line:col" (core.EdgeExternalRef; node: modules core.EdgeCapabilityRef)
 	for _, edge := range payload.Calls {
 		from, okFrom := symbols.atOrTopLevel(edge.From, edge.FromName, edge.FromLine)
 		if edge.Ext != "" {
@@ -428,6 +433,7 @@ func (jsTSAnalyzer) Analyze(ctx context.Context, req Request) Result {
 					}
 					extRefs.add(from.ID, "npm:"+edge.ExtPkg+"#"+name, edge.Line, edge.Col)
 					extRefs.copyOf(from.ID, "npm:"+edge.ExtPkg+"#"+name, edge.ExtDir, edge.Line, edge.Col)
+					extRefs.argsOf(from.ID, "npm:"+edge.ExtPkg+"#"+name, edge.Args, edge.Line, edge.Col)
 				}
 			}
 			continue
@@ -455,12 +461,14 @@ func (jsTSAnalyzer) Analyze(ctx context.Context, req Request) Result {
 			}
 			extRefs.add(from.ID, "npm:"+use.ExtPkg+"#"+name, use.Line, use.Col)
 			extRefs.copyOf(from.ID, "npm:"+use.ExtPkg+"#"+name, use.ExtDir, use.Line, use.Col)
+			extRefs.argsOf(from.ID, "npm:"+use.ExtPkg+"#"+name, use.Args, use.Line, use.Col)
 		}
 	}
 	edges = append(edges, marks.edges()...)
 	edges = append(edges, extRefs.ext.edgesOf(core.EdgeExternalRef)...)
 	edges = append(edges, extRefs.cap.edgesOf(core.EdgeCapabilityRef)...)
 	edges = append(edges, extRefs.copies.edgesOf(core.EdgeExternalCopy)...)
+	edges = append(edges, extRefs.args.edgesOf(core.EdgeCapabilityArg)...)
 	for _, edge := range payload.Types {
 		from, okFrom := symbols.atOrTopLevel(edge.From, edge.FromName, edge.FromLine)
 		to, okTo := symbols.at(edge.To, edge.ToName, edge.ToLine)
@@ -1004,6 +1012,20 @@ function declaringCopy(checker, sym, fromFile, pkg) {
 // same-named method do not share a key. A method of an object literal
 // bound to a variable (export const api = { get() {} }) is owned by that
 // variable. undefined for a top-level function or class.
+// constArg: an argument's constant value for a capability call: a string
+// or number literal type, or an object literal's name (WebCrypto's
+// algorithm parameters, {name: 'AES-GCM'}); "" otherwise.
+function constArg(checker, arg) {
+  const t = checker.getTypeAtLocation(arg);
+  if (t && t.isStringLiteral && t.isStringLiteral()) return t.value;
+  if (t && t.isNumberLiteral && t.isNumberLiteral()) return String(t.value);
+  if (ts.isObjectLiteralExpression(arg)) {
+    for (const p of arg.properties) {
+      if (ts.isPropertyAssignment(p) && p.name && p.name.getText() === 'name') return constArg(checker, p.initializer);
+    }
+  }
+  return '';
+}
 // webCryptoSymbol: the global crypto, or a member of WebCrypto's Crypto,
 // SubtleCrypto, CryptoKey or CryptoKeyPair.
 function webCryptoSymbol(sym) {
@@ -1180,6 +1202,7 @@ function visit(checker, options, host, sf, node, stack) {
     if (extPkg) {
       const at = sf.getLineAndCharacterOfPosition(expr.getStart(sf));
       const use = {from: rel(sf.fileName), fromName, fromLine, ext, extPkg, line: at.line + 1, col: at.character + 1};
+      if (extPkg.startsWith('node:') && node.arguments) use.args = node.arguments.map(a => constArg(checker, a));
       const extDir = declaringCopy(checker, sym, sf.fileName, extPkg);
       if (extDir) use.extDir = extDir;
       const key = JSON.stringify(use);
@@ -1203,6 +1226,7 @@ function visit(checker, options, host, sf, node, stack) {
         if (extDir) call.extDir = extDir;
         const owner = externalOwner(checker, sym);
         if (owner) call.extOwner = owner;
+        if (extPkg.startsWith('node:')) call.args = node.arguments.map(a => constArg(checker, a));
       }
       const key = JSON.stringify(call);
       if (!callKeys.has(key)) { callKeys.add(key); calls.push(call); }
@@ -1611,7 +1635,15 @@ func jsIdentifierName(s string) bool {
 // jsRefMarks routes a reference by package: Node's own modules ("node:")
 // are the platform, recorded only when on the capability allowlist; every
 // other package is an external reference.
-type jsRefMarks struct{ ext, cap, copies resolvedMarks }
+type jsRefMarks struct{ ext, cap, copies, args resolvedMarks }
+
+// argsOf records a capability call's constant arguments
+// (core.EdgeCapabilityArg).
+func (m jsRefMarks) argsOf(caller, key string, args []string, line, col int) {
+	if strings.HasPrefix(key, "npm:node:") && core.CapabilityKey(key) {
+		m.args.add(caller, core.CapabilityArgKey(key, args), line, col)
+	}
+}
 
 // copyOf records, for a reference whose declaring copy is not the one
 // Node's resolution loads from the calling file, that copy's directory

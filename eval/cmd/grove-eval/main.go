@@ -375,13 +375,16 @@ func cmdCrypto(args []string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Printf("%s (%s): oracle %d site(s), recorded %d, matched %d, missing %d, extra %d\n",
-		s.Repo, s.Language, s.Truth, s.Recorded, s.Matched, len(s.Missing), len(s.Extra))
+	fmt.Printf("%s (%s): oracle %d site(s), recorded %d, matched %d, missing %d, extra %d; constant arguments checked %d, differing %d\n",
+		s.Repo, s.Language, s.Truth, s.Recorded, s.Matched, len(s.Missing), len(s.Extra), s.ArgsChecked, len(s.ArgMismatch))
 	for _, m := range s.Missing {
 		fmt.Printf("  missing: %s %s:%d\n", m.Key, m.File, m.Line)
 	}
 	for _, e := range s.Extra {
 		fmt.Println("  extra:   " + e)
+	}
+	for _, e := range s.ArgMismatch {
+		fmt.Println("  args:    " + e)
 	}
 	if *out != "" {
 		js, _ := json.MarshalIndent(s, "", "  ")

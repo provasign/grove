@@ -1024,6 +1024,7 @@ func javacResolveScoped(ctx context.Context, req Request) ([]core.Edge, []string
 	}
 	extRefs := resolvedMarks{} // caller -> "jvm:pkg#Type.member@line:col" (core.EdgeExternalRef)
 	capRefs := resolvedMarks{} // caller -> "jvm:javax.crypto#Cipher.getInstance@line:col" (core.EdgeCapabilityRef)
+	capArgs := resolvedMarks{} // caller -> "jvm:javax.crypto#Cipher.getInstance=AES@line:col" (core.EdgeCapabilityArg)
 	for _, c := range payload.Exts {
 		if from, ok := symbols.at(c.From, c.FromName, c.FromLine); ok {
 			if key, ok := javaExternalKey(c.ExtPkg, c.ExtType, "", c.ExtPlatform); ok {
@@ -1042,6 +1043,7 @@ func javacResolveScoped(ctx context.Context, req Request) ([]core.Edge, []string
 					// A JDK call: kept only when it is a capability.
 					if key := "jvm:" + c.ExtPkg + "#" + c.ExtType + "." + c.Ext; core.CapabilityKey(key) {
 						capRefs.add(from.ID, key, c.Line, c.Col)
+						capArgs.add(from.ID, core.CapabilityArgKey(key, c.Args), c.Line, c.Col)
 					}
 				}
 			}
@@ -1122,6 +1124,7 @@ func javacResolveScoped(ctx context.Context, req Request) ([]core.Edge, []string
 	edges = append(edges, marks.edges()...)
 	edges = append(edges, extRefs.edgesOf(core.EdgeExternalRef)...)
 	edges = append(edges, capRefs.edgesOf(core.EdgeCapabilityRef)...)
+	edges = append(edges, capArgs.edgesOf(core.EdgeCapabilityArg)...)
 	for _, m := range payload.Members {
 		from, okFrom := symbols.at(m.From, m.FromName, m.FromLine)
 		to, okTo := symbols.at(m.To, m.ToName, m.ToLine)
@@ -1335,6 +1338,9 @@ type javacRef struct {
 	// type that is used (javacPayload.Exts).
 	ExtPkg  string `json:"extPkg"`
 	ExtType string `json:"extType"`
+	// Args: a platform call's compile-time constant arguments, "" for one
+	// that is not a constant (javac_resolver's constArgs).
+	Args []string `json:"args"`
 	// ExtPlatform: the type is declared in a named module of the JDK image,
 	// not in the project, a linked source root or a classpath jar.
 	ExtPlatform bool `json:"extPlatform"`

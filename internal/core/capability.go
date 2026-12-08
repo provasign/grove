@@ -1,6 +1,9 @@
 package core
 
-import "strings"
+import (
+	"net/url"
+	"strings"
+)
 
 // EdgeCapabilityRef records, on a caller (From == To), its calls into an
 // allowlist of standard-library packages whose use is a capability:
@@ -16,6 +19,47 @@ const EdgeCapabilityRef EdgeType = "capability-ref"
 // not the copy Node's resolution loads from the calling file (a package
 // re-exported through another): "npm:left-pad#leftPad=node_modules/wrap/node_modules/left-pad@4:10".
 const EdgeExternalCopy EdgeType = "external-copy"
+
+// EdgeCapabilityArg records, on a caller (From == To), the compile-time
+// constant arguments of a capability call, for the calls with at least one:
+// "jvm:javax.crypto#Cipher.getInstance=AES%2FGCM%2FNoPadding@12:20". Each
+// argument is query-escaped, "&" separates them, and an argument that is
+// not a constant is empty. A string is its value, a number its exact
+// decimal text, a boolean true or false.
+const EdgeCapabilityArg EdgeType = "capability-arg"
+
+// CapabilityArgKey is the marker name of a capability call's constant
+// arguments (EdgeCapabilityArg), or "" when none is a constant.
+func CapabilityArgKey(key string, args []string) string {
+	any := false
+	enc := make([]string, len(args))
+	for i, a := range args {
+		if a != "" {
+			any = true
+		}
+		enc[i] = url.QueryEscape(a)
+	}
+	if !any {
+		return ""
+	}
+	return key + "=" + strings.Join(enc, "&")
+}
+
+// ParseCapabilityArgKey takes a CapabilityArgKey apart.
+func ParseCapabilityArgKey(s string) (key string, args []string, ok bool) {
+	key, rest, ok := strings.Cut(s, "=")
+	if !ok {
+		return "", nil, false
+	}
+	for _, a := range strings.Split(rest, "&") {
+		v, err := url.QueryUnescape(a)
+		if err != nil {
+			return "", nil, false
+		}
+		args = append(args, v)
+	}
+	return key, args, true
+}
 
 // capabilityPackages is the recording allowlist per key space: a package
 // matches itself and, for an entry ending in "/" or ".", every package
