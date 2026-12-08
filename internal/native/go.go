@@ -7,8 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"go/ast"
-	"go/constant"
 	"go/build"
+	"go/constant"
 	"go/parser"
 	"go/token"
 	"go/types"
@@ -844,6 +844,55 @@ func goSemanticPackageEdges(root, pkgPath, dir string, files []string, symbolIdx
 		add(edge)
 	}
 
+	// refsOutsideBodies records the references in code no function body
+	// holds (a package-level initializer, a type declaration, a function's
+	// receiver, parameters and results) on the symbol declaring it: other
+	// modules' functions, types, values and fields, and capability APIs
+	// ([chacha20poly1305.NonceSize]byte, var h = sha256.New()).
+	refsOutsideBodies := func(ownerID string, parts []ast.Node) {
+		// The arguments of each call, by its called name's position.
+		callArgs := map[token.Pos][]ast.Expr{}
+		for _, part := range parts {
+			ast.Inspect(part, func(inner ast.Node) bool {
+				switch n := inner.(type) {
+				case *ast.CallExpr:
+					callArgs[goCalledName(n.Fun)] = n.Args
+				case *ast.Ident:
+					obj := info.Uses[n]
+					l, c := lines(n.Pos())
+					if fnObj, ok := obj.(*types.Func); ok {
+						if key, ok := goExternalRefKey(dir, fnObj, pkgDirsByImport, pkg); ok {
+							extRefs.add(ownerID, key, l, c)
+						} else if key, ok := goCapabilityRefKey(fnObj); ok {
+							capRefs.add(ownerID, key, l, c)
+							if args, ok := callArgs[n.Pos()]; ok {
+								capArgs.add(ownerID, core.CapabilityArgKey(key, goConstArgs(args, info)), l, c)
+							}
+						}
+						return true
+					}
+					if key, ok := goExternalTypeKey(dir, obj, pkgDirsByImport, pkg); ok {
+						extRefs.add(ownerID, key, l, c)
+					}
+					if key, ok := goExternalValueKey(dir, obj, pkgDirsByImport, pkg); ok {
+						extRefs.add(ownerID, key, l, c)
+					}
+					if key, ok := goCapabilityValueKey(obj); ok {
+						capRefs.add(ownerID, key, l, c)
+					}
+				case *ast.SelectorExpr:
+					if sel := info.Selections[n]; sel != nil && sel.Kind() == types.FieldVal && len(sel.Index()) == 1 {
+						if key, ok := goExternalFieldKey(dir, sel.Obj(), sel.Recv(), pkgDirsByImport, pkg); ok {
+							l, c := lines(n.Sel.Pos())
+							extRefs.add(ownerID, key, l, c)
+						}
+					}
+				}
+				return true
+			})
+		}
+	}
+
 	for fi, file := range parsed {
 		relPath := files[fi]
 		ast.Inspect(file, func(node ast.Node) bool {
@@ -852,15 +901,11 @@ func goSemanticPackageEdges(root, pkgPath, dir string, files []string, symbolIdx
 				// struct field, an embedded type, an alias): recorded on
 				// the declared type, which is what an edit would touch.
 				if owner, ok := symbolIdx.byType[dir+"\x00"+spec.Name.Name]; ok && owner.FilePath == relPath {
-					ast.Inspect(spec.Type, func(inner ast.Node) bool {
-						if id, ok := inner.(*ast.Ident); ok {
-							if key, ok := goExternalTypeKey(dir, info.Uses[id], pkgDirsByImport, pkg); ok {
-								line, col := lines(id.Pos())
-								extRefs.add(owner.ID, key, line, col)
-							}
-						}
-						return true
-					})
+					parts := []ast.Node{spec.Type}
+					if spec.TypeParams != nil {
+						parts = append(parts, spec.TypeParams)
+					}
+					refsOutsideBodies(owner.ID, parts)
 				}
 				return false
 			}
@@ -886,47 +931,7 @@ func goSemanticPackageEdges(root, pkgPath, dir string, files []string, symbolIdx
 					for _, v := range vs.Values {
 						parts = append(parts, v)
 					}
-					// The arguments of each call, by its called name's position.
-					callArgs := map[token.Pos][]ast.Expr{}
-					for _, part := range parts {
-						ast.Inspect(part, func(inner ast.Node) bool {
-							switch n := inner.(type) {
-							case *ast.CallExpr:
-								callArgs[goCalledName(n.Fun)] = n.Args
-							case *ast.Ident:
-								obj := info.Uses[n]
-								l, c := lines(n.Pos())
-								if fnObj, ok := obj.(*types.Func); ok {
-									if key, ok := goExternalRefKey(dir, fnObj, pkgDirsByImport, pkg); ok {
-										extRefs.add(owner.ID, key, l, c)
-									} else if key, ok := goCapabilityRefKey(fnObj); ok {
-										capRefs.add(owner.ID, key, l, c)
-										if args, ok := callArgs[n.Pos()]; ok {
-											capArgs.add(owner.ID, core.CapabilityArgKey(key, goConstArgs(args, info)), l, c)
-										}
-									}
-									return true
-								}
-								if key, ok := goExternalTypeKey(dir, obj, pkgDirsByImport, pkg); ok {
-									extRefs.add(owner.ID, key, l, c)
-								}
-								if key, ok := goExternalValueKey(dir, obj, pkgDirsByImport, pkg); ok {
-									extRefs.add(owner.ID, key, l, c)
-								}
-								if key, ok := goCapabilityValueKey(obj); ok {
-									capRefs.add(owner.ID, key, l, c)
-								}
-							case *ast.SelectorExpr:
-								if sel := info.Selections[n]; sel != nil && sel.Kind() == types.FieldVal && len(sel.Index()) == 1 {
-									if key, ok := goExternalFieldKey(dir, sel.Obj(), sel.Recv(), pkgDirsByImport, pkg); ok {
-										l, c := lines(n.Sel.Pos())
-										extRefs.add(owner.ID, key, l, c)
-									}
-								}
-							}
-							return true
-						})
-					}
+					refsOutsideBodies(owner.ID, parts)
 				}
 				return false
 			}
@@ -950,8 +955,8 @@ func goSemanticPackageEdges(root, pkgPath, dir string, files []string, symbolIdx
 			// signature change breaks just like a call. Inspect visits the
 			// CallExpr before its Fun, so the set is filled in time.
 			called := map[token.Pos]bool{}
-			// Another module's types named in the receiver, parameters
-			// and results: the body walk below does not visit them.
+			// The receiver, parameters and results: the body walk below
+			// does not visit them.
 			var header []ast.Node
 			if fn.Recv != nil {
 				header = append(header, fn.Recv)
@@ -959,17 +964,7 @@ func goSemanticPackageEdges(root, pkgPath, dir string, files []string, symbolIdx
 			if fn.Type != nil {
 				header = append(header, fn.Type)
 			}
-			for _, part := range header {
-				ast.Inspect(part, func(inner ast.Node) bool {
-					if id, ok := inner.(*ast.Ident); ok {
-						if key, ok := goExternalTypeKey(dir, info.Uses[id], pkgDirsByImport, pkg); ok {
-							line, col := lines(id.Pos())
-							extRefs.add(caller.ID, key, line, col)
-						}
-					}
-					return true
-				})
-			}
+			refsOutsideBodies(caller.ID, header)
 			ast.Inspect(fn.Body, func(inner ast.Node) bool {
 				switch n := inner.(type) {
 				case *ast.CallExpr:

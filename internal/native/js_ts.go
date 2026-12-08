@@ -1378,6 +1378,11 @@ function isValueReference(node) {
        ts.isInterfaceDeclaration(p) || ts.isTypeAliasDeclaration(p) || ts.isEnumDeclaration(p) || ts.isEnumMember(p) ||
        ts.isPropertySignature(p) || ts.isMethodSignature(p) || ts.isLabeledStatement(p)) && p.name === node) return false;
   if (ts.isJsxOpeningElement(p) || ts.isJsxSelfClosingElement(p) || ts.isJsxClosingElement(p) || ts.isJsxAttribute(p)) return false;
+  // const { createHash: h } = require("crypto"): CommonJS's import, as
+  // the shorthand form is. A nested pattern (constants: { X }) reads.
+  if (ts.isBindingElement(p) && p.propertyName === node && ts.isIdentifier(p.name) && ts.isObjectBindingPattern(p.parent) &&
+      ts.isVariableDeclaration(p.parent.parent) && p.parent.parent.initializer && ts.isCallExpression(p.parent.parent.initializer) &&
+      ts.isIdentifier(p.parent.parent.initializer.expression) && p.parent.parent.initializer.expression.text === "require") return false;
   return true;
 }
 // memberDeclInfo is declInfo restricted to members: a property, accessor or

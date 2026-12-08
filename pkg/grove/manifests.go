@@ -95,6 +95,15 @@ func ResolvedDependencies(root string) []ResolvedDependency {
 	return result
 }
 
+// RepositoryDependencies reads the versions the repository's build files
+// state now, as ResolvedDependencies does but reading nothing outside root
+// (a go.work above the repository is a developer's workspace, not part of
+// it) and not the versions the index was built with: what a bill of
+// materials for the repository lists. It runs no package manager.
+func RepositoryDependencies(root string) []ResolvedDependency {
+	return manifest.ScanResolvedRepository(filepath.Clean(root))
+}
+
 // DependencyOf names the dependency, and its version, that the reference at
 // file (repo-relative) to key builds against. deps is
 // ResolvedDependencies(root). ok is false when nothing in the repository's

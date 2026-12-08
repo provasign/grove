@@ -114,7 +114,14 @@ func goWorkDiscovered(root string) (string, bool) {
 // modules from go.mod (with go.work), npm packages from package-lock.json.
 // It runs no package manager and reads nothing outside root except a
 // go.work above it.
-func ScanResolved(root string) []Resolved {
+func ScanResolved(root string) []Resolved { return scanResolved(root, true) }
+
+// ScanResolvedRepository is ScanResolved reading nothing outside root: a
+// go.work above the repository (a developer's workspace) is not applied,
+// so each Go module states its own go.mod's versions.
+func ScanResolvedRepository(root string) []Resolved { return scanResolved(root, false) }
+
+func scanResolved(root string, followWork bool) []Resolved {
 	root = filepath.Clean(root)
 	dirs := append([]string{root}, nestedManifestDirs(root)...)
 	var out []Resolved
@@ -123,7 +130,7 @@ func ScanResolved(root string) []Resolved {
 		if scope == "." {
 			scope = ""
 		}
-		out = append(out, resolvedGo(root, dir, scope)...)
+		out = append(out, resolvedGo(root, dir, scope, followWork)...)
 		if npm := resolvedNPM(dir, scope); len(npm) > 0 {
 			out = append(out, npm...)
 		} else if _, err := os.Stat(filepath.Join(dir, "package.json")); err == nil {
@@ -170,7 +177,7 @@ func joinScope(scope, file string) string {
 // indirect ones included, at the selected version. In a go.work the
 // selection is the highest version any member requires, and members are
 // built from their directories.
-func resolvedGo(root, dir, scope string) []Resolved {
+func resolvedGo(root, dir, scope string, followWork bool) []Resolved {
 	data, err := os.ReadFile(filepath.Join(dir, "go.mod"))
 	if err != nil {
 		return nil
@@ -208,7 +215,7 @@ func resolvedGo(root, dir, scope string) []Resolved {
 	// go.work: only the repository's root module is built in a workspace,
 	// and only one above the repository (as the Go pass decides).
 	workFile, inWork := "", false
-	if filepath.Clean(dir) == filepath.Clean(root) {
+	if followWork && filepath.Clean(dir) == filepath.Clean(root) {
 		workFile, inWork = goWorkFor(filepath.Clean(root))
 	}
 	var wdata []byte
@@ -308,16 +315,18 @@ func resolvedNPM(dir, scope string) []Resolved {
 	var out []Resolved
 	if len(lock.Packages) > 0 {
 		for p, e := range lock.Packages {
-			name := npmNameFromPath(p)
-			if name == "" {
+			installed := npmNameFromPath(p)
+			if installed == "" {
 				continue // the root project, or a workspace directory
 			}
+			name := installed
 			if e.Name != "" && e.Name != name {
 				name = e.Name // an alias: "node_modules/x": {"name": "real"}
 			}
 			r := Resolved{Scope: scope, Ecosystem: "npm", Name: name, Version: e.Version, Evidence: EvidenceLocked,
 				Source: source, Path: p, Dev: e.Dev, Local: e.Link}
-			r.Direct = direct[name] && p == "node_modules/"+name
+			// package.json names the install name, an alias's included.
+			r.Direct = direct[installed] && p == "node_modules/"+installed
 			if e.Link {
 				r.Note = "linked to a local directory"
 			}
@@ -327,10 +336,17 @@ func resolvedNPM(dir, scope string) []Resolved {
 	}
 	var walk func(prefix string, deps map[string]npmV1Dep)
 	walk = func(prefix string, deps map[string]npmV1Dep) {
-		for name, d := range deps {
-			p := prefix + "node_modules/" + name
-			r := Resolved{Scope: scope, Ecosystem: "npm", Name: name, Version: d.Version, Evidence: EvidenceLocked,
-				Source: source, Path: p, Dev: d.Dev, Direct: prefix == "" && direct[name]}
+		for installed, d := range deps {
+			p := prefix + "node_modules/" + installed
+			name, version := installed, d.Version
+			if real, ok := strings.CutPrefix(version, "npm:"); ok {
+				// an alias: "x": {"version": "npm:real@1.0.0"}
+				if at := strings.LastIndexByte(real, '@'); at > 0 {
+					name, version = real[:at], real[at+1:]
+				}
+			}
+			r := Resolved{Scope: scope, Ecosystem: "npm", Name: name, Version: version, Evidence: EvidenceLocked,
+				Source: source, Path: p, Dev: d.Dev, Direct: prefix == "" && direct[installed]}
 			if strings.HasPrefix(d.Version, "file:") || strings.HasPrefix(d.Version, "link:") {
 				r.Local, r.Version, r.Note = true, "", "linked to a local directory"
 			}

@@ -112,8 +112,9 @@ const externalRefScanKeys = 3
 // names, by call or as a value, a function, method or type another module
 // declares under one of keys, ordered by file and line. Go, Java,
 // JavaScript/TypeScript and Python record them. A Go reference outside any
-// function (a package-level variable's type, a struct field's type) is not
-// recorded.
+// function body (a package-level variable's type or initializer, a struct
+// field's type, a function's parameters and results) is recorded on the
+// declaring type, variable or function.
 func (r *Reader) ExternalRefs(ctx context.Context, keys []string) ([]ExternalRef, error) {
 	if len(keys) == 0 {
 		return nil, nil

@@ -1085,6 +1085,52 @@ Measured 2026-12-08. What is not followed: lambdas over standard-library generic
 the common collection operations, smart casts other than `is`/`!is` on a name, and receiver
 lambdas (`T.() -> R`) of library DSL builders.
 
+## Cryptography references (`crypto`)
+
+What a cryptography bill of materials reads: every reference into Go's `crypto` packages and
+`golang.org/x/crypto`, the JDK's `java.security`, `javax.crypto` and `javax.net.ssl`, and Node's
+`crypto` and `tls` modules with WebCrypto, with the constant arguments of each capability call.
+`crypto` indexes a repository in place and compares the capability and external-reference records
+in that scope with a compiler oracle, site by site (key, file, line), and the arguments call by
+call:
+
+- Go: `go/packages` with types, under the default build and each build tag the files name;
+  functions, methods, package-level constants and variables, and fields selected directly on
+  another module's struct (as grove keys them). Type names are listed apart (`typeKeys`): grove
+  records other modules' types as external references, standard-library ones not at all.
+- Java: javac against the classpath the index recorded, then `javap -c -l`, simulating the
+  operand stack in straight-line code for constant arguments. javac inlines JDK compile-time
+  constants (`Cipher.ENCRYPT_MODE`), so a source scan (comments, strings and imports blanked;
+  qualified, wildcard-imported and static-imported names; each confirmed a constant by
+  `javap -constants`) adds those sites.
+- TypeScript and JavaScript: the TypeScript checker over the repository's files (`allowJs`),
+  every identifier resolving into the scope, outside types and imports. A CommonJS binding
+  (`const { createHash } = require("crypto")`) is an import, not a site.
+
+```bash
+grove-eval crypto --repo DIR --lang go|java|ts [--out FILE]   # FILE: the oracle's sites, as JSON
+```
+
+| Repository | Language | Sites | Missing | Extra | Constant arguments compared | Differing |
+|---|---|---|---|---|---|---|
+| go-jose v4 | Go | 402 | 0 | 0 | 151 | 0 |
+| pion/dtls v3 | Go | 703 | 0 | 0 | 179 | 0 |
+| go-spiffe v2 | Go | 157 | 0 | 0 | 42 | 0 |
+| age v1.2.1 (held out) | Go | 145 | 0 | 0 | 31 | 0 |
+| pion/srtp v3.0.4 (held out) | Go | 44 | 0 | 0 | 34 | 0 |
+| commons-codec | Java | 135 | 0 | 0 | 80 | 0 |
+| commons-net | Java | 114 | 0 | 0 | 62 | 0 |
+| commons-compress | Java | 40 | 0 | 0 | 27 | 0 |
+| JDK constants fixture | Java | 16 | 0 | 0 | 2 | 0 |
+| jose | TypeScript | 332 | 0 | 0 | 118 | 0 |
+| uuid | TypeScript | 13 | 0 | 0 | 5 | 0 |
+| minimal project, no tsconfig | TypeScript | 2 | 0 | 0 | 0 | 0 |
+| paseto v3.1.4 (held out) | JavaScript | 120 | 0 | 0 | 62 | 0 |
+
+Measured 2026-12-08. The held-out repositories were scored once the others passed; each found a
+gap, since fixed: Go references in struct field types and function signatures (age), a field
+read on an x/crypto struct missing from the oracle (age), a renamed `require` binding (paseto).
+
 ## Roadmap
 
 - raise the flask tests-edge hit rate: werkzeug test-client indirection

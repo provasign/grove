@@ -63,6 +63,10 @@ type CryptoScore struct {
 	ArgsChecked int          `json:"argsChecked"`
 	ArgMismatch []string     `json:"argMismatch,omitempty"`
 	Sites       []CryptoSite `json:"sites"` // the oracle's, for checking a CBOM
+	// TypeKeys: type names in scope the oracle saw (grove records type
+	// uses of other modules' types as external references; a CBOM may list
+	// them).
+	TypeKeys []string `json:"typeKeys,omitempty"`
 }
 
 // GoCryptoKey: a grove key ("go:crypto/sha256#New") in the Go
@@ -209,7 +213,31 @@ func goCryptoSites(root string, pkgs []*packages.Package, seen, typeKeys, loaded
 				newFile[rel] = true
 			}
 			calls := map[*ast.Ident]*ast.CallExpr{}
+			// fields: x.Field selected directly on a value of another
+			// module's struct (not promoted), keyed by the struct.
+			fields := map[*ast.Ident]string{}
 			ast.Inspect(f, func(n ast.Node) bool {
+				if se, ok := n.(*ast.SelectorExpr); ok {
+					if sel := p.TypesInfo.Selections[se]; sel != nil && sel.Kind() == types.FieldVal && len(sel.Index()) == 1 {
+						if v, ok := sel.Obj().(*types.Var); ok && v.Pkg() != nil && goCryptoPackage(v.Pkg().Path()) &&
+							strings.Contains(strings.SplitN(v.Pkg().Path(), "/", 2)[0], ".") {
+							t := sel.Recv()
+							if ptr, ok := t.(*types.Pointer); ok {
+								t = ptr.Elem()
+							}
+							owner := ""
+							switch n := t.(type) {
+							case *types.Named:
+								owner = n.Obj().Name()
+							case *types.Alias:
+								owner = n.Obj().Name()
+							}
+							if owner != "" {
+								fields[se.Sel] = "go:" + v.Pkg().Path() + "#" + owner + "." + v.Name()
+							}
+						}
+					}
+				}
 				if c, ok := n.(*ast.CallExpr); ok {
 					switch fn := ast.Unparen(c.Fun).(type) {
 					case *ast.Ident:
@@ -239,6 +267,9 @@ func goCryptoSites(root string, pkgs []*packages.Package, seen, typeKeys, loaded
 					return true
 				}
 				key, ok := goCryptoKey(obj)
+				if fk, isField := fields[id]; isField {
+					key, ok = fk, true
+				}
 				if !ok {
 					return true
 				}
@@ -398,6 +429,10 @@ func ScoreCrypto(ctx context.Context, root, language string, oracle func() ([]Cr
 		return score, err
 	}
 	score.Sites = truth
+	for k := range typeKeys {
+		score.TypeKeys = append(score.TypeKeys, k)
+	}
+	sort.Strings(score.TypeKeys)
 	r, err := grove.OpenReader(root)
 	if err != nil {
 		return score, err

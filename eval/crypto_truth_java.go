@@ -132,8 +132,236 @@ func JavaCryptoTruth(ctx context.Context, root string) ([]CryptoSite, error) {
 		}
 		sites = readJavapCrypto(string(dump), byPkgFile, decl, seen, sites)
 	}
+	sites = append(sites, javaInlinedConstantSites(sources, root, decl, seen)...)
 	sortCryptoSites(sites)
 	return sites, nil
+}
+
+var (
+	javaImportRe    = regexp.MustCompile(`(?m)^\s*import\s+(static\s+)?([\w.]+)(\.\*)?\s*;`)
+	javaQualFieldRe = regexp.MustCompile(`\b((?:[a-z_]\w*\.)+)?([A-Z]\w*)\s*\.\s*([A-Za-z_]\w*)\b`)
+	javaBareIdentRe = regexp.MustCompile(`[A-Za-z_$][\w$]*`)
+	javapConstantRe = regexp.MustCompile(`static final [\w.\[\]]+ (\w+) = `)
+)
+
+// javaInlinedConstantSites finds what the bytecode cannot show: a source's
+// uses of a JDK compile-time constant in the cryptography scope
+// (Cipher.ENCRYPT_MODE, javax.crypto.Cipher.WRAP_MODE, a static import's
+// bare name), which javac inlines. Comments, strings and imports are
+// blanked first; each candidate is kept only when javap -constants shows
+// the field is a constant of that class or a supertype.
+func javaInlinedConstantSites(sources []string, root string, decl *jdkDeclarer, seen map[string]bool) []CryptoSite {
+	var out []CryptoSite
+	for _, p := range sources {
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			continue
+		}
+		rel, _ := filepath.Rel(root, p)
+		rel = filepath.ToSlash(rel)
+		explicit := map[string]string{} // simple name -> package/Class
+		var wildcard []string           // packages
+		staticNames := map[string]string{}
+		var staticAll []string
+		for _, m := range javaImportRe.FindAllStringSubmatch(string(raw), -1) {
+			name := m[2]
+			switch {
+			case m[1] == "" && m[3] == "":
+				i := strings.LastIndexByte(name, '.')
+				explicit[name[i+1:]] = strings.ReplaceAll(name[:i], ".", "/") + "/" + name[i+1:]
+			case m[1] == "" && m[3] != "":
+				wildcard = append(wildcard, strings.ReplaceAll(name, ".", "/"))
+			case m[1] != "" && m[3] == "":
+				i := strings.LastIndexByte(name, '.')
+				staticNames[name[i+1:]] = javaInternalClass(name[:i])
+			default:
+				staticAll = append(staticAll, javaInternalClass(name))
+			}
+		}
+		src := blankJava(raw)
+		lineOf := func(off int) (int, int) {
+			line := 1 + strings.Count(src[:off], "\n")
+			return line, off - strings.LastIndexByte(src[:off], '\n')
+		}
+		add := func(class, field string, off int) {
+			pkgDir := class[:max(strings.LastIndexByte(class, '/'), 0)]
+			if !javaCryptoPackage(strings.ReplaceAll(pkgDir, "/", ".")) {
+				return
+			}
+			owner := decl.constantOwner(class, field)
+			if owner == "" {
+				return
+			}
+			oi := strings.LastIndexByte(owner, '/')
+			key := "jvm:" + strings.ReplaceAll(owner[:oi], "/", ".") + "#" + owner[oi+1:] + "." + field
+			line, col := lineOf(off)
+			id := fmt.Sprintf("%s %s:%d:%d", key, rel, line, col)
+			if seen[id] {
+				return
+			}
+			seen[id] = true
+			out = append(out, CryptoSite{Key: key, File: rel, Line: line, Col: col})
+		}
+		for _, m := range javaQualFieldRe.FindAllStringSubmatchIndex(src, -1) {
+			if m[0] > 0 && (src[m[0]-1] == '.' || src[m[0]-1] == '$') {
+				continue
+			}
+			rest := strings.TrimLeft(src[m[1]:], " \t\r\n")
+			if strings.HasPrefix(rest, "(") {
+				continue // a method call: in the bytecode
+			}
+			typ, field := src[m[4]:m[5]], src[m[6]:m[7]]
+			fieldOff := m[6]
+			if m[2] >= 0 {
+				add(strings.ReplaceAll(src[m[2]:m[3]], ".", "/")+typ, field, fieldOff)
+				continue
+			}
+			if c, ok := explicit[typ]; ok {
+				add(c, field, fieldOff)
+				continue
+			}
+			for _, w := range wildcard {
+				if decl.class(w+"/"+typ) != nil {
+					add(w+"/"+typ, field, fieldOff)
+					break
+				}
+			}
+		}
+		if len(staticNames) == 0 && len(staticAll) == 0 {
+			continue
+		}
+		for _, m := range javaBareIdentRe.FindAllStringIndex(src, -1) {
+			if m[0] > 0 && src[m[0]-1] == '.' {
+				continue
+			}
+			name := src[m[0]:m[1]]
+			if c, ok := staticNames[name]; ok {
+				add(c, name, m[0])
+				continue
+			}
+			for _, c := range staticAll {
+				if decl.constantOwner(c, name) != "" {
+					add(c, name, m[0])
+					break
+				}
+			}
+		}
+	}
+	return out
+}
+
+// javaInternalClass: a.b.C (a type's canonical name) as a/b/C; a nested
+// type's dots after the first capitalized part become $.
+func javaInternalClass(name string) string {
+	parts := strings.Split(name, ".")
+	for i, p := range parts {
+		if p != "" && p[0] >= 'A' && p[0] <= 'Z' {
+			return strings.Join(parts[:i], "/") + "/" + strings.Join(parts[i:], "$")
+		}
+	}
+	return strings.ReplaceAll(name, ".", "/")
+}
+
+// blankJava: Java source with comments, string, char and text-block
+// contents, and import lines replaced by spaces (newlines kept), so
+// offsets are unchanged.
+func blankJava(src []byte) string {
+	b := []byte(string(src))
+	blank := func(i, j int) {
+		for k := i; k < j && k < len(b); k++ {
+			if b[k] != '\n' {
+				b[k] = ' '
+			}
+		}
+	}
+	for i := 0; i < len(b); {
+		switch {
+		case b[i] == '/' && i+1 < len(b) && b[i+1] == '/':
+			j := i
+			for j < len(b) && b[j] != '\n' {
+				j++
+			}
+			blank(i, j)
+			i = j
+		case b[i] == '/' && i+1 < len(b) && b[i+1] == '*':
+			j := strings.Index(string(b[i+2:]), "*/")
+			end := len(b)
+			if j >= 0 {
+				end = i + 2 + j + 2
+			}
+			blank(i, end)
+			i = end
+		case b[i] == '"' && i+2 < len(b) && b[i+1] == '"' && b[i+2] == '"':
+			j := strings.Index(string(b[i+3:]), `"""`)
+			end := len(b)
+			if j >= 0 {
+				end = i + 3 + j + 3
+			}
+			blank(i, end)
+			i = end
+		case b[i] == '"' || b[i] == '\'':
+			q := b[i]
+			j := i + 1
+			for j < len(b) && b[j] != q && b[j] != '\n' {
+				if b[j] == '\\' {
+					j++
+				}
+				j++
+			}
+			blank(i, j+1)
+			i = j + 1
+		default:
+			i++
+		}
+	}
+	s := string(b)
+	for _, m := range javaImportRe.FindAllStringIndex(s, -1) {
+		blank(m[0], m[1])
+	}
+	for _, m := range javaPackageRe.FindAllStringIndex(s, -1) {
+		blank(m[0], m[1])
+	}
+	return string(b)
+}
+
+// constantOwner: the class (internal name) declaring field as a
+// compile-time constant, class or one of its supertypes; "" when none.
+func (d *jdkDeclarer) constantOwner(class, field string) string {
+	queue, seen := []string{class}, map[string]bool{}
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		if cur == "" || seen[cur] {
+			continue
+		}
+		seen[cur] = true
+		if d.constants(cur)[field] {
+			return cur
+		}
+		if c := d.class(cur); c != nil {
+			for _, s := range append([]string{c.super}, c.ifaces...) {
+				if s != "" {
+					queue = append(queue, javaInternalClass(strings.SplitN(s, "<", 2)[0]))
+				}
+			}
+		}
+	}
+	return ""
+}
+
+// constants: a JDK class's compile-time constant fields.
+func (d *jdkDeclarer) constants(class string) map[string]bool {
+	if c, ok := d.consts[class]; ok {
+		return c
+	}
+	c := map[string]bool{}
+	if out, err := exec.CommandContext(d.ctx, jdkTool("javap"), "-constants", strings.ReplaceAll(class, "/", ".")).Output(); err == nil {
+		for _, m := range javapConstantRe.FindAllStringSubmatch(string(out), -1) {
+			c[m[1]] = true
+		}
+	}
+	d.consts[class] = c
+	return c
 }
 
 // javapInsn is one scope instruction of a method, before its line is known.
@@ -501,8 +729,9 @@ func javapSourceOf(dump, header, pkg string, byPkgFile map[string]string) string
 // jdkDeclarer finds the JDK class that declares a member a bytecode
 // instruction names on a subclass, with javap on the JDK's classes.
 type jdkDeclarer struct {
-	ctx   context.Context
-	cache map[string]*jdkClass
+	ctx    context.Context
+	cache  map[string]*jdkClass
+	consts map[string]map[string]bool
 }
 
 type jdkClass struct {
@@ -512,7 +741,7 @@ type jdkClass struct {
 }
 
 func newJDKDeclarer(ctx context.Context) *jdkDeclarer {
-	return &jdkDeclarer{ctx: ctx, cache: map[string]*jdkClass{}}
+	return &jdkDeclarer{ctx: ctx, cache: map[string]*jdkClass{}, consts: map[string]map[string]bool{}}
 }
 
 var (

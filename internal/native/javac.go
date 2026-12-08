@@ -1118,6 +1118,12 @@ func javacResolveScoped(ctx context.Context, req Request) ([]core.Edge, []string
 		if from, ok := symbols.at(m.From, m.FromName, m.FromLine); ok {
 			if key, ok := javaExternalKey(m.ExtPkg, m.ExtType, m.Ext, m.ExtPlatform); ok {
 				extRefs.add(from.ID, key, m.Line, m.Col)
+			} else if m.ExtType != "" && m.Ext != "class" && (m.ExtPlatform || javaPlatformPackage(m.ExtPkg)) {
+				// A JDK field (Cipher.ENCRYPT_MODE, MGF1ParameterSpec.SHA256):
+				// kept, as a call is, when it is a capability.
+				if key := "jvm:" + m.ExtPkg + "#" + m.ExtType + "." + m.Ext; core.CapabilityKey(key) {
+					capRefs.add(from.ID, key, m.Line, m.Col)
+				}
 			}
 		}
 	}

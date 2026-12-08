@@ -97,7 +97,21 @@ function ownerName(sym) {
   return undefined;
 }
 
+// requireBinding: a name bound straight from require() (const { createHash }
+// = require("crypto"), { createHash: h }), CommonJS's import: a nested
+// pattern (constants: { RSA_NO_PADDING }) reads a member and is a use.
+function requireBinding(node) {
+  const el = node.parent;
+  if (!el || !ts.isBindingElement(el) || (el.name !== node && el.propertyName !== node) || !ts.isIdentifier(el.name)) return false;
+  const pattern = el.parent;
+  const decl = pattern && pattern.parent;
+  if (!pattern || !ts.isObjectBindingPattern(pattern) || !decl || !ts.isVariableDeclaration(decl) || !decl.initializer) return false;
+  const init = decl.initializer;
+  return ts.isCallExpression(init) && ts.isIdentifier(init.expression) && init.expression.text === "require";
+}
+
 function inTypeOrImport(node) {
+  if (requireBinding(node)) return true;
   for (let n = node.parent; n; n = n.parent) {
     if (ts.isTypeNode(n) || ts.isImportDeclaration(n) || ts.isExportDeclaration(n) || ts.isImportEqualsDeclaration(n) ||
         ts.isExportAssignment(n) && ts.isIdentifier(n.expression) ||

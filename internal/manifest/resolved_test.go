@@ -166,3 +166,53 @@ func TestResolvedGoWorkScope(t *testing.T) {
 		t.Errorf("recorded workspace not followed: %+v", x)
 	}
 }
+
+// ScanResolvedRepository reads nothing outside the repository: a go.work
+// above it leaves each module's own versions, and its members are not
+// marked local.
+func TestScanResolvedRepositoryIgnoresOuterWork(t *testing.T) {
+	parent := t.TempDir()
+	write(t, filepath.Join(parent, "go.work"), "go 1.22\n\nuse (\n\t./app\n\t./lib\n\t./other\n)\n")
+	write(t, filepath.Join(parent, "app/go.mod"), "module example.com/app\n\ngo 1.22\n\nrequire (\n\texample.com/lib v1.0.0\n\texample.com/x v1.1.0\n)\n")
+	write(t, filepath.Join(parent, "lib/go.mod"), "module example.com/lib\n\ngo 1.22\n")
+	write(t, filepath.Join(parent, "other/go.mod"), "module example.com/other\n\ngo 1.22\n\nrequire example.com/x v1.4.0\n")
+	app := filepath.Join(parent, "app")
+	WriteGoWorkspaceUsed(app, filepath.Join(parent, "go.work"))
+	rs := ScanResolvedRepository(app)
+	if x := findResolved(rs, "", "example.com/x", ""); x == nil || x.Version != "v1.1.0" || x.Source != "go.mod" {
+		t.Errorf("x = %+v, want v1.1.0 from go.mod", x)
+	}
+	if lib := findResolved(rs, "", "example.com/lib", ""); lib == nil || lib.Local || lib.Version != "v1.0.0" {
+		t.Errorf("lib = %+v, want v1.0.0 from go.mod", lib)
+	}
+	if x := findResolved(ScanResolved(app), "", "example.com/x", ""); x == nil || x.Version != "v1.4.0" {
+		t.Errorf("ScanResolved no longer follows the recorded go.work: %+v", x)
+	}
+}
+
+// An npm alias ("x": "npm:real@^1") is the real package, installed under
+// the alias's name, which is what package.json names: lockfile v3 and v1.
+func TestResolvedNPMAlias(t *testing.T) {
+	for _, lock := range []string{
+		`{"lockfileVersion":3,"packages":{"":{"name":"app"},
+"node_modules/sw-cjs":{"name":"string-width","version":"4.2.3"},
+"node_modules/string-width":{"version":"5.1.2"}}}`,
+		`{"lockfileVersion":1,"dependencies":{
+"sw-cjs":{"version":"npm:string-width@4.2.3"},
+"string-width":{"version":"5.1.2"}}}`,
+	} {
+		root := t.TempDir()
+		write(t, filepath.Join(root, "package.json"), `{"name":"app","dependencies":{"sw-cjs":"npm:string-width@^4","string-width":"^5"}}`)
+		write(t, filepath.Join(root, "package-lock.json"), lock)
+		rs := ScanResolved(root)
+		if a := findResolved(rs, "", "string-width", "node_modules/sw-cjs"); a == nil || a.Version != "4.2.3" || !a.Direct {
+			t.Errorf("alias = %+v", a)
+		}
+		if b := findResolved(rs, "", "string-width", "node_modules/string-width"); b == nil || b.Version != "5.1.2" || !b.Direct {
+			t.Errorf("plain = %+v", b)
+		}
+		if findResolved(rs, "", "sw-cjs", "") != nil {
+			t.Error("the alias listed as a package")
+		}
+	}
+}
