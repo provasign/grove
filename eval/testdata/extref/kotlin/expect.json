@@ -1,9 +1,163 @@
 {
   "language": "kotlin",
-  "requires": ["java", "mvn"],
+  "requires": [
+    "java",
+    "mvn"
+  ],
   "sites": [
-    {"key": "jvm:example.lib#Codec", "file": "src/main/kotlin/app/Main.kt", "line": 5, "dependency": "example.lib:codec", "version": "2.1"},
-    {"key": "jvm:example.lib#Codec.LIMIT", "file": "src/main/kotlin/app/Main.kt", "line": 6, "dependency": "example.lib:codec", "version": "2.1"},
-    {"key": "jvm:example.lib#Codec.Codec", "file": "src/main/kotlin/app/Main.kt", "line": 10, "dependency": "example.lib:codec", "version": "2.1"}
+    {
+      "key": "jvm:example.lib#Codec",
+      "file": "src/main/kotlin/app/Main.kt",
+      "line": 6,
+      "dependency": "example.lib:codec",
+      "version": "3.0"
+    },
+    {
+      "key": "jvm:example.lib#Codec.parse",
+      "file": "src/main/kotlin/app/Main.kt",
+      "line": 7,
+      "dependency": "example.lib:codec",
+      "version": "3.0"
+    },
+    {
+      "key": "jvm:example.lib#Options",
+      "file": "src/main/kotlin/app/Main.kt",
+      "line": 8,
+      "dependency": "example.lib:codec",
+      "version": "3.0"
+    },
+    {
+      "key": "jvm:example.lib#Codec.options",
+      "file": "src/main/kotlin/app/Main.kt",
+      "line": 8,
+      "dependency": "example.lib:codec",
+      "version": "3.0"
+    },
+    {
+      "key": "jvm:example.lib#Options.withStrict",
+      "file": "src/main/kotlin/app/Main.kt",
+      "line": 8,
+      "dependency": "example.lib:codec",
+      "version": "3.0"
+    },
+    {
+      "key": "jvm:example.lib#Codec",
+      "file": "src/main/kotlin/app/Main.kt",
+      "line": 11,
+      "dependency": "example.lib:codec",
+      "version": "3.0"
+    },
+    {
+      "key": "jvm:example.lib#Codec.parse",
+      "file": "src/main/kotlin/app/Main.kt",
+      "line": 12,
+      "dependency": "example.lib:codec",
+      "version": "3.0"
+    },
+    {
+      "key": "jvm:example.lib#Codec.LIMIT",
+      "file": "src/main/kotlin/app/Main.kt",
+      "line": 12,
+      "dependency": "example.lib:codec",
+      "version": "3.0"
+    },
+    {
+      "key": "jvm:example.lib#Codec",
+      "file": "src/main/kotlin/app/Main.kt",
+      "line": 12,
+      "dependency": "example.lib:codec",
+      "version": "3.0"
+    },
+    {
+      "key": "jvm:example.lib#Codec",
+      "file": "src/main/kotlin/app/Main.kt",
+      "line": 16,
+      "dependency": "example.lib:codec",
+      "version": "3.0"
+    },
+    {
+      "key": "jvm:example.lib#Codec.of",
+      "file": "src/main/kotlin/app/Main.kt",
+      "line": 16,
+      "dependency": "example.lib:codec",
+      "version": "3.0"
+    },
+    {
+      "key": "jvm:example.lib#Codec.options",
+      "file": "src/main/kotlin/app/Main.kt",
+      "line": 17,
+      "dependency": "example.lib:codec",
+      "version": "3.0"
+    },
+    {
+      "key": "jvm:example.lib#Options.strict",
+      "file": "src/main/kotlin/app/Main.kt",
+      "line": 18,
+      "dependency": "example.lib:codec",
+      "version": "3.0"
+    },
+    {
+      "key": "jvm:example.lib#Codec.parse",
+      "file": "src/main/kotlin/app/Main.kt",
+      "line": 19,
+      "dependency": "example.lib:codec",
+      "version": "3.0"
+    },
+    {
+      "key": "jvm:example.lib#Codec",
+      "file": "src/main/kotlin/app/Main.kt",
+      "line": 23,
+      "dependency": "example.lib:codec",
+      "version": "3.0"
+    },
+    {
+      "key": "jvm:example.lib#Codec.Codec",
+      "file": "src/main/kotlin/app/Main.kt",
+      "line": 23,
+      "dependency": "example.lib:codec",
+      "version": "3.0"
+    },
+    {
+      "key": "jvm:example.lib#Codec",
+      "file": "src/main/kotlin/app/Main.kt",
+      "line": 24,
+      "dependency": "example.lib:codec",
+      "version": "3.0"
+    },
+    {
+      "key": "jvm:example.lib#Codec.Codec",
+      "file": "src/main/kotlin/app/Main.kt",
+      "line": 24,
+      "dependency": "example.lib:codec",
+      "version": "3.0"
+    },
+    {
+      "key": "jvm:example.lib#Codec",
+      "file": "src/main/kotlin/app/Wild.kt",
+      "line": 5,
+      "dependency": "example.lib:codec",
+      "version": "3.0"
+    },
+    {
+      "key": "jvm:example.lib#Base.isReady",
+      "file": "src/main/kotlin/app/Wild.kt",
+      "line": 6,
+      "dependency": "example.lib:codec",
+      "version": "3.0"
+    },
+    {
+      "key": "jvm:example.lib#Base.name",
+      "file": "src/main/kotlin/app/Wild.kt",
+      "line": 7,
+      "dependency": "example.lib:codec",
+      "version": "3.0"
+    },
+    {
+      "key": "jvm:example.lib#Codec.parse",
+      "file": "src/main/kotlin/app/Wild.kt",
+      "line": 7,
+      "dependency": "example.lib:codec",
+      "version": "3.0"
+    }
   ]
 }

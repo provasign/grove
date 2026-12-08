@@ -1045,7 +1045,7 @@ Scores on 2026-12-08 (baseline entries `extref/<fixture>`, tolerance 0):
 | csharp | 3 | 1.0000 | 0.3333 | 1.0000 | 0.0000 | a file with two non-platform `using`s, packages not restored |
 | go | 6 | 1.0000 | 1.0000 | 1.0000 | 0.0000 | |
 | java | 6 | 1.0000 | 1.0000 | 1.0000 | 0.0000 | |
-| kotlin | 3 | 1.0000 | 0.3333 | 1.0000 | 0.0000 | a type annotation and a static field read: the import recorder records calls |
+| kotlin | 22 | 1.0000 | 0.9545 | 1.0000 | 0.0000 | `listOf(c).sumOf { it.parse(..) }`: a lambda over a standard-library generic call is not typed |
 | php | 3 | 1.0000 | 1.0000 | 1.0000 | 0.0000 | |
 | python | 4 | 1.0000 | 1.0000 | 1.0000 | 0.2500 | one import whose distribution cannot be identified, left unknown as expected |
 | rust | 2 | 1.0000 | 1.0000 | 1.0000 | 0.0000 | |
@@ -1054,6 +1054,36 @@ Scores on 2026-12-08 (baseline entries `extref/<fixture>`, tolerance 0):
 Writing them found three recorder gaps, fixed with them: a vendored Go module was type-checked
 partially (analysis forced `-mod=readonly`), TypeScript did not record a value read through an
 imported binding, and javac dropped every field another artifact declares.
+
+### Kotlin against bytecode (`extref-kotlin`)
+
+Kotlin's references come from a source pass over each file, typed by the build's classpath (class
+files' descriptors and generic signatures). A handful of fixture sites cannot show how it does on
+code it was not written for, so `extref-kotlin` measures it against the compiler: it indexes a
+Gradle or Maven repository in place, compiles its `src/main` Kotlin with `kotlinc` (the
+kotlinx-serialization plugin included) against the classpath the index recorded, and reads each
+`invoke*`, `get*` and `put*` instruction from `javap -c -l` with its source line. Those are the
+truth; owners are normalized to the declaring class, and a file facade's (`FooKt`) to the
+declaration's own key, `pkg#name`.
+
+```bash
+# needs kotlinc and a JDK; the repository's dependencies must resolve
+grove-eval extref-kotlin --repo DIR [--out FILE]
+```
+
+Bytecode cannot show type mentions, inlined constants, annotation arguments, or calls inside
+inline library functions, so those are left out of the truth, and a correct source site of that
+kind counts against precision.
+
+| Repository | Kotlin files | Bytecode refs | Precision | Recall | Notes |
+|---|---|---|---|---|---|
+| easy-db-lab (held out, 69k lines) | 442 | 6569 | 0.9452 | 0.9001 | extras are mostly Koin's `inject` and builder DSLs, inline in bytecode |
+| picocli examples (used while writing it) | 14 | 58 | 0.9508 | 1.0000 | |
+| the extref fixture | 2 | 13 | 0.9231 | 0.9231 | `Codec.LIMIT` is inlined; the `sumOf` lambda miss |
+
+Measured 2026-12-08. What is not followed: lambdas over standard-library generic calls other than
+the common collection operations, smart casts other than `is`/`!is` on a name, and receiver
+lambdas (`T.() -> R`) of library DSL builders.
 
 ## Roadmap
 

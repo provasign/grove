@@ -8,6 +8,7 @@ import (
 
 	"github.com/provasign/grove/internal/core"
 	"github.com/provasign/grove/internal/csrefs"
+	"github.com/provasign/grove/internal/ktrefs"
 )
 
 // importExternalRefMarker records, for Rust, Kotlin, PHP and C# symbols,
@@ -36,7 +37,7 @@ func importExternalRefMarker(symbol *core.SymbolRecord) []core.Edge {
 	case "rust":
 		keyOf = rustImportKeyer(symbol.Imports)
 	case "kotlin":
-		keyOf = kotlinImportKeyer(symbol.Imports)
+		keyOf = ktrefs.Keyer(symbol.Imports)
 	case "php":
 		keyOf = phpImportKeyer(symbol.Imports)
 	case "csharp":
@@ -200,60 +201,6 @@ func rustImportKeyer(imports []string) func(string) string {
 			}
 		}
 		return "rs:" + path[0] + "#" + strings.Join(path[1:], "::")
-	}
-}
-
-// --- Kotlin -------------------------------------------------------------
-
-func kotlinPlatform(pkg string) bool {
-	return pkg == "kotlin" || strings.HasPrefix(pkg, "kotlin.") || pkg == "java" || strings.HasPrefix(pkg, "java.")
-}
-
-func kotlinImportKeyer(imports []string) func(string) string {
-	bindings := map[string]string{} // local -> full name
-	for _, imp := range imports {
-		imp = strings.TrimSpace(imp)
-		if strings.HasSuffix(imp, ".*") || !strings.Contains(imp, ".") {
-			continue
-		}
-		bindings[imp[strings.LastIndex(imp, ".")+1:]] = imp
-	}
-	if len(bindings) == 0 {
-		return nil
-	}
-	return func(callee string) string {
-		head, called, rest := calleeParts(callee)
-		full, ok := bindings[head]
-		if !ok {
-			return ""
-		}
-		i := strings.LastIndex(full, ".")
-		pkg, name := full[:i], full[i+1:]
-		if kotlinPlatform(pkg) {
-			return ""
-		}
-		if !capitalized(name) {
-			if rest != "" || called {
-				return ""
-			}
-			return "jvm:" + pkg + "#" + name // a top-level function
-		}
-		switch {
-		case rest == "" && !called:
-			return "jvm:" + pkg + "#" + name + "." + name // constructor
-		case rest == "":
-			return ""
-		}
-		member, _, _ := strings.Cut(rest, ".")
-		member = strings.TrimSuffix(member, "()")
-		if member == "" {
-			return ""
-		}
-		if !called && capitalized(member) && !strings.Contains(rest, ".") {
-			// A.B(): a nested class's constructor.
-			return "jvm:" + pkg + "#" + name + "." + member + "." + member
-		}
-		return "jvm:" + pkg + "#" + name + "." + member
 	}
 }
 

@@ -211,6 +211,7 @@ func PriorityAnalyzers() []Analyzer {
 		jsTSAnalyzer{},
 		pythonAnalyzer{},
 		javaAnalyzer{},
+		kotlinAnalyzer{},
 		rustAnalyzer{},
 		cFamilyAnalyzer{},
 		csharpAnalyzer{},

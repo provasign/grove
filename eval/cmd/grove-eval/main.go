@@ -35,6 +35,8 @@ func main() {
 		err = cmdUniverse(os.Args[2:])
 	case "extref":
 		err = cmdExtRef(os.Args[2:])
+	case "extref-kotlin":
+		err = cmdExtRefKotlin(os.Args[2:])
 	default:
 		usage()
 	}
@@ -49,7 +51,8 @@ func usage() {
   grove-eval truth --repo PATH --out truth.jsonl [--include-tests] [--commit SHA]
   grove-eval score --repo PATH --truth truth.jsonl --out-dir DIR
   grove-eval run   --repo PATH --out-dir DIR [--include-tests] [--commit SHA]
-  grove-eval extref [--fixtures DIR] [--out-dir DIR] [--baseline baseline.json]`)
+  grove-eval extref [--fixtures DIR] [--out-dir DIR] [--baseline baseline.json]
+  grove-eval extref-kotlin --repo DIR [--out FILE]   (indexes DIR in place)`)
 	os.Exit(2)
 }
 
@@ -302,6 +305,36 @@ func score(repo, outDir string, header eval.TruthFile, edges []eval.TruthEdge) (
 // cmdExtRef scores the external-reference fixtures (design section 7):
 // per language, reference-site precision and recall, version attribution
 // accuracy and the share of sites with unknown origin.
+// cmdExtRefKotlin scores a Kotlin repository's library member references
+// against kotlinc bytecode (eval.ScoreKotlinRefs). It indexes the
+// repository in place: give it a copy.
+func cmdExtRefKotlin(args []string) error {
+	fs := flag.NewFlagSet("extref-kotlin", flag.ExitOnError)
+	repo := fs.String("repo", "", "Kotlin repository with a Maven or Gradle build (indexed in place)")
+	out := fs.String("out", "", "write the score as JSON here")
+	_ = fs.Parse(args)
+	if *repo == "" {
+		return fmt.Errorf("--repo is required")
+	}
+	s, err := eval.ScoreKotlinRefs(context.Background(), *repo)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("%s: %d Kotlin file(s); bytecode references %d, recorded %d, matched %d; precision %.4f, recall %.4f\n",
+		s.Repo, s.Files, s.Truth, s.Recorded, s.Matched, s.Precision, s.Recall)
+	for _, m := range s.Missing {
+		fmt.Println("  missing: " + m)
+	}
+	for _, e := range s.Extra {
+		fmt.Println("  extra:   " + e)
+	}
+	if *out != "" {
+		js, _ := json.MarshalIndent(s, "", "  ")
+		return os.WriteFile(*out, append(js, '\n'), 0o644)
+	}
+	return nil
+}
+
 func cmdExtRef(args []string) error {
 	fs := flag.NewFlagSet("extref", flag.ExitOnError)
 	dir := fs.String("fixtures", "testdata/extref", "directory of fixtures (each: expect.json, tree/)")

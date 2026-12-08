@@ -328,7 +328,8 @@ type IndexState struct {
 // "resolved" when a compiler pass bound it (Go, Java, TypeScript),
 // "import-scoped" when it is a name the file imported under that package,
 // with no compiler behind it (Python, Rust, PHP, C#, and Kotlin, whose
-// jvm: keys share Java's prefix).
+// jvm: keys share Java's prefix; Kotlin's are typed by the build's
+// classpath, but by a source pass, not kotlinc).
 func RefEvidence(key, file string) string {
 	switch {
 	case strings.HasPrefix(key, "py:"), strings.HasPrefix(key, "rs:"), strings.HasPrefix(key, "php:"), strings.HasPrefix(key, "cs:"):

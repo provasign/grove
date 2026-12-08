@@ -863,7 +863,8 @@ func noMaven(t *testing.T) {
 
 // Rust, Kotlin, PHP and C#: calls through imported names are recorded,
 // import-scoped, under each language's key space; the platform, a call on a
-// value and a bare call through a namespace using are not.
+// value and a bare call through a namespace using are not. Kotlin's source
+// pass also follows a value whose type it knows (val c = OkHttpClient()).
 func TestExternalRefsImportScopedLanguages(t *testing.T) {
 	root := t.TempDir()
 	writeTree(t, root, map[string]string{
@@ -889,6 +890,7 @@ func TestExternalRefsImportScopedLanguages(t *testing.T) {
 	for _, k := range []string{
 		"rs:serde#Serialize::serialize", "rs:serde#de::from_str", "rs:reqwest#blocking::Client::new", "rs:rand#random",
 		"jvm:okhttp3#OkHttpClient.OkHttpClient", "jvm:kotlinx.coroutines#launch", "jvm:okhttp3#OkHttpClient.Builder.Builder",
+		"jvm:okhttp3#OkHttpClient.newCall",
 		"php:Monolog#Logger.__construct", "php:Monolog#Logger.create",
 		"cs:Newtonsoft.Json#JsonConvert.SerializeObject", "cs:Newtonsoft.Json.Linq#JObject.Parse",
 	} {
@@ -898,7 +900,7 @@ func TestExternalRefsImportScopedLanguages(t *testing.T) {
 	}
 	for k := range got {
 		if strings.Contains(k, "std") || strings.Contains(k, "kotlin.math") || strings.Contains(k, "Helper") ||
-			strings.Contains(k, "StringBuilder") || strings.Contains(k, "read") || strings.Contains(k, "newCall") || strings.Contains(k, "info") ||
+			strings.Contains(k, "StringBuilder") || strings.Contains(k, "read") || strings.Contains(k, "info") ||
 			strings.HasPrefix(k, "rs:Action") {
 			t.Errorf("recorded %s", k)
 		}

@@ -8,6 +8,6 @@
     <repository><id>fixture</id><url>file://${project.basedir}/repo</url></repository>
   </repositories>
   <dependencies>
-    <dependency><groupId>example.lib</groupId><artifactId>codec</artifactId><version>2.1</version></dependency>
+    <dependency><groupId>example.lib</groupId><artifactId>codec</artifactId><version>3.0</version></dependency>
   </dependencies>
 </project>
