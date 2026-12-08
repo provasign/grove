@@ -681,6 +681,86 @@ public class Main implements Box.Opener {
 	}
 }
 
+// javax.* and com.sun.* are not all the JDK's: javax.inject, javax.servlet
+// and com.sun.jersey ship in jars. Whether a type is the platform's is told
+// by where javac found it (a named JDK module), not by its package prefix.
+func TestExternalRefsJavaPlatformByModule(t *testing.T) {
+	if !native.HasJDK() {
+		t.Skip("no JDK")
+	}
+	noMaven(t)
+	ctx := context.Background()
+	parent, _ := filepath.EvalSymlinks(t.TempDir())
+	lib, app := filepath.Join(parent, "lib"), filepath.Join(parent, "app")
+	pom := func(artifact string) string {
+		return "<project><modelVersion>4.0.0</modelVersion><groupId>com.acme</groupId><artifactId>" + artifact + "</artifactId><version>1.0</version></project>\n"
+	}
+	writeTree(t, lib, map[string]string{
+		"pom.xml": pom("lib"),
+		"src/main/java/javax/inject/Provider.java": "package javax.inject;\n\npublic interface Provider<T> {\n    T get();\n}\n",
+		"src/main/java/com/sun/jersey/Client.java": "package com.sun.jersey;\n\npublic class Client {\n    public static Client create() { return new Client(); }\n    public int call() { return 1; }\n}\n",
+	})
+	writeTree(t, app, map[string]string{
+		"pom.xml": pom("app"),
+		"src/main/java/com/acme/app/Main.java": `package com.acme.app;
+
+import javax.inject.Provider;
+import com.sun.jersey.Client;
+
+public class Main {
+    private Provider<String> names;
+    private javax.crypto.Cipher cipher;
+    private javax.net.ssl.SSLContext tls;
+    private org.w3c.dom.Document doc;
+    int run() {
+        String n = names.get();
+        return Client.create().call() + n.length();
+    }
+}
+`,
+	})
+	indexRepo(t, lib)
+	indexRepoLinked(t, app, lib)
+
+	ar, err := OpenReader(app)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ar.Close()
+	all, err := ar.AllExternalRefs(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := map[string][]int{}
+	for _, r := range all {
+		lines[r.Key] = append(lines[r.Key], r.Line)
+	}
+	for _, want := range []struct {
+		key  string
+		line int
+	}{
+		{"jvm:javax.inject#Provider", 7},         // field type
+		{"jvm:javax.inject#Provider.get", 12},    // call through a third-party javax interface
+		{"jvm:com.sun.jersey#Client.create", 13}, // static call into a third-party com.sun package
+		{"jvm:com.sun.jersey#Client.call", 13},
+	} {
+		found := false
+		for _, l := range lines[want.key] {
+			found = found || l == want.line
+		}
+		if !found {
+			t.Errorf("missing %s at line %d; recorded: %v", want.key, want.line, lines)
+		}
+	}
+	for key := range lines {
+		for _, jdk := range []string{"jvm:javax.crypto#", "jvm:javax.net.ssl#", "jvm:org.w3c.dom#", "jvm:java."} {
+			if strings.HasPrefix(key, jdk) {
+				t.Errorf("a JDK reference was recorded: %s", key)
+			}
+		}
+	}
+}
+
 func itoaTest(n int) string { return strconv.Itoa(n) }
 
 // A directory holds its package and its external test package. Checked as

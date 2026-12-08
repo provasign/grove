@@ -148,6 +148,21 @@ public class GroveJavacResolver {
         return new String[]{pkg, nested};
     }
 
+    // platformType reports a type the platform declares. The analysis runs in
+    // classpath mode, so the project, linked sources and classpath jars are
+    // all in the unnamed module; a type in a named module comes from the JDK
+    // image. A package prefix cannot tell them apart: javax.inject,
+    // javax.servlet and com.sun.jersey ship in jars.
+    static boolean platformType(Element t) {
+        Element x = t;
+        while (x != null && !(x instanceof ModuleElement)) x = x.getEnclosingElement();
+        return x != null && !((ModuleElement) x).isUnnamed();
+    }
+
+    static String platformField(Element t) {
+        return platformType(t) ? ",\"extPlatform\":true" : "";
+    }
+
     static String q(String s) {
         StringBuilder b = new StringBuilder("\"");
         for (char c : s.toCharArray()) {
@@ -417,7 +432,7 @@ public class GroveJavacResolver {
         }
         String extName(Element type) {
             String[] pt = pkgType(type);
-            return pt == null ? "" : ",\"extPkg\":" + q(pt[0]) + ",\"extType\":" + q(pt[1]);
+            return pt == null ? "" : ",\"extPkg\":" + q(pt[0]) + ",\"extType\":" + q(pt[1]) + platformField(type);
         }
         // A use of a type declared outside the project, at the name's own
         // position, attributed like a call.
@@ -434,7 +449,7 @@ public class GroveJavacResolver {
             for (String[] from : callers()) {
                 if (from == null) continue;
                 String json = "{\"from\":" + q(file) + ",\"fromName\":" + q(from[0]) + ",\"fromLine\":" + from[1]
-                    + ",\"line\":" + ln + ",\"col\":" + col + ",\"extPkg\":" + q(pt[0]) + ",\"extType\":" + q(pt[1]) + "}";
+                    + ",\"line\":" + ln + ",\"col\":" + col + ",\"extPkg\":" + q(pt[0]) + ",\"extType\":" + q(pt[1]) + platformField(e) + "}";
                 if (!seen.add(json)) continue;
                 if (exts.length() > 0) exts.append(',');
                 exts.append(json);

@@ -667,7 +667,7 @@ func javacResolveScoped(ctx context.Context, req Request) ([]core.Edge, []string
 	extRefs := resolvedMarks{} // caller -> "jvm:pkg#Type.member@line:col" (core.EdgeExternalRef)
 	for _, c := range payload.Exts {
 		if from, ok := symbols.at(c.From, c.FromName, c.FromLine); ok {
-			if key, ok := javaExternalKey(c.ExtPkg, c.ExtType, ""); ok {
+			if key, ok := javaExternalKey(c.ExtPkg, c.ExtType, "", c.ExtPlatform); ok {
 				extRefs.add(from.ID, key, c.Line, c.Col)
 			}
 		}
@@ -677,7 +677,7 @@ func javacResolveScoped(ctx context.Context, req Request) ([]core.Edge, []string
 		if c.Ext != "" {
 			if okFrom && !c.ExtProject {
 				mark(from, c.Ext, c)
-				if key, ok := javaExternalKey(c.ExtPkg, c.ExtType, c.Ext); ok {
+				if key, ok := javaExternalKey(c.ExtPkg, c.ExtType, c.Ext, c.ExtPlatform); ok {
 					extRefs.add(from.ID, key, c.Line, c.Col)
 				}
 			}
@@ -959,6 +959,9 @@ type javacRef struct {
 	// type that is used (javacPayload.Exts).
 	ExtPkg  string `json:"extPkg"`
 	ExtType string `json:"extType"`
+	// ExtPlatform: the type is declared in a named module of the JDK image,
+	// not in the project, a linked source root or a classpath jar.
+	ExtPlatform bool `json:"extPlatform"`
 	// ExtProject: the external target's type has a source file in the
 	// project (a stale compiled copy was loaded): not trusted as external.
 	ExtProject bool `json:"extProject"`
@@ -993,15 +996,13 @@ type javacPayload struct {
 	Exts []javacRef `json:"exts"`
 }
 
-// javaPlatformPackage reports the JDK's own packages. A call into them is
-// the platform, not a dependency another repository declares.
+// javaPlatformPackage reports packages only the platform may declare: the
+// compiler rejects java.* outside the JDK. Every other package (javax.*,
+// com.sun.*, org.w3c.dom) is the platform's only when the resolver says the
+// type came from the JDK image (javacRef.ExtPlatform): javax.inject,
+// javax.servlet and com.sun.jersey are third-party jars.
 func javaPlatformPackage(pkg string) bool {
-	for _, prefix := range []string{"java.", "javax.", "jdk.", "sun.", "com.sun.", "org.w3c.dom", "org.xml.sax"} {
-		if strings.HasPrefix(pkg, prefix) || pkg == strings.TrimSuffix(prefix, ".") {
-			return true
-		}
-	}
-	return pkg == ""
+	return pkg == "" || pkg == "java" || strings.HasPrefix(pkg, "java.")
 }
 
 // javaExternalKey names a member or type of another artifact:
@@ -1009,8 +1010,8 @@ func javaPlatformPackage(pkg string) bool {
 // It is the key JavaKey derives for the declaration in that artifact's own
 // repository, from its package statement and qualified name. Overloads
 // share a key.
-func javaExternalKey(pkg, typ, member string) (string, bool) {
-	if typ == "" || javaPlatformPackage(pkg) {
+func javaExternalKey(pkg, typ, member string, platform bool) (string, bool) {
+	if typ == "" || platform || javaPlatformPackage(pkg) {
 		return "", false
 	}
 	if member != "" {
