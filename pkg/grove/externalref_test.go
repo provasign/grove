@@ -704,6 +704,14 @@ public class Main implements Box.Opener {
 	if self, _ := lr.AllExternalRefs(ctx); len(self) != 0 {
 		t.Errorf("library recorded external references to its own types: %v", self)
 	}
+	// The Java pass recorded what it gave javac: the linked library's source
+	// root, from which a reference's origin is found.
+	if _, used, ok := JavaClasspath(app); !ok || len(used.SourceRoot) == 0 {
+		t.Errorf("no classpath record after the Java pass: %+v %v", used, ok)
+	}
+	if o, ok := JavaOriginOf(app, "jvm:com.acme.lib#Box.create"); !ok || o.Kind != "source" {
+		t.Errorf("origin of Box.create = %+v %v, want the linked source", o, ok)
+	}
 }
 
 // javax.* and com.sun.* are not all the JDK's: javax.inject, javax.servlet

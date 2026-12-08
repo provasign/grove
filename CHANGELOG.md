@@ -6,6 +6,13 @@
 - **Java: third-party `javax.*` and `com.sun.*` packages are recorded as external references.** Every `javax.`, `com.sun.`, `sun.`, `jdk.`, `org.w3c.dom` and `org.xml.sax` package was treated as the JDK's, so calls into `javax.inject`, `javax.servlet`, `javax.persistence` or `com.sun.jersey` jars were dropped and a linked repository never found those consumers. The javac resolver now reports whether the declaring type is in a named module (the JDK image); classpath jars and linked sources are in the unnamed module. Only `java.*` is still dropped by name.
 - **An existing index rebuilds once** on first open (resolver version change).
 
+**Additions** (for dependency inventories; nothing an index answers changes)
+- **`ResolvedDependencies`**: the versions each build unit uses, read from `go.mod` (indirect modules included; `replace`; a `go.work` selects the highest version its members require and builds members from their directories) and `package-lock.json` v1 to v3 (every installed copy, with its install path). Each carries how the version is known: declared, locked, observed or unknown.
+- **`DependencyOf`**: the dependency and version one reference site builds against: the file's Go module and the longest required module path; the npm copy Node's resolution loads from the file; for Java, the classpath entry or linked source javac took the top-level type from.
+- **The Java pass records the classpath it gave javac** (`.grove/java-classpath-used.json`, on every pass, with the reason when empty). `JavaClasspath` reads it with each jar's Maven coordinates (its `pom.properties`, else its place in the Maven or Gradle cache; a jar bundling several artifacts is marked shaded); `JavaOriginOf` finds which entry holds a key's type.
+- **`Reader.FileImports`**: each file's imports as written.
+- The Java classpath cache is invalidated by a `gradle.lockfile` change.
+
 **Changes**
 - **`Reader.ExternalRefs` with many keys is about ten times faster on large indexes.** The store tested each key as a substring of every record, so each key added a full pass: on grafana (296k reference sites) 70 keys took 1.06 s. Above three keys the reader now reads every record once and filters in memory: 0.11 s. One key is unchanged (about 60 ms there).
 

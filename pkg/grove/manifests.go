@@ -2,10 +2,12 @@ package grove
 
 import (
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/provasign/grove/internal/manifest"
+	"github.com/provasign/grove/internal/native"
 )
 
 type (
@@ -49,4 +51,124 @@ func ScanManifests(root string) Manifests {
 	manifestCache[root] = manifestEntry{at: time.Now(), result: result}
 	manifestMu.Unlock()
 	return result
+}
+
+// ResolvedDependency is one dependency at the version a build unit uses,
+// and how that version is known (manifest.Evidence*).
+type ResolvedDependency = manifest.Resolved
+
+// Evidence values of ResolvedDependency.Evidence.
+const (
+	EvidenceDeclared = manifest.EvidenceDeclared
+	EvidenceLocked   = manifest.EvidenceLocked
+	EvidenceObserved = manifest.EvidenceObserved
+	EvidenceUnknown  = manifest.EvidenceUnknown
+)
+
+var (
+	resolvedMu    sync.Mutex
+	resolvedCache = map[string]resolvedEntry{}
+)
+
+type resolvedEntry struct {
+	at     time.Time
+	result []ResolvedDependency
+}
+
+// ResolvedDependencies reads the versions the repository's build units use:
+// Go modules from go.mod and go.work, npm packages from package-lock.json.
+// Java versions come from the classpath the Java pass used (JavaClasspath),
+// not from here. It runs no package manager.
+func ResolvedDependencies(root string) []ResolvedDependency {
+	root = filepath.Clean(root)
+	resolvedMu.Lock()
+	if e, ok := resolvedCache[root]; ok && time.Since(e.at) < manifestTTL {
+		resolvedMu.Unlock()
+		return e.result
+	}
+	resolvedMu.Unlock()
+	result := manifest.ScanResolved(root)
+	resolvedMu.Lock()
+	resolvedCache[root] = resolvedEntry{at: time.Now(), result: result}
+	resolvedMu.Unlock()
+	return result
+}
+
+// DependencyOf names the dependency, and its version, that the reference at
+// file (repo-relative) to key builds against. deps is
+// ResolvedDependencies(root). ok is false when nothing in the repository's
+// lockfiles or recorded classpath provides the key's package.
+//   - go: the file's Go module (the deepest scope above it), then the
+//     longest required module path that prefixes the key's package;
+//   - npm: the copy Node's resolution loads from the file's directory;
+//   - jvm: the classpath entry or linked source javac took the key's
+//     top-level type from.
+func DependencyOf(root string, deps []ResolvedDependency, file, key string) (ResolvedDependency, bool) {
+	eco, rest, ok := strings.Cut(key, ":")
+	if !ok {
+		return ResolvedDependency{}, false
+	}
+	pkg, _, _ := strings.Cut(rest, "#")
+	switch eco {
+	case "go":
+		scope, found := deepestScope(deps, "go", file)
+		if !found {
+			return ResolvedDependency{}, false
+		}
+		var best ResolvedDependency
+		for _, d := range deps {
+			if d.Ecosystem != "go" || d.Scope != scope {
+				continue
+			}
+			if (pkg == d.Name || strings.HasPrefix(pkg, d.Name+"/")) && len(d.Name) > len(best.Name) {
+				best = d
+			}
+		}
+		return best, best.Name != ""
+	case "npm":
+		scope, found := deepestScope(deps, "npm", file)
+		if !found {
+			return ResolvedDependency{}, false
+		}
+		return manifest.NPMCopyFor(deps, scope, file, pkg)
+	case "jvm":
+		o, ok := JavaOriginOf(root, key)
+		if !ok {
+			return ResolvedDependency{}, false
+		}
+		source := filepath.ToSlash(filepath.Join(".grove", native.JavaClasspathUsedFile))
+		if o.Kind == "source" {
+			return ResolvedDependency{Ecosystem: "maven", Name: pkg, Evidence: EvidenceObserved, Source: source, Local: true,
+				Note: "read from a linked repository's source"}, true
+		}
+		a := o.Artifact
+		d := ResolvedDependency{Ecosystem: "maven", Version: a.Version, Evidence: a.Evidence, Source: source, Note: a.Note}
+		switch {
+		case a.Directory:
+			d.Name, d.Local = pkg, true
+		case a.Coordinates() != "":
+			d.Name = a.Group + ":" + a.Artifact
+		default:
+			d.Name = filepath.Base(a.Entry)
+		}
+		return d, true
+	}
+	return ResolvedDependency{}, false
+}
+
+// deepestScope is the deepest build-unit directory of ecosystem eco that
+// holds file.
+func deepestScope(deps []ResolvedDependency, eco, file string) (string, bool) {
+	best, found := "", false
+	for _, d := range deps {
+		if d.Ecosystem != eco {
+			continue
+		}
+		if d.Scope == "" || file == d.Scope || strings.HasPrefix(file, d.Scope+"/") {
+			if !found || len(d.Scope) > len(best) {
+				best, found = d.Scope, true
+			}
+		}
+	}
+	return best, found
 }

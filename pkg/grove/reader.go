@@ -175,6 +175,35 @@ func (r *Reader) AllExternalRefs(ctx context.Context) ([]ExternalRef, error) {
 	return parseExternalRefs(records, nil), nil
 }
 
+// FileImports returns, per indexed file, the modules and packages it
+// imports as written: Go import paths, npm package specifiers, Python
+// modules, Java imports. The parser's own annotations (aliases, imported
+// names) are reduced to the path they name.
+func (r *Reader) FileImports(ctx context.Context) (map[string][]string, error) {
+	raw, err := r.st.AllFileImports(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string][]string, len(raw))
+	for f, list := range raw {
+		seen := map[string]bool{}
+		var kept []string
+		for _, imp := range list {
+			if strings.HasPrefix(imp, "@") && strings.Contains(imp, ":") && strings.Contains(imp, "=") {
+				// "@go-alias:g=github.com/x/y", "@js-package:Name=pkg"
+				_, path, _ := strings.Cut(imp, "=")
+				imp = path
+			}
+			if imp != "" && !seen[imp] {
+				seen[imp] = true
+				kept = append(kept, imp)
+			}
+		}
+		out[f] = kept
+	}
+	return out, nil
+}
+
 // AllSymbols returns every indexed symbol.
 func (r *Reader) AllSymbols(ctx context.Context) ([]Symbol, error) {
 	return r.st.AllSymbols(ctx)

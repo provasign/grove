@@ -307,7 +307,8 @@ func buildFilesKey(root, jdkHome string) string {
 			return nil
 		}
 		switch d.Name() {
-		case "pom.xml", "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts", "gradle.properties", "libs.versions.toml":
+		case "pom.xml", "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts", "gradle.properties", "libs.versions.toml",
+			"gradle.lockfile", "settings-gradle.lockfile":
 			if b, err := os.ReadFile(path); err == nil {
 				rel, _ := filepath.Rel(root, path)
 				h.Write([]byte(rel + "\x00"))
@@ -322,6 +323,38 @@ func buildFilesKey(root, jdkHome string) string {
 	}
 	h.Write([]byte(jdkHome))
 	return hex.EncodeToString(h.Sum(nil))
+}
+
+// JavaClasspathUsedFile records, under .grove, the classpath and source
+// roots the last Java pass gave javac, written on every pass (an empty
+// classpath too, with the reason). java-classpath.json is a cache that can
+// outlive a failed resolution; this file is what the index was built from.
+const JavaClasspathUsedFile = "java-classpath-used.json"
+
+// JavaClasspathUsed is the content of JavaClasspathUsedFile.
+type JavaClasspathUsed struct {
+	Classpath  []string `json:"classpath"`            // in javac's search order
+	Note       string   `json:"note,omitempty"`       // why it is empty or partial
+	SourceRoot []string `json:"sourceRoot,omitempty"` // linked repositories' source roots
+	At         string   `json:"at"`
+}
+
+func writeJavaClasspathUsed(root, cp, note, linkedSourcepath string) {
+	rec := JavaClasspathUsed{Note: note, At: time.Now().UTC().Format(time.RFC3339)}
+	for _, e := range strings.Split(cp, string(os.PathListSeparator)) {
+		if e != "" {
+			rec.Classpath = append(rec.Classpath, e)
+		}
+	}
+	for _, e := range strings.Split(linkedSourcepath, string(os.PathListSeparator)) {
+		if e != "" {
+			rec.SourceRoot = append(rec.SourceRoot, e)
+		}
+	}
+	if b, err := json.Marshal(rec); err == nil {
+		_ = os.MkdirAll(filepath.Join(root, ".grove"), 0o755)
+		_ = os.WriteFile(filepath.Join(root, ".grove", JavaClasspathUsedFile), b, 0o644)
+	}
 }
 
 func classpathEntriesExist(cp string) bool {
@@ -579,6 +612,7 @@ func javacResolveScoped(ctx context.Context, req Request) ([]core.Edge, []string
 	// Linked repositories' sources: a dependency checked out beside this
 	// project is read from there when its jar is not on the classpath.
 	linkedSourcepath := strings.Join(javaLinkedSourceRoots(req.Root, req.LinkedRoots), string(os.PathListSeparator))
+	writeJavaClasspathUsed(req.Root, cp, cpNote, linkedSourcepath)
 	var payload javacPayload
 	batches := javaBatches(req.Root, files)
 	for bi, b := range batches {

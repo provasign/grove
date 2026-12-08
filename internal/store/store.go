@@ -1393,6 +1393,26 @@ func decodeSymbolsParallel(_ []core.SymbolRecord, n int, decode func(int) error)
 // fillFileImports sets Imports on symbols[idx...] from their files'
 // file_index rows. Symbols of one file share one decoded slice, as they
 // shared one list when parsed.
+// AllFileImports returns each indexed file's import list as stored.
+func (s *Store) AllFileImports(ctx context.Context) (map[string][]string, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT file_path, imports FROM file_index`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string][]string{}
+	for rows.Next() {
+		var f, js string
+		if err := rows.Scan(&f, &js); err != nil {
+			return nil, err
+		}
+		var list []string
+		_ = json.Unmarshal([]byte(js), &list)
+		out[f] = list
+	}
+	return out, rows.Err()
+}
+
 func (s *Store) fillFileImports(ctx context.Context, symbols []core.SymbolRecord, idx []int) error {
 	var files []string
 	seen := map[string]bool{}

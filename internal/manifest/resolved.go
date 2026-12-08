@@ -1,0 +1,315 @@
+package manifest
+
+import (
+	"encoding/json"
+	"os"
+	"path"
+	"path/filepath"
+	"sort"
+	"strings"
+
+	"golang.org/x/mod/modfile"
+	"golang.org/x/mod/semver"
+)
+
+// How a dependency's version is known.
+const (
+	EvidenceDeclared = "declared" // a manifest requirement, possibly a range
+	EvidenceLocked   = "locked"   // a lockfile or build list selects it
+	EvidenceObserved = "observed" // an analyzer saw that copy or artifact
+	EvidenceUnknown  = "unknown"
+)
+
+// Resolved is one dependency at the version a build unit uses.
+type Resolved struct {
+	// Scope is the repo-relative directory of the build unit ("" is the
+	// root): the Go module, or the directory of the npm lockfile.
+	Scope     string `json:"scope"`
+	Ecosystem string `json:"ecosystem"`
+	Name      string `json:"name"`
+	Version   string `json:"version,omitempty"`
+	Evidence  string `json:"evidence"`
+	// Source is the repo-relative file the version was read from.
+	Source string `json:"source"`
+	// Direct: the build unit's own manifest names it.
+	Direct bool `json:"direct,omitempty"`
+	// Dev: needed only to develop or test (npm devDependencies).
+	Dev bool `json:"dev,omitempty"`
+	// Path is npm's install location ("node_modules/a/node_modules/b"),
+	// relative to Scope: two copies of a package can be installed.
+	Path string `json:"path,omitempty"`
+	// Local: built from a directory (go.work use, replace => ../x, npm
+	// link or workspace); Version is not what was built.
+	Local bool `json:"local,omitempty"`
+	// Note says how the version was chosen when that is not plain.
+	Note string `json:"note,omitempty"`
+}
+
+// ScanResolved reads the versions the repository's build units use: Go
+// modules from go.mod (with go.work), npm packages from package-lock.json.
+// It runs no package manager and reads nothing outside root except a
+// go.work above it.
+func ScanResolved(root string) []Resolved {
+	root = filepath.Clean(root)
+	dirs := append([]string{root}, nestedManifestDirs(root)...)
+	var out []Resolved
+	for _, dir := range dirs {
+		scope := filepath.ToSlash(relOr(root, dir))
+		if scope == "." {
+			scope = ""
+		}
+		out = append(out, resolvedGo(root, dir, scope)...)
+		out = append(out, resolvedNPM(dir, scope)...)
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		a, b := out[i], out[j]
+		if a.Scope != b.Scope {
+			return a.Scope < b.Scope
+		}
+		if a.Ecosystem != b.Ecosystem {
+			return a.Ecosystem < b.Ecosystem
+		}
+		if a.Name != b.Name {
+			return a.Name < b.Name
+		}
+		return a.Path < b.Path
+	})
+	return out
+}
+
+func joinScope(scope, file string) string {
+	if scope == "" {
+		return file
+	}
+	return scope + "/" + file
+}
+
+// resolvedGo lists the modules a Go module builds against. Since Go 1.17 a
+// module's go.mod names every module that provides a package it imports,
+// indirect ones included, at the selected version. In a go.work the
+// selection is the highest version any member requires, and members are
+// built from their directories.
+func resolvedGo(root, dir, scope string) []Resolved {
+	data, err := os.ReadFile(filepath.Join(dir, "go.mod"))
+	if err != nil {
+		return nil
+	}
+	f, err := modfile.Parse("go.mod", data, nil)
+	if err != nil || f.Module == nil {
+		return nil
+	}
+	source := joinScope(scope, "go.mod")
+	note := ""
+	if f.Go != nil && semver.Compare("v"+f.Go.Version, "v1.17") < 0 {
+		note = "go " + f.Go.Version + " module: indirect dependencies may be missing from go.mod"
+	}
+	byPath := map[string]*Resolved{}
+	var order []string
+	for _, req := range f.Require {
+		r := &Resolved{Scope: scope, Ecosystem: "go", Name: req.Mod.Path, Version: req.Mod.Version,
+			Evidence: EvidenceLocked, Source: source, Direct: !req.Indirect, Note: note}
+		byPath[req.Mod.Path] = r
+		order = append(order, req.Mod.Path)
+	}
+	for _, rep := range f.Replace {
+		r, ok := byPath[rep.Old.Path]
+		if !ok || (rep.Old.Version != "" && rep.Old.Version != r.Version) {
+			continue
+		}
+		if rep.New.Version == "" {
+			r.Local, r.Note = true, "replaced by the directory "+rep.New.Path
+		} else {
+			// Code imports the old path; the build fetches the new module.
+			r.Version, r.Note = rep.New.Version, "replaced by "+rep.New.Path+" "+rep.New.Version
+		}
+	}
+
+	// go.work: this module is a member when a use line names its directory.
+	if workDir, wdata := findUp(dir, "go.work"); wdata != nil {
+		if w, err := modfile.ParseWork("go.work", wdata, nil); err == nil {
+			members := map[string]string{} // module path -> dir
+			isMember := false
+			for _, u := range w.Use {
+				d := u.Path
+				if !filepath.IsAbs(d) {
+					d = filepath.Join(workDir, filepath.FromSlash(d))
+				}
+				d = filepath.Clean(d)
+				if d == filepath.Clean(dir) {
+					isMember = true
+				}
+				if mod := goModulePath(filepath.Join(d, "go.mod")); mod != "" {
+					members[mod] = d
+				}
+			}
+			if isMember {
+				workFile := filepath.ToSlash(relOr(root, filepath.Join(workDir, "go.work")))
+				highest := map[string]string{}
+				for _, d := range members {
+					if md, err := os.ReadFile(filepath.Join(d, "go.mod")); err == nil {
+						if mf, err := modfile.Parse("go.mod", md, nil); err == nil {
+							for _, req := range mf.Require {
+								if v := highest[req.Mod.Path]; v == "" || semver.Compare(req.Mod.Version, v) > 0 {
+									highest[req.Mod.Path] = req.Mod.Version
+								}
+							}
+						}
+					}
+				}
+				for _, p := range order {
+					r := byPath[p]
+					if _, ok := members[p]; ok {
+						r.Local, r.Source, r.Note = true, workFile, "a go.work member, built from its directory"
+						continue
+					}
+					if v := highest[p]; v != "" && v != r.Version && !r.Local {
+						r.Version, r.Source = v, workFile
+						r.Note = "go.work selects the highest version its members require"
+					}
+				}
+			}
+		}
+	}
+	out := make([]Resolved, 0, len(order))
+	for _, p := range order {
+		out = append(out, *byPath[p])
+	}
+	return out
+}
+
+// resolvedNPM lists the packages installed for an npm project, from its
+// package-lock.json (lockfile v1, v2 or v3). Every installed copy is listed
+// with its install path; Node resolution from a file's directory picks the
+// copy that file loads.
+func resolvedNPM(dir, scope string) []Resolved {
+	data, err := os.ReadFile(filepath.Join(dir, "package-lock.json"))
+	if err != nil {
+		return nil
+	}
+	var lock struct {
+		LockfileVersion int `json:"lockfileVersion"`
+		Packages        map[string]struct {
+			Version string `json:"version"`
+			Name    string `json:"name"`
+			Dev     bool   `json:"dev"`
+			Link    bool   `json:"link"`
+		} `json:"packages"`
+		Dependencies map[string]npmV1Dep `json:"dependencies"`
+	}
+	if json.Unmarshal(data, &lock) != nil {
+		return nil
+	}
+	direct := npmDirect(dir)
+	source := joinScope(scope, "package-lock.json")
+	var out []Resolved
+	if len(lock.Packages) > 0 {
+		for p, e := range lock.Packages {
+			name := npmNameFromPath(p)
+			if name == "" {
+				continue // the root project, or a workspace directory
+			}
+			if e.Name != "" && e.Name != name {
+				name = e.Name // an alias: "node_modules/x": {"name": "real"}
+			}
+			r := Resolved{Scope: scope, Ecosystem: "npm", Name: name, Version: e.Version, Evidence: EvidenceLocked,
+				Source: source, Path: p, Dev: e.Dev, Local: e.Link}
+			r.Direct = direct[name] && p == "node_modules/"+name
+			if e.Link {
+				r.Note = "linked to a local directory"
+			}
+			out = append(out, r)
+		}
+		return out
+	}
+	var walk func(prefix string, deps map[string]npmV1Dep)
+	walk = func(prefix string, deps map[string]npmV1Dep) {
+		for name, d := range deps {
+			p := prefix + "node_modules/" + name
+			r := Resolved{Scope: scope, Ecosystem: "npm", Name: name, Version: d.Version, Evidence: EvidenceLocked,
+				Source: source, Path: p, Dev: d.Dev, Direct: prefix == "" && direct[name]}
+			if strings.HasPrefix(d.Version, "file:") || strings.HasPrefix(d.Version, "link:") {
+				r.Local, r.Version, r.Note = true, "", "linked to a local directory"
+			}
+			out = append(out, r)
+			walk(p+"/", d.Dependencies)
+		}
+	}
+	walk("", lock.Dependencies)
+	return out
+}
+
+type npmV1Dep struct {
+	Version      string              `json:"version"`
+	Dev          bool                `json:"dev"`
+	Dependencies map[string]npmV1Dep `json:"dependencies"`
+}
+
+// npmNameFromPath is the package name a lockfile v2 install path holds:
+// "node_modules/a/node_modules/@s/b" is "@s/b". A path without
+// node_modules (the root, a workspace directory) has none.
+func npmNameFromPath(p string) string {
+	i := strings.LastIndex(p, "node_modules/")
+	if i < 0 {
+		return ""
+	}
+	return p[i+len("node_modules/"):]
+}
+
+// npmDirect: the names the project's package.json depends on directly.
+func npmDirect(dir string) map[string]bool {
+	out := map[string]bool{}
+	data, err := os.ReadFile(filepath.Join(dir, "package.json"))
+	if err != nil {
+		return out
+	}
+	var pkg map[string]json.RawMessage
+	if json.Unmarshal(data, &pkg) != nil {
+		return out
+	}
+	for _, field := range []string{"dependencies", "devDependencies", "peerDependencies", "optionalDependencies"} {
+		var deps map[string]string
+		if json.Unmarshal(pkg[field], &deps) == nil {
+			for name := range deps {
+				out[name] = true
+			}
+		}
+	}
+	return out
+}
+
+// NPMCopyFor picks, by Node's resolution, the installed copy of pkg that a
+// file loads: the nearest node_modules/<pkg> from the file's directory up to
+// the lockfile's directory. file is repo-relative; deps are one scope's.
+func NPMCopyFor(deps []Resolved, scope, file, pkg string) (Resolved, bool) {
+	byPath := map[string]Resolved{}
+	for _, d := range deps {
+		if d.Ecosystem == "npm" && d.Scope == scope && d.Name == pkg {
+			byPath[d.Path] = d
+		}
+	}
+	if len(byPath) == 0 {
+		return Resolved{}, false
+	}
+	rel := file
+	if scope != "" {
+		var ok bool
+		if rel, ok = strings.CutPrefix(file, scope+"/"); !ok {
+			return Resolved{}, false
+		}
+	}
+	// Directories from the file's own up to the scope root. A file inside
+	// node_modules/a/... first looks in node_modules/a/node_modules.
+	for d := path.Dir(rel); ; d = path.Dir(d) {
+		candidate := "node_modules/" + pkg
+		if d != "." && d != "/" {
+			candidate = d + "/node_modules/" + pkg
+		}
+		if r, ok := byPath[candidate]; ok {
+			return r, true
+		}
+		if d == "." || d == "/" {
+			break
+		}
+	}
+	return Resolved{}, false
+}
