@@ -1,0 +1,746 @@
+package manifest
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/json"
+	"os"
+	"path"
+	"path/filepath"
+	"sort"
+	"strings"
+)
+
+// Lockfiles beyond go.mod and package-lock.json: pnpm, yarn, Cargo,
+// Composer and Python. Each gives the versions the build unit resolves;
+// Direct is taken from the unit's own manifest.
+
+// directNames: the dependency names the manifests in dir declare, per
+// ecosystem (npm, cargo, pypi, composer).
+func directNames(dir string) map[string]map[string]bool {
+	var r Result
+	scanDir(dir, &r)
+	out := map[string]map[string]bool{}
+	for _, q := range r.Requires {
+		if out[q.Ecosystem] == nil {
+			out[q.Ecosystem] = map[string]bool{}
+		}
+		name := q.Name
+		if q.Ecosystem == "pypi" {
+			name = normalizePyName(name)
+		}
+		out[q.Ecosystem][name] = true
+	}
+	return out
+}
+
+// lockAbove finds name in dir or a directory above it, not above root.
+// It returns the lockfile's directory.
+func lockAbove(root, dir, name string) (string, bool) {
+	for d := dir; ; d = filepath.Dir(d) {
+		if _, err := os.Stat(filepath.Join(d, name)); err == nil {
+			return d, true
+		}
+		if d == root || !strings.HasPrefix(d, root) || filepath.Dir(d) == d {
+			return "", false
+		}
+	}
+}
+
+// npmRanges: the version range package.json in dir gives each dependency,
+// with whether it is a dev dependency.
+func npmRanges(dir string) (map[string]string, map[string]bool) {
+	data, err := os.ReadFile(filepath.Join(dir, "package.json"))
+	if err != nil {
+		return nil, nil
+	}
+	var pkg struct {
+		Dependencies         map[string]string `json:"dependencies"`
+		DevDependencies      map[string]string `json:"devDependencies"`
+		OptionalDependencies map[string]string `json:"optionalDependencies"`
+	}
+	if json.Unmarshal(data, &pkg) != nil {
+		return nil, nil
+	}
+	ranges, dev := map[string]string{}, map[string]bool{}
+	for n, v := range pkg.DevDependencies {
+		ranges[n], dev[n] = v, true
+	}
+	for _, m := range []map[string]string{pkg.OptionalDependencies, pkg.Dependencies} {
+		for n, v := range m {
+			ranges[n] = v
+			delete(dev, n)
+		}
+	}
+	return ranges, dev
+}
+
+// yamlLine is one line of a block-style YAML file: its indent, key and
+// scalar value (quotes removed).
+type yamlLine struct {
+	indent     int
+	key, value string
+}
+
+// yamlLines reads the block mappings pnpm writes. Sequences, flow
+// collections spanning lines and multi-line scalars are not needed for the
+// keys read here, and are skipped or kept as text.
+func yamlLines(data []byte) []yamlLine {
+	var out []yamlLine
+	sc := bufio.NewScanner(bytes.NewReader(data))
+	sc.Buffer(make([]byte, 1<<20), 1<<24)
+	for sc.Scan() {
+		raw := strings.TrimRight(sc.Text(), "\r")
+		trimmed := strings.TrimLeft(raw, " ")
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, "- ") {
+			continue
+		}
+		key, value := trimmed, ""
+		if strings.HasPrefix(trimmed, "'") || strings.HasPrefix(trimmed, `"`) {
+			q := trimmed[:1]
+			if end := strings.Index(trimmed[1:], q); end >= 0 {
+				key = trimmed[1 : end+1]
+				value = strings.TrimSpace(strings.TrimPrefix(trimmed[end+2:], ":"))
+			}
+		} else if k, v, ok := strings.Cut(trimmed, ": "); ok {
+			key, value = k, strings.TrimSpace(v)
+		} else {
+			key = strings.TrimSuffix(trimmed, ":")
+		}
+		out = append(out, yamlLine{indent: len(raw) - len(trimmed), key: key, value: strings.Trim(value, `'"`)})
+	}
+	return out
+}
+
+// pnpmVersion strips the peer-dependency suffix pnpm appends to a version
+// ("1.0.0(react@18.2.0)" in v6+, "1.0.0_react@18.2.0" in v5).
+func pnpmVersion(v string) string {
+	if i := strings.IndexByte(v, '('); i > 0 {
+		v = v[:i]
+	}
+	if i := strings.IndexByte(v, '_'); i > 0 && !strings.Contains(v[:i], "/") {
+		v = v[:i]
+	}
+	return v
+}
+
+// pnpmPackageKey splits a key of the packages section: "name@1.0.0",
+// "/name@1.0.0" (v6), "/name/1.0.0" (v5), scoped names included.
+func pnpmPackageKey(k string) (name, version string) {
+	k = strings.TrimPrefix(k, "/")
+	if at := strings.LastIndex(k, "@"); at > 0 {
+		return k[:at], pnpmVersion(k[at+1:])
+	}
+	if i := strings.LastIndex(k, "/"); i > 0 {
+		return k[:i], pnpmVersion(k[i+1:])
+	}
+	return "", ""
+}
+
+// resolvedPNPM reads pnpm-lock.yaml (v5 to v9) for the build unit in dir:
+// the importer for dir gives the version each direct dependency links to
+// (node_modules/<name> under dir), and every package in the lockfile is
+// listed for the inventory, without a path, since pnpm's store layout
+// does not tell which copy a transitive import loads.
+func resolvedPNPM(root, dir, scope string) []Resolved {
+	lockDir, ok := lockAbove(root, dir, "pnpm-lock.yaml")
+	if !ok {
+		return nil
+	}
+	data, err := os.ReadFile(filepath.Join(lockDir, "pnpm-lock.yaml"))
+	if err != nil {
+		return nil
+	}
+	importer := filepath.ToSlash(relOr(lockDir, dir))
+	source := filepath.ToSlash(filepath.Join(relOr(root, lockDir), "pnpm-lock.yaml"))
+	source = strings.TrimPrefix(source, "./")
+	lines := yamlLines(data)
+	hasImporters := false
+	for _, l := range lines {
+		if l.indent == 0 && l.key == "importers" {
+			hasImporters = true
+		}
+	}
+	type dep struct {
+		version string
+		dev     bool
+	}
+	direct := map[string]dep{}
+	isGroup := func(g string) bool {
+		return g == "dependencies" || g == "devDependencies" || g == "optionalDependencies"
+	}
+	set := func(group, name, version string) {
+		direct[name] = dep{pnpmVersion(version), group == "devDependencies"}
+	}
+	section, imp, group, name := "", "", "", ""
+	for _, l := range lines {
+		if l.indent == 0 {
+			section, imp, group, name = l.key, "", "", ""
+			if !hasImporters && isGroup(section) {
+				group = section
+			}
+			continue
+		}
+		if hasImporters {
+			// importers: <dir>: <group>: <name>: {specifier, version}
+			// (v6, v9), or <name>: <version> (v5).
+			if section != "importers" {
+				continue
+			}
+			mine := imp == importer && isGroup(group)
+			switch l.indent {
+			case 2:
+				imp, group, name = l.key, "", ""
+			case 4:
+				group, name = l.key, ""
+			case 6:
+				name = l.key
+				if mine && l.value != "" {
+					set(group, name, l.value)
+				}
+			case 8:
+				if mine && l.key == "version" && name != "" {
+					set(group, name, l.value)
+				}
+			}
+			continue
+		}
+		// A single project: <group>: <name>: <version> (v5) or
+		// <name>: {specifier, version} (v6).
+		if group == "" || importer != "." {
+			continue
+		}
+		switch l.indent {
+		case 2:
+			name = l.key
+			if l.value != "" {
+				set(group, name, l.value)
+			}
+		case 4:
+			if l.key == "version" && name != "" {
+				set(group, name, l.value)
+			}
+		}
+	}
+	var out []Resolved
+	seen := map[string]bool{}
+	for n, d := range direct {
+		r := Resolved{Scope: scope, Ecosystem: "npm", Name: n, Version: d.version, Evidence: EvidenceLocked,
+			Source: source, Path: "node_modules/" + n, Direct: true, Dev: d.dev}
+		if v, ok := strings.CutPrefix(d.version, "link:"); ok {
+			r.Version, r.Local, r.Note = "", true, "linked to "+v
+		} else if strings.HasPrefix(d.version, "file:") {
+			r.Version, r.Local, r.Note = "", true, "installed from "+strings.TrimPrefix(d.version, "file:")
+		}
+		seen[n+"@"+r.Version] = true
+		out = append(out, r)
+	}
+	if lockDir != dir {
+		return out // the lockfile's own unit lists the rest once
+	}
+	section = ""
+	for _, l := range lines {
+		if l.indent == 0 {
+			section = l.key
+			continue
+		}
+		if section != "packages" || l.indent != 2 {
+			continue
+		}
+		n, v := pnpmPackageKey(l.key)
+		if n == "" || seen[n+"@"+v] {
+			continue
+		}
+		seen[n+"@"+v] = true
+		out = append(out, Resolved{Scope: scope, Ecosystem: "npm", Name: n, Version: v, Evidence: EvidenceLocked, Source: source,
+			Note: "in the lockfile; which copy a transitive import loads is not recorded"})
+	}
+	return out
+}
+
+// yarnSpec splits one yarn.lock descriptor: "name@range", "@scope/name@range",
+// "name@npm:range" (berry).
+func yarnSpec(s string) (name, rng string) {
+	s = strings.Trim(strings.TrimSpace(s), `"`)
+	at := strings.LastIndex(s, "@")
+	if at <= 0 {
+		return "", ""
+	}
+	return s[:at], s[at+1:]
+}
+
+// resolvedYarn reads yarn.lock, classic (v1) or berry, for the build unit
+// in dir. A direct dependency's version is the entry for the exact range
+// the unit's package.json gives; every entry is listed for the inventory
+// without a path (hoisting is not recorded in the lockfile).
+func resolvedYarn(root, dir, scope string) []Resolved {
+	lockDir, ok := lockAbove(root, dir, "yarn.lock")
+	if !ok {
+		return nil
+	}
+	data, err := os.ReadFile(filepath.Join(lockDir, "yarn.lock"))
+	if err != nil {
+		return nil
+	}
+	source := strings.TrimPrefix(filepath.ToSlash(filepath.Join(relOr(root, lockDir), "yarn.lock")), "./")
+	type entry struct{ name, version string }
+	bySpec := map[string]*entry{}
+	var all []*entry
+	var cur []*entry
+	for _, raw := range strings.Split(string(data), "\n") {
+		raw = strings.TrimRight(raw, "\r")
+		if raw == "" || strings.HasPrefix(raw, "#") {
+			continue
+		}
+		if !strings.HasPrefix(raw, " ") {
+			cur = nil
+			head := strings.TrimSuffix(raw, ":")
+			if head == "__metadata" {
+				continue
+			}
+			var e *entry
+			for _, spec := range strings.Split(head, ",") {
+				n, r := yarnSpec(spec)
+				if n == "" {
+					continue
+				}
+				if e == nil {
+					e = &entry{name: n}
+					all = append(all, e)
+				}
+				bySpec[n+"@"+r] = e
+			}
+			if e != nil {
+				cur = []*entry{e}
+			}
+			continue
+		}
+		if len(cur) == 0 || strings.HasPrefix(raw, "    ") {
+			continue
+		}
+		line := strings.TrimSpace(raw)
+		if v, ok := strings.CutPrefix(line, "version "); ok {
+			cur[0].version = strings.Trim(v, `"`)
+		} else if v, ok := strings.CutPrefix(line, "version: "); ok {
+			cur[0].version = strings.Trim(v, `"`)
+		}
+	}
+	ranges, dev := npmRanges(dir)
+	var out []Resolved
+	directSeen := map[*entry]bool{}
+	for n, rng := range ranges {
+		e := bySpec[n+"@"+rng]
+		if e == nil {
+			e = bySpec[n+"@npm:"+rng]
+		}
+		if e == nil {
+			continue
+		}
+		directSeen[e] = true
+		r := Resolved{Scope: scope, Ecosystem: "npm", Name: n, Version: e.version, Evidence: EvidenceLocked,
+			Source: source, Path: "node_modules/" + n, Direct: true, Dev: dev[n]}
+		if strings.HasPrefix(rng, "workspace:") || strings.HasPrefix(rng, "file:") || strings.HasPrefix(rng, "link:") || strings.HasPrefix(rng, "portal:") {
+			r.Version, r.Local, r.Note = "", true, "a workspace or local package"
+		}
+		out = append(out, r)
+	}
+	if _, err := os.Stat(filepath.Join(lockDir, ".pnp.cjs")); err == nil {
+		for i := range out {
+			out[i].Note = strings.TrimPrefix(out[i].Note+"; Plug'n'Play install: no node_modules", "; ")
+		}
+	}
+	if lockDir != dir {
+		return out
+	}
+	for _, e := range all {
+		if directSeen[e] || strings.HasSuffix(e.version, "-use.local") {
+			continue
+		}
+		out = append(out, Resolved{Scope: scope, Ecosystem: "npm", Name: e.name, Version: e.version, Evidence: EvidenceLocked, Source: source,
+			Note: "in the lockfile; which copy a transitive import loads is not recorded"})
+	}
+	return out
+}
+
+// tomlPackage is one [[package]] table of Cargo.lock, poetry.lock or
+// uv.lock: its string fields and string arrays.
+type tomlPackage struct {
+	fields map[string]string
+	arrays map[string][]string
+}
+
+// tomlPackages reads the [[package]] tables of a lockfile. Nested tables
+// ([package.extras], [[package.wheels]]) are skipped; inline tables are
+// kept as text.
+func tomlPackages(data []byte) []tomlPackage {
+	var out []tomlPackage
+	var cur *tomlPackage
+	inPackage := false
+	arrayKey := ""
+	for _, raw := range strings.Split(string(data), "\n") {
+		line := strings.TrimSpace(strings.TrimRight(raw, "\r"))
+		if arrayKey != "" {
+			if strings.HasPrefix(line, "]") {
+				arrayKey = ""
+				continue
+			}
+			item := strings.TrimSuffix(strings.TrimSpace(line), ",")
+			if strings.HasPrefix(item, "{") {
+				if n := tomlField(item, "name"); n != "" {
+					item = n
+				}
+			}
+			if item = strings.Trim(item, `"'`); item != "" && cur != nil {
+				cur.arrays[arrayKey] = append(cur.arrays[arrayKey], item)
+			}
+			continue
+		}
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if strings.HasPrefix(line, "[") {
+			inPackage = line == "[[package]]"
+			if inPackage {
+				out = append(out, tomlPackage{fields: map[string]string{}, arrays: map[string][]string{}})
+				cur = &out[len(out)-1]
+			}
+			continue
+		}
+		if !inPackage || cur == nil {
+			continue
+		}
+		key, value, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		key, value = strings.TrimSpace(key), strings.TrimSpace(value)
+		switch {
+		case value == "[":
+			arrayKey = key
+		case strings.HasPrefix(value, "[") && strings.HasSuffix(value, "]"):
+			for _, item := range strings.Split(strings.Trim(value, "[]"), ",") {
+				if item = strings.Trim(strings.TrimSpace(item), `"'`); item != "" {
+					cur.arrays[key] = append(cur.arrays[key], item)
+				}
+			}
+		default:
+			cur.fields[key] = strings.TrimSpace(value)
+		}
+	}
+	return out
+}
+
+// resolvedCargo reads Cargo.lock. A workspace member (a package without a
+// source) is the repository's own; the member whose manifest is in dir
+// gives the direct dependencies.
+func resolvedCargo(root, dir, scope string) []Resolved {
+	lockDir, ok := lockAbove(root, dir, "Cargo.lock")
+	if !ok {
+		return nil
+	}
+	data, err := os.ReadFile(filepath.Join(lockDir, "Cargo.lock"))
+	if err != nil {
+		return nil
+	}
+	source := strings.TrimPrefix(filepath.ToSlash(filepath.Join(relOr(root, lockDir), "Cargo.lock")), "./")
+	pkgs := tomlPackages(data)
+	var r Result
+	scanCargo(dir, &r)
+	self := ""
+	for _, p := range r.Packages {
+		self = p.Name
+	}
+	versions := map[string][]string{}
+	for _, p := range pkgs {
+		n := tomlString(p.fields["name"])
+		versions[n] = append(versions[n], tomlString(p.fields["version"]))
+	}
+	direct := map[string]bool{} // "name version"
+	for _, p := range pkgs {
+		if tomlString(p.fields["name"]) != self || p.fields["source"] != "" {
+			continue
+		}
+		for _, d := range p.arrays["dependencies"] {
+			parts := strings.Fields(d)
+			switch {
+			case len(parts) >= 2:
+				direct[parts[0]+" "+parts[1]] = true
+			case len(versions[parts[0]]) == 1:
+				direct[parts[0]+" "+versions[parts[0]][0]] = true
+			}
+		}
+	}
+	var out []Resolved
+	for _, p := range pkgs {
+		n, v := tomlString(p.fields["name"]), tomlString(p.fields["version"])
+		src := tomlString(p.fields["source"])
+		isDirect := direct[n+" "+v]
+		if lockDir != dir && !isDirect {
+			continue
+		}
+		if src == "" {
+			continue // a workspace member or path dependency: the repository's own
+		}
+		rr := Resolved{Scope: scope, Ecosystem: "cargo", Name: n, Version: v, Evidence: EvidenceLocked, Source: source, Direct: isDirect}
+		if strings.HasPrefix(src, "git+") {
+			rr.Note = "from git: " + src
+		}
+		out = append(out, rr)
+	}
+	return out
+}
+
+// resolvedComposer reads composer.lock next to composer.json.
+func resolvedComposer(dir, scope string) []Resolved {
+	data, err := os.ReadFile(filepath.Join(dir, "composer.lock"))
+	if err != nil {
+		return nil
+	}
+	var lock struct {
+		Packages    []struct{ Name, Version string } `json:"packages"`
+		PackagesDev []struct{ Name, Version string } `json:"packages-dev"`
+	}
+	if json.Unmarshal(data, &lock) != nil {
+		return nil
+	}
+	direct := directNames(dir)["composer"]
+	source := joinScope(scope, "composer.lock")
+	var out []Resolved
+	for i, list := range [][]struct{ Name, Version string }{lock.Packages, lock.PackagesDev} {
+		for _, p := range list {
+			out = append(out, Resolved{Scope: scope, Ecosystem: "composer", Name: p.Name, Version: strings.TrimPrefix(p.Version, "v"),
+				Evidence: EvidenceLocked, Source: source, Direct: direct[p.Name], Dev: i == 1})
+		}
+	}
+	return out
+}
+
+// resolvedPython reads, in order, poetry.lock, uv.lock, Pipfile.lock; with
+// none of them, requirements.txt pins ("name==1.2", declared, not locked).
+// An installed virtual environment in dir (.venv, venv) adds the import
+// names each distribution provides, and its own versions (observed) for
+// distributions no lockfile lists.
+func resolvedPython(dir, scope string) []Resolved {
+	direct := directNames(dir)["pypi"]
+	var out []Resolved
+	add := func(name, version, file string, ev string, dev bool) {
+		n := normalizePyName(name)
+		out = append(out, Resolved{Scope: scope, Ecosystem: "pypi", Name: n, Version: version, Evidence: ev,
+			Source: joinScope(scope, file), Direct: direct[n], Dev: dev})
+	}
+	for _, file := range []string{"poetry.lock", "uv.lock"} {
+		data, err := os.ReadFile(filepath.Join(dir, file))
+		if err != nil {
+			continue
+		}
+		for _, p := range tomlPackages(data) {
+			src := p.fields["source"]
+			if strings.Contains(src, "editable") || strings.Contains(src, "virtual") {
+				continue // the project itself, or a workspace member
+			}
+			add(tomlString(p.fields["name"]), tomlString(p.fields["version"]), file, EvidenceLocked,
+				tomlString(p.fields["category"]) == "dev")
+		}
+		break
+	}
+	if len(out) == 0 {
+		if data, err := os.ReadFile(filepath.Join(dir, "Pipfile.lock")); err == nil {
+			var lock map[string]json.RawMessage
+			if json.Unmarshal(data, &lock) == nil {
+				for _, sec := range []string{"default", "develop"} {
+					var pk map[string]struct {
+						Version string `json:"version"`
+					}
+					if json.Unmarshal(lock[sec], &pk) != nil {
+						continue
+					}
+					for n, p := range pk {
+						add(n, strings.TrimPrefix(p.Version, "=="), "Pipfile.lock", EvidenceLocked, sec == "develop")
+					}
+				}
+			}
+		}
+	}
+	if len(out) == 0 {
+		if data, err := os.ReadFile(filepath.Join(dir, "requirements.txt")); err == nil {
+			for _, raw := range strings.Split(string(data), "\n") {
+				line := strings.TrimSpace(raw)
+				if i := strings.Index(line, " #"); i >= 0 {
+					line = line[:i]
+				}
+				if i := strings.IndexAny(line, ";"); i >= 0 {
+					line = strings.TrimSpace(line[:i])
+				}
+				n, v, ok := strings.Cut(line, "==")
+				if !ok || strings.HasPrefix(line, "-") {
+					continue
+				}
+				if j := strings.IndexByte(n, '['); j >= 0 {
+					n = n[:j]
+				}
+				add(strings.TrimSpace(n), strings.TrimSpace(strings.Fields(v + " ")[0]), "requirements.txt", EvidenceDeclared, false)
+			}
+		}
+	}
+	return mergeInstalledPython(dir, scope, out)
+}
+
+// mergeInstalledPython adds what a virtual environment in dir installed:
+// each distribution's import names (top_level.txt, else RECORD), on the
+// lockfile's entry when there is one, else as an observed entry.
+func mergeInstalledPython(dir, scope string, out []Resolved) []Resolved {
+	var infos []string
+	for _, venv := range []string{".venv", "venv"} {
+		m, _ := filepath.Glob(filepath.Join(dir, venv, "lib", "python*", "site-packages", "*.dist-info"))
+		infos = append(infos, m...)
+		m, _ = filepath.Glob(filepath.Join(dir, venv, "Lib", "site-packages", "*.dist-info"))
+		infos = append(infos, m...)
+	}
+	if len(infos) == 0 {
+		return out
+	}
+	sort.Strings(infos)
+	byName := map[string]int{}
+	for i, r := range out {
+		byName[r.Name] = i
+	}
+	direct := directNames(dir)["pypi"]
+	for _, info := range infos {
+		name, version := pyMetadata(filepath.Join(info, "METADATA"))
+		if name == "" {
+			continue
+		}
+		n := normalizePyName(name)
+		provides := pyTopLevel(info)
+		rel := filepath.ToSlash(relOr(dir, info))
+		if i, ok := byName[n]; ok {
+			out[i].Provides = provides
+			if out[i].Version != version && out[i].Version != "" {
+				out[i].Note = strings.TrimPrefix(out[i].Note+"; installed "+version+" in "+path.Dir(path.Dir(rel)), "; ")
+			}
+			continue
+		}
+		byName[n] = len(out)
+		out = append(out, Resolved{Scope: scope, Ecosystem: "pypi", Name: n, Version: version, Evidence: EvidenceObserved,
+			Source: joinScope(scope, rel), Direct: direct[n], Provides: provides})
+	}
+	return out
+}
+
+func pyMetadata(file string) (name, version string) {
+	data, err := os.ReadFile(file)
+	if err != nil {
+		return "", ""
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimRight(line, "\r")
+		if line == "" {
+			break // end of headers
+		}
+		if v, ok := strings.CutPrefix(line, "Name: "); ok {
+			name = strings.TrimSpace(v)
+		} else if v, ok := strings.CutPrefix(line, "Version: "); ok {
+			version = strings.TrimSpace(v)
+		}
+	}
+	return name, version
+}
+
+// pyTopLevel: the top-level import names a distribution installs.
+func pyTopLevel(info string) []string {
+	seen := map[string]bool{}
+	var out []string
+	addName := func(n string) {
+		n = strings.TrimSpace(n)
+		if n != "" && !seen[n] && !strings.HasPrefix(n, "_") && !strings.Contains(n, ".") {
+			seen[n] = true
+			out = append(out, n)
+		}
+	}
+	if data, err := os.ReadFile(filepath.Join(info, "top_level.txt")); err == nil {
+		for _, l := range strings.Split(string(data), "\n") {
+			addName(strings.TrimRight(l, "\r"))
+		}
+		sort.Strings(out)
+		return out
+	}
+	data, err := os.ReadFile(filepath.Join(info, "RECORD"))
+	if err != nil {
+		return nil
+	}
+	for _, l := range strings.Split(string(data), "\n") {
+		p, _, _ := strings.Cut(l, ",")
+		if p == "" || strings.HasPrefix(p, "..") || strings.Contains(strings.SplitN(p, "/", 2)[0], ".dist-info") {
+			continue
+		}
+		first, rest, nested := strings.Cut(p, "/")
+		if nested && strings.HasSuffix(rest, ".py") {
+			addName(first)
+		} else if !nested && strings.HasSuffix(first, ".py") {
+			addName(strings.TrimSuffix(first, ".py"))
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// pyImportAliases: import names that differ from the distribution's name,
+// for widely used distributions, used when no virtual environment says
+// what each distribution provides.
+var pyImportAliases = map[string][]string{
+	"yaml": {"pyyaml"}, "PIL": {"pillow"}, "cv2": {"opencv-python", "opencv-python-headless", "opencv-contrib-python"},
+	"sklearn": {"scikit-learn"}, "skimage": {"scikit-image"}, "bs4": {"beautifulsoup4"}, "dateutil": {"python-dateutil"},
+	"jwt": {"pyjwt"}, "dotenv": {"python-dotenv"}, "magic": {"python-magic"}, "attr": {"attrs"}, "OpenSSL": {"pyopenssl"},
+	"Crypto": {"pycryptodome", "pycrypto"}, "Cryptodome": {"pycryptodomex"}, "serial": {"pyserial"}, "usb": {"pyusb"},
+	"docx": {"python-docx"}, "pptx": {"python-pptx"}, "git": {"gitpython"}, "jose": {"python-jose"},
+	"multipart": {"python-multipart"}, "zmq": {"pyzmq"}, "MySQLdb": {"mysqlclient"}, "psycopg2": {"psycopg2", "psycopg2-binary"},
+	"google": {"protobuf"}, "fitz": {"pymupdf"}, "Levenshtein": {"python-levenshtein", "levenshtein"}, "slugify": {"python-slugify"},
+	"socks": {"pysocks"}, "nacl": {"pynacl"}, "win32api": {"pywin32"}, "github": {"pygithub"}, "telegram": {"python-telegram-bot"},
+	"ldap": {"python-ldap"}, "snappy": {"python-snappy"}, "dns": {"dnspython"}, "pkg_resources": {"setuptools"},
+}
+
+// PythonDistFor finds the distribution in the build unit at scope that
+// provides the top-level import name module: by the import names an
+// installed environment lists, else by name (PEP 503 normalized, with "_"
+// for "-"), else by a known alias. A match not from the installed
+// environment says so in its note.
+func PythonDistFor(deps []Resolved, scope, module string) (Resolved, bool) {
+	var unit []Resolved
+	for _, d := range deps {
+		if d.Ecosystem == "pypi" && d.Scope == scope {
+			unit = append(unit, d)
+		}
+	}
+	for _, d := range unit {
+		for _, p := range d.Provides {
+			if p == module {
+				return d, true
+			}
+		}
+	}
+	byName := func(n string) (Resolved, bool) {
+		n = normalizePyName(n)
+		for _, d := range unit {
+			if d.Name == n {
+				return d, true
+			}
+		}
+		return Resolved{}, false
+	}
+	note := func(d Resolved, how string) Resolved {
+		d.Note = strings.TrimPrefix(d.Note+"; "+how, "; ")
+		return d
+	}
+	if d, ok := byName(module); ok {
+		if len(d.Provides) > 0 {
+			return Resolved{}, false // installed, and it does not provide module
+		}
+		return note(d, "import name matched to the distribution by name"), true
+	}
+	for _, a := range pyImportAliases[module] {
+		if d, ok := byName(a); ok && len(d.Provides) == 0 {
+			return note(d, "import name matched to the distribution by a known alias"), true
+		}
+	}
+	return Resolved{}, false
+}

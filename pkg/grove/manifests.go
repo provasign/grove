@@ -131,6 +131,13 @@ func DependencyOf(root string, deps []ResolvedDependency, file, key string) (Res
 			return ResolvedDependency{}, false
 		}
 		return manifest.NPMCopyFor(deps, scope, file, pkg)
+	case "py":
+		scope, found := deepestScope(deps, "pypi", file)
+		if !found {
+			return ResolvedDependency{}, false
+		}
+		top, _, _ := strings.Cut(pkg, ".")
+		return manifest.PythonDistFor(deps, scope, top)
 	case "jvm":
 		o, ok := JavaOriginOf(root, file, key)
 		if !ok {

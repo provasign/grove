@@ -44,6 +44,9 @@ type Resolved struct {
 	Local bool `json:"local,omitempty"`
 	// Note says how the version was chosen when that is not plain.
 	Note string `json:"note,omitempty"`
+	// Provides: for pypi, the top-level import names the installed
+	// distribution provides, when a virtual environment was read.
+	Provides []string `json:"provides,omitempty"`
 }
 
 // GoWorkspaceUsedFile records, under .grove, the go.work the last Go pass
@@ -112,7 +115,22 @@ func ScanResolved(root string) []Resolved {
 			scope = ""
 		}
 		out = append(out, resolvedGo(root, dir, scope)...)
-		out = append(out, resolvedNPM(dir, scope)...)
+		if npm := resolvedNPM(dir, scope); len(npm) > 0 {
+			out = append(out, npm...)
+		} else if _, err := os.Stat(filepath.Join(dir, "package.json")); err == nil {
+			// pnpm and yarn keep one lockfile at the workspace root; each
+			// package.json below it is its own unit.
+			if pn := resolvedPNPM(root, dir, scope); len(pn) > 0 {
+				out = append(out, pn...)
+			} else {
+				out = append(out, resolvedYarn(root, dir, scope)...)
+			}
+		}
+		if _, err := os.Stat(filepath.Join(dir, "Cargo.toml")); err == nil {
+			out = append(out, resolvedCargo(root, dir, scope)...)
+		}
+		out = append(out, resolvedComposer(dir, scope)...)
+		out = append(out, resolvedPython(dir, scope)...)
 	}
 	sort.SliceStable(out, func(i, j int) bool {
 		a, b := out[i], out[j]
