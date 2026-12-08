@@ -473,6 +473,9 @@ type goSymbolIndex struct {
 	byFileFunc map[string]core.SymbolRecord
 	byFunc     map[string]core.SymbolRecord
 	byType     map[string]core.SymbolRecord
+	// byFileValue: package-level variables and constants by file, name
+	// and declaring line, the owners of their initializers' references.
+	byFileValue map[string]core.SymbolRecord
 	// byBaseFunc keys callables by their directory's last element instead
 	// of the whole path, to recognize a project package go list did not map.
 	byBaseFunc map[string]bool
@@ -480,10 +483,11 @@ type goSymbolIndex struct {
 
 func newGoSymbolIndex(symbols []core.SymbolRecord) goSymbolIndex {
 	idx := goSymbolIndex{
-		byFileFunc: map[string]core.SymbolRecord{},
-		byFunc:     map[string]core.SymbolRecord{},
-		byType:     map[string]core.SymbolRecord{},
-		byBaseFunc: map[string]bool{},
+		byFileFunc:  map[string]core.SymbolRecord{},
+		byFunc:      map[string]core.SymbolRecord{},
+		byType:      map[string]core.SymbolRecord{},
+		byFileValue: map[string]core.SymbolRecord{},
+		byBaseFunc:  map[string]bool{},
 	}
 	for _, symbol := range symbols {
 		if symbol.Language != "go" || goLocalSymbol(symbol) {
@@ -498,6 +502,11 @@ func newGoSymbolIndex(symbols []core.SymbolRecord) goSymbolIndex {
 			idx.byBaseFunc[goCallableKey(path.Base(dir), symbol.ParentSymbol, symbol.Name)] = true
 		case core.KindStruct, core.KindInterface, core.KindType:
 			idx.byType[dir+"\x00"+symbol.Name] = symbol
+		case core.KindVariable, core.KindConst:
+			k := fmt.Sprintf("%s\x00%s\x00%d", symbol.FilePath, symbol.Name, symbol.Span.Start)
+			if _, dup := idx.byFileValue[k]; !dup {
+				idx.byFileValue[k] = symbol
+			}
 		}
 	}
 	return idx
@@ -853,6 +862,65 @@ func goSemanticPackageEdges(root, pkgPath, dir string, files []string, symbolIdx
 				}
 				return false
 			}
+			if gd, ok := node.(*ast.GenDecl); ok && (gd.Tok == token.VAR || gd.Tok == token.CONST) {
+				// A package-level variable's or constant's initializer
+				// (var key, _ = rsa.GenerateKey(rand.Reader, 2048)): its
+				// references to other modules and capability APIs are
+				// recorded on the declared value.
+				for _, sp := range gd.Specs {
+					vs, ok := sp.(*ast.ValueSpec)
+					if !ok || len(vs.Names) == 0 {
+						continue
+					}
+					line, _ := lines(vs.Names[0].Pos())
+					owner, ok := symbolIdx.byFileValue[fmt.Sprintf("%s\x00%s\x00%d", relPath, vs.Names[0].Name, line)]
+					if !ok {
+						continue
+					}
+					var parts []ast.Node
+					if vs.Type != nil {
+						parts = append(parts, vs.Type)
+					}
+					for _, v := range vs.Values {
+						parts = append(parts, v)
+					}
+					for _, part := range parts {
+						ast.Inspect(part, func(inner ast.Node) bool {
+							switch n := inner.(type) {
+							case *ast.Ident:
+								obj := info.Uses[n]
+								l, c := lines(n.Pos())
+								if fnObj, ok := obj.(*types.Func); ok {
+									if key, ok := goExternalRefKey(dir, fnObj, pkgDirsByImport, pkg); ok {
+										extRefs.add(owner.ID, key, l, c)
+									} else if key, ok := goCapabilityRefKey(fnObj); ok {
+										capRefs.add(owner.ID, key, l, c)
+									}
+									return true
+								}
+								if key, ok := goExternalTypeKey(dir, obj, pkgDirsByImport, pkg); ok {
+									extRefs.add(owner.ID, key, l, c)
+								}
+								if key, ok := goExternalValueKey(dir, obj, pkgDirsByImport, pkg); ok {
+									extRefs.add(owner.ID, key, l, c)
+								}
+								if key, ok := goCapabilityValueKey(obj); ok {
+									capRefs.add(owner.ID, key, l, c)
+								}
+							case *ast.SelectorExpr:
+								if sel := info.Selections[n]; sel != nil && sel.Kind() == types.FieldVal && len(sel.Index()) == 1 {
+									if key, ok := goExternalFieldKey(dir, sel.Obj(), sel.Recv(), pkgDirsByImport, pkg); ok {
+										l, c := lines(n.Sel.Pos())
+										extRefs.add(owner.ID, key, l, c)
+									}
+								}
+							}
+							return true
+						})
+					}
+				}
+				return false
+			}
 			fn, ok := node.(*ast.FuncDecl)
 			if !ok {
 				return true
@@ -1040,6 +1108,11 @@ func goSemanticPackageEdges(root, pkgPath, dir string, files []string, symbolIdx
 					if key, ok := goExternalValueKey(dir, info.Uses[n], pkgDirsByImport, pkg); ok {
 						line, col := lines(n.Pos())
 						extRefs.add(caller.ID, key, line, col)
+					}
+					if key, ok := goCapabilityValueKey(info.Uses[n]); ok {
+						// crypto.SHA256, rand.Reader, tls.VersionTLS13.
+						line, col := lines(n.Pos())
+						capRefs.add(caller.ID, key, line, col)
 					}
 					if qualified, ok := localTypes[info.Uses[n]]; ok {
 						// A function-local type is declared in this function's
@@ -1508,6 +1581,30 @@ func goCapabilityRefKey(fn *types.Func) (string, bool) {
 		name = recv + "." + name
 	}
 	key := "go:" + path + "#" + name
+	return key, core.CapabilityKey(key)
+}
+
+// goCapabilityValueKey names a standard-library package-level constant or
+// variable on the capability allowlist: "go:crypto#SHA256",
+// "go:crypto/rand#Reader".
+func goCapabilityValueKey(obj types.Object) (string, bool) {
+	switch o := obj.(type) {
+	case *types.Var:
+		if o.IsField() {
+			return "", false
+		}
+	case *types.Const:
+	default:
+		return "", false
+	}
+	if obj.Pkg() == nil || obj.Parent() != obj.Pkg().Scope() {
+		return "", false
+	}
+	path := obj.Pkg().Path()
+	if first, _, _ := strings.Cut(path, "/"); strings.Contains(first, ".") {
+		return "", false // not the standard library
+	}
+	key := "go:" + path + "#" + obj.Name()
 	return key, core.CapabilityKey(key)
 }
 

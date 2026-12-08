@@ -253,11 +253,14 @@ func extractASTSymbols(language, filePath, blobSHA string, src []byte, fileImpor
 			syms = append(syms, *topLevel)
 		}
 	}
-	if len(syms) == 0 && len(fileImports) > 0 &&
+	if len(syms) == 0 && (len(fileImports) > 0 || tree != nil && jsAnonymousDefaultExport(tree.RootNode())) &&
 		(key == astkit.LangJavaScript || key == astkit.LangTypeScript || key == astkit.LangTSX) {
 		// A pure barrel (`export * from './x'`) or side-effect-only module has
 		// no declaration for Astkit to return. Keep a lightweight module record
-		// so the file-level import survives projection into the graph.
+		// so the file-level import survives projection into the graph. A file
+		// whose only code is `export default (alg, key) => {...}` gets one
+		// too: the references in that function need an owner (jose's
+		// check_key_length.ts read CryptoKey.algorithm with none).
 		const moduleName = "<module>"
 		syms = append(syms, core.SymbolRecord{
 			ID:            symID(filePath, moduleName, blobSHA),
@@ -271,6 +274,29 @@ func extractASTSymbols(language, filePath, blobSHA string, src []byte, fileImpor
 		})
 	}
 	return syms, true, hasErrors, opaque
+}
+
+// jsAnonymousDefaultExport reports whether the file exports an unnamed
+// function, arrow function or class as its default.
+func jsAnonymousDefaultExport(root *sitter.Node) bool {
+	for i := 0; i < int(root.NamedChildCount()); i++ {
+		n := root.NamedChild(i)
+		if n == nil || n.Type() != "export_statement" {
+			continue
+		}
+		v := n.ChildByFieldName("value")
+		if v == nil {
+			v = n.ChildByFieldName("declaration")
+		}
+		if v == nil {
+			continue
+		}
+		switch v.Type() {
+		case "arrow_function", "function_expression", "function", "class", "parenthesized_expression":
+			return true
+		}
+	}
+	return false
 }
 
 // jsxTextRanges returns the byte ranges of every jsx_text node under n.

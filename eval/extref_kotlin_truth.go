@@ -140,7 +140,7 @@ func kotlinTypeKey(key string, finder *native.JVMClassFinder) bool {
 
 var (
 	javapCompiledRe = regexp.MustCompile(`^Compiled from "([^"]+)"`)
-	javapClassRe    = regexp.MustCompile(`^\S.*\b(?:class|interface|enum) ([\w.$]+)`)
+	javapClassRe    = regexp.MustCompile(`^(?:\S.*\s)?(?:class|interface|enum) ([\w.$]+)`)
 	javapInsnRe     = regexp.MustCompile(`^\s+(\d+): (invoke\w+|(?:get|put)(?:field|static))\s+#\d+.*// (Method|InterfaceMethod|Field) (.+?):`)
 	javapLineNumRe  = regexp.MustCompile(`^\s+line (\d+): (\d+)`)
 	ktPackageRe     = regexp.MustCompile(`(?m)^\s*package\s+([\w.]+)`)

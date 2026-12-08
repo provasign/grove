@@ -364,6 +364,9 @@ func (jsTSAnalyzer) Analyze(ctx context.Context, req Request) Result {
 			Ext      string `json:"ext"`
 			ExtPkg   string `json:"extPkg"`
 			ExtDir   string `json:"extDir"`
+			// ExtOwner: the class or interface of a member read (Node's
+			// KeyObject.type), as for a call.
+			ExtOwner string `json:"extOwner"`
 		} `json:"exts"`
 		Types []struct {
 			From     string `json:"from"`
@@ -446,8 +449,12 @@ func (jsTSAnalyzer) Analyze(ctx context.Context, req Request) Result {
 	edges = append(edges, calls.finish()...)
 	for _, use := range payload.Exts {
 		if from, ok := symbols.atOrTopLevel(use.From, use.FromName, use.FromLine); ok && use.ExtPkg != "" && jsIdentifierName(use.Ext) {
-			extRefs.add(from.ID, "npm:"+use.ExtPkg+"#"+use.Ext, use.Line, use.Col)
-			extRefs.copyOf(from.ID, "npm:"+use.ExtPkg+"#"+use.Ext, use.ExtDir, use.Line, use.Col)
+			name := use.Ext
+			if use.ExtOwner != "" {
+				name = use.ExtOwner + "." + name
+			}
+			extRefs.add(from.ID, "npm:"+use.ExtPkg+"#"+name, use.Line, use.Col)
+			extRefs.copyOf(from.ID, "npm:"+use.ExtPkg+"#"+name, use.ExtDir, use.Line, use.Col)
 		}
 	}
 	edges = append(edges, marks.edges()...)
@@ -796,10 +803,9 @@ function addConfig(cfg) {
 }
 addConfig(exactConfig(rootAbs));
 for (const relPath of inputFiles) addConfig(nearestConfig(path.resolve(rootAbs, relPath)));
-if (configs.length === 0) {
-  return {files: 0, configs: 0, solutionConfigs: 0, configErrors,
-    edges: [], calls: [], types: [], exts: [], members: []};
-}
+// With no tsconfig or jsconfig at all, every file falls to the inferred
+// project below (default options), as tsserver opens such a file: before,
+// a repository without a config got no type-resolved analysis.
 const projectByInput = new Map();
 for (const project of configs) {
   for (const file of project.parsed.fileNames) {
@@ -922,6 +928,12 @@ function externalPackage(checker, sym) {
   if (sym && sym.flags & ts.SymbolFlags.Alias) sym = checker.getAliasedSymbol(sym);
   if (!sym || !sym.declarations || !sym.declarations.length) return undefined;
   const file = sym.declarations[0].getSourceFile().fileName.replace(/\\/g, '/');
+  if (/\/typescript\/lib\/lib\.[\w.]+\.d\.ts$/.test(file) || /(^|\/)lib\.[\w.]+\.d\.ts$/.test(file) && !file.includes('/node_modules/@types/')) {
+    // TypeScript's own library is the platform. Its WebCrypto (the global
+    // crypto, Crypto, SubtleCrypto, CryptoKey) is the API Node declares in
+    // its crypto module too: keyed as Node's, one capability.
+    return webCryptoSymbol(sym) ? 'node:crypto' : undefined;
+  }
   const marker = '/node_modules/';
   const at = file.lastIndexOf(marker);
   let name;
@@ -992,6 +1004,13 @@ function declaringCopy(checker, sym, fromFile, pkg) {
 // same-named method do not share a key. A method of an object literal
 // bound to a variable (export const api = { get() {} }) is owned by that
 // variable. undefined for a top-level function or class.
+// webCryptoSymbol: the global crypto, or a member of WebCrypto's Crypto,
+// SubtleCrypto, CryptoKey or CryptoKeyPair.
+function webCryptoSymbol(sym) {
+  const parent = sym.parent;
+  if (parent) return ['Crypto', 'SubtleCrypto', 'CryptoKey', 'CryptoKeyPair'].includes(parent.getName());
+  return sym.getName() === 'crypto';
+}
 function externalOwner(checker, sym) {
   if (sym && sym.flags & ts.SymbolFlags.Alias) sym = checker.getAliasedSymbol(sym);
   const parent = sym && sym.parent;
@@ -1249,6 +1268,23 @@ function visit(checker, options, host, sf, node, stack) {
       if (!extKeys.has(key)) { extKeys.add(key); exts.push(use); }
     }
   }
+  if (fromName && ts.isPropertyAccessExpression(node) && ts.isIdentifier(node.name) &&
+      !((ts.isCallExpression(node.parent) || ts.isNewExpression(node.parent)) && node.parent.expression === node)) {
+    // A member of an object Node's own modules declare, read or written
+    // (key.asymmetricKeyType, crypto.subtle): a capability record. Other
+    // packages' members are not recorded as read.
+    const sym = checker.getSymbolAtLocation(node.name);
+    const ext = sym && externalName(checker, sym);
+    const extPkg = ext ? externalPackage(checker, sym) : undefined;
+    if (extPkg && extPkg.startsWith('node:')) {
+      const at = sf.getLineAndCharacterOfPosition(node.name.getStart(sf));
+      const use = {from: rel(sf.fileName), fromName, fromLine, ext, extPkg, line: at.line + 1, col: at.character + 1};
+      const owner = externalOwner(checker, sym);
+      if (owner) use.extOwner = owner;
+      const key = JSON.stringify(use);
+      if (!extKeys.has(key)) { extKeys.add(key); exts.push(use); }
+    }
+  }
   if (fromName) {
     let target, write = false, nameNode;
     if (ts.isPropertyAccessExpression(node) &&
@@ -1475,6 +1511,13 @@ if (uncovered.length > 0) {
     const project = {cfg: key || path.join(rootAbs, 'tsconfig.json'),
       parsed: {options, fileNames: files, projectReferences: base ? base.parsed.projectReferences : undefined}};
     const host = projectHost(project);
+    if (!base) {
+      // No config: type packages (@types/node) are found from the project's
+      // directory, as tsserver's inferred project does, not from wherever
+      // this process runs (a neutral directory in untrusted mode).
+      const dir = path.dirname(project.cfg);
+      host.getCurrentDirectory = () => dir;
+    }
     const program = ts.createProgram({rootNames: files, options, projectReferences: project.parsed.projectReferences, host,
       oldProgram: STATE.programs.get('inferred:' + project.cfg)});
     STATE.programs.set('inferred:' + project.cfg, program);

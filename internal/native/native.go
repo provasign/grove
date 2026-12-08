@@ -623,12 +623,17 @@ func (loc symbolLocator) at(file, name string, line int) (core.SymbolRecord, boo
 
 // atOrTopLevel is at, falling back to the file's <top-level> symbol when the
 // named enclosing declaration is not a grove symbol (a module-level const
-// the extractor does not index).
+// the extractor does not index), and to its <module> symbol when it has no
+// <top-level> one (a file whose only code is export default () => {...}).
 func (loc symbolLocator) atOrTopLevel(file, name string, line int) (core.SymbolRecord, bool) {
 	if s, ok := loc.at(file, name, line); ok {
 		return s, true
 	}
-	return loc.at(file, "<top-level>", 1)
+	if s, ok := loc.at(file, "<top-level>", 1); ok {
+		return s, true
+	}
+	s, ok := loc.byName[file+"\x00<module>"]
+	return s, ok
 }
 
 func symbolEdge(from, to core.SymbolRecord, edgeType core.EdgeType, confidence float64) core.Edge {

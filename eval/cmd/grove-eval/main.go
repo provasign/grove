@@ -37,6 +37,8 @@ func main() {
 		err = cmdExtRef(os.Args[2:])
 	case "extref-kotlin":
 		err = cmdExtRefKotlin(os.Args[2:])
+	case "crypto":
+		err = cmdCrypto(os.Args[2:])
 	default:
 		usage()
 	}
@@ -52,7 +54,8 @@ func usage() {
   grove-eval score --repo PATH --truth truth.jsonl --out-dir DIR
   grove-eval run   --repo PATH --out-dir DIR [--include-tests] [--commit SHA]
   grove-eval extref [--fixtures DIR] [--out-dir DIR] [--baseline baseline.json]
-  grove-eval extref-kotlin --repo DIR [--out FILE]   (indexes DIR in place)`)
+  grove-eval extref-kotlin --repo DIR [--out FILE]   (indexes DIR in place)
+  grove-eval crypto --repo DIR [--lang go|java|ts] [--out FILE]   (indexes DIR in place)`)
 	os.Exit(2)
 }
 
@@ -324,6 +327,58 @@ func cmdExtRefKotlin(args []string) error {
 		s.Repo, s.Files, s.Truth, s.Recorded, s.Matched, s.Precision, s.Recall)
 	for _, m := range s.Missing {
 		fmt.Println("  missing: " + m)
+	}
+	for _, e := range s.Extra {
+		fmt.Println("  extra:   " + e)
+	}
+	if *out != "" {
+		js, _ := json.MarshalIndent(s, "", "  ")
+		return os.WriteFile(*out, append(js, '\n'), 0o644)
+	}
+	return nil
+}
+
+func cmdCrypto(args []string) error {
+	fs := flag.NewFlagSet("crypto", flag.ExitOnError)
+	repo := fs.String("repo", "", "repository (indexed in place)")
+	lang := fs.String("lang", "go", "go | java | ts")
+	out := fs.String("out", "", "write the score, with the oracle's sites, as JSON here")
+	_ = fs.Parse(args)
+	if *repo == "" {
+		return fmt.Errorf("--repo is required")
+	}
+	ctx := context.Background()
+	var oracle func() ([]eval.CryptoSite, map[string]bool, error)
+	var inScope func(string) bool
+	switch *lang {
+	case "go":
+		oracle = func() ([]eval.CryptoSite, map[string]bool, error) {
+			return eval.GoCryptoTruth(*repo, []string{"GOWORK=off", "GOFLAGS=-mod=mod", "GOPROXY=off"})
+		}
+		inScope = eval.GoCryptoKey
+	case "java":
+		oracle = func() ([]eval.CryptoSite, map[string]bool, error) {
+			sites, err := eval.JavaCryptoTruth(ctx, *repo)
+			return sites, nil, err
+		}
+		inScope = eval.JavaCryptoKey
+	case "ts":
+		oracle = func() ([]eval.CryptoSite, map[string]bool, error) {
+			sites, err := eval.TSCryptoTruth(ctx, *repo)
+			return sites, nil, err
+		}
+		inScope = eval.TSCryptoKey
+	default:
+		return fmt.Errorf("--lang %s: not supported yet", *lang)
+	}
+	s, err := eval.ScoreCrypto(ctx, *repo, *lang, oracle, inScope)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("%s (%s): oracle %d site(s), recorded %d, matched %d, missing %d, extra %d\n",
+		s.Repo, s.Language, s.Truth, s.Recorded, s.Matched, len(s.Missing), len(s.Extra))
+	for _, m := range s.Missing {
+		fmt.Printf("  missing: %s %s:%d\n", m.Key, m.File, m.Line)
 	}
 	for _, e := range s.Extra {
 		fmt.Println("  extra:   " + e)
