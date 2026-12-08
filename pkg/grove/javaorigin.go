@@ -114,8 +114,13 @@ func JavaOriginOf(root, file, key string) (JavaOrigin, bool) {
 	}
 	c, found := javaContextFor(used.Contexts, file)
 	if !found {
+		// No context: compiled against the merged classpath. With
+		// contexts recorded, the file is in no module the build listed.
 		for _, e := range used.Classpath {
 			if javaEntryHas(e, class) {
+				if len(used.Contexts) > 0 {
+					return JavaOrigin{Kind: "classpath", Artifact: javaArtifactOf(e), Context: ".", OtherContext: true}, true
+				}
 				return JavaOrigin{Kind: "classpath", Artifact: javaArtifactOf(e)}, true
 			}
 		}
@@ -156,49 +161,10 @@ func JavaOriginOf(root, file, key string) (JavaOrigin, bool) {
 	return JavaOrigin{}, false
 }
 
-// javaContextFor picks the build context of file: the deepest module or
-// project directory holding it; within a Gradle project, the test compile
-// classpath for a file under a test source directory, else main.
+// javaContextFor picks the build context of file, as the Java pass does
+// when it chooses the classpath javac compiles the file with.
 func javaContextFor(contexts []native.JavaClasspathContext, file string) (native.JavaClasspathContext, bool) {
-	bestDir, found := "", false
-	for _, c := range contexts {
-		if c.Dir == "" || file == c.Dir || strings.HasPrefix(file, c.Dir+"/") {
-			if !found || len(c.Dir) > len(bestDir) {
-				bestDir, found = c.Dir, true
-			}
-		}
-	}
-	if !found {
-		return native.JavaClasspathContext{}, false
-	}
-	rel := strings.TrimPrefix(file, bestDir+"/")
-	test := strings.HasPrefix(rel, "src/test/") || strings.Contains(rel, "/src/test/") || strings.HasPrefix(rel, "test/")
-	var main, tst, all *native.JavaClasspathContext
-	for i := range contexts {
-		c := &contexts[i]
-		if c.Dir != bestDir {
-			continue
-		}
-		switch c.Scope {
-		case "test":
-			tst = c
-		case "main":
-			main = c
-		default:
-			all = c
-		}
-	}
-	switch {
-	case all != nil:
-		return *all, true
-	case test && tst != nil:
-		return *tst, true
-	case main != nil:
-		return *main, true
-	case tst != nil:
-		return *tst, true
-	}
-	return native.JavaClasspathContext{}, false
+	return native.JavaContextOf(contexts, file)
 }
 
 func joinPkgPath(dir, name string) string {

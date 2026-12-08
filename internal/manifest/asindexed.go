@@ -78,6 +78,7 @@ func ResolvedAsIndexed(root string) []Resolved {
 }
 
 func goWorkChange(indexed, now string) string {
+	indexed, now = workName(indexed), workName(now)
 	switch {
 	case indexed == "":
 		return "the index was built without a go.work; " + now + " now uses this module"
@@ -99,4 +100,13 @@ func joinNote(a, b string) string {
 		return b
 	}
 	return a + "; " + b
+}
+
+// workName shows a go.work by its place, not its machine path: the
+// workspaces compared are above the repository.
+func workName(p string) string {
+	if p == "" {
+		return ""
+	}
+	return "a go.work above the repository (" + filepath.Base(filepath.Dir(p)) + "/go.work)"
 }

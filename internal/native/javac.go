@@ -155,6 +155,11 @@ type JavaClasspathContext struct {
 	Classpath []string `json:"classpath,omitempty"`
 	// Failed: the build tool could not resolve this context's classpath.
 	Failed string `json:"failed,omitempty"`
+	// Roots: the source directories (repo-relative) this context compiles,
+	// when the build declares them (Maven's sourceDirectory,
+	// testSourceDirectory and build-helper roots). Without them a file under
+	// a test directory is a test source.
+	Roots []string `json:"roots,omitempty"`
 }
 
 // javacClasspathContexts is javacClasspath with each build context's own
@@ -184,6 +189,7 @@ func javacClasspathContexts(ctx context.Context, j *jdk, root, tmp string) (stri
 		// file, which carries no per-module classpaths.
 		log, runErr := runMavenBuildClasspath(ctx, j, root, offline, "")
 		contexts, printed := parseMavenClasspathLog(log, modules)
+		contexts = withMavenSourceRoots(root, contexts)
 		var merged []string
 		for _, c := range contexts {
 			merged = append(merged, c.Classpath...)
@@ -216,10 +222,13 @@ func javacClasspathContexts(ctx context.Context, j *jdk, root, tmp string) (stri
 
 var (
 	mavenClasspathHeader = regexp.MustCompile(`^\[INFO\] --- (?:maven-)?dependency(?:-plugin)?:[^:]+:build-classpath \([^)]*\) @ (\S+) ---`)
-	mavenFailedModule    = regexp.MustCompile(`^\[ERROR\] Failed to execute goal(?: .*?)? on project (\S+?): (.*)$`)
-	pomArtifactID        = regexp.MustCompile(`(?s)<artifactId>\s*([^<\s]+)\s*</artifactId>`)
-	pomParentBlock       = regexp.MustCompile(`(?s)<parent>.*?</parent>`)
-	pomModule            = regexp.MustCompile(`<module>\s*([^<]+?)\s*</module>`)
+	mavenListHeader      = regexp.MustCompile(`^\[INFO\] --- (?:maven-)?dependency(?:-plugin)?:[^:]+:list \([^)]*\) @ (\S+) ---`)
+	// group:artifact:type[:classifier]:version:scope:/absolute/file [-- module ...]
+	mavenListEntry    = regexp.MustCompile(`^\[INFO\]\s+[^\s:]+:[^\s:]+:[^\s:]+(?::[^\s:]+)?:[^\s:]+:(compile|provided|runtime|test|system):(.+?)(?:\s+--\s+module\s.*)?$`)
+	mavenFailedModule = regexp.MustCompile(`^\[ERROR\] Failed to execute goal(?: .*?)? on project (\S+?): (.*)$`)
+	pomArtifactID     = regexp.MustCompile(`(?s)<artifactId>\s*([^<\s]+)\s*</artifactId>`)
+	pomParentBlock    = regexp.MustCompile(`(?s)<parent>.*?</parent>`)
+	pomModule         = regexp.MustCompile(`<module>\s*([^<]+?)\s*</module>`)
 )
 
 // runMavenBuildClasspath runs dependency:build-classpath over the reactor,
@@ -227,6 +236,11 @@ var (
 // every module's classpath is appended to it instead of printed.
 func runMavenBuildClasspath(ctx context.Context, j *jdk, root string, offline bool, outFile string) (string, error) {
 	args := []string{"-B", "-fae", "dependency:build-classpath", "-Dmdep.includeScope=test"}
+	if outFile == "" {
+		// Each artifact's scope, so a module's production sources get a
+		// classpath without its test-only dependencies.
+		args = append(args, "dependency:list", "-DoutputAbsoluteArtifactFilename=true", "-DoutputScope=true")
+	}
 	if outFile != "" {
 		args = append([]string{"-q"}, args...)
 		args = append(args, "-Dmdep.outputFile="+outFile, "-Dmdep.appendOutput=true")
@@ -250,12 +264,33 @@ func runMavenBuildClasspath(ctx context.Context, j *jdk, root string, offline bo
 // modules maps an artifactId to its repo-relative directory.
 func parseMavenClasspathLog(log string, modules map[string]string) (contexts []JavaClasspathContext, printed bool) {
 	lines := strings.Split(log, "\n")
-	current := ""
+	current, listing := "", ""
+	scopes := map[string]map[string]string{} // module dir -> file -> scope
 	for i := 0; i < len(lines); i++ {
 		line := strings.TrimRight(lines[i], "\r")
 		if m := mavenClasspathHeader.FindStringSubmatch(line); m != nil {
-			current = m[1]
+			current, listing = m[1], ""
 			continue
+		}
+		if m := mavenListHeader.FindStringSubmatch(line); m != nil {
+			current, listing = "", m[1]
+			continue
+		}
+		if listing != "" {
+			if m := mavenListEntry.FindStringSubmatch(line); m != nil {
+				dir, ok := modules[listing]
+				if !ok {
+					dir = listing
+				}
+				if scopes[dir] == nil {
+					scopes[dir] = map[string]string{}
+				}
+				scopes[dir][strings.TrimSpace(m[2])] = m[1]
+				continue
+			}
+			if strings.HasPrefix(line, "[INFO] ---") || strings.HasPrefix(line, "[INFO] ===") {
+				listing = ""
+			}
 		}
 		if current != "" && strings.HasSuffix(line, "Dependencies classpath:") && i+1 < len(lines) {
 			cp := strings.TrimSpace(lines[i+1])
@@ -283,7 +318,37 @@ func parseMavenClasspathLog(log string, modules map[string]string) (contexts []J
 			contexts = append(contexts, JavaClasspathContext{Dir: dir, Scope: "all", Failed: m[2]})
 		}
 	}
-	return contexts, printed
+	return splitMavenScopes(contexts, scopes), printed
+}
+
+// splitMavenScopes gives each module whose artifacts' scopes were listed a
+// main context (compile, provided and system scope: what production
+// sources compile against) and a test context (everything), both in
+// Maven's classpath order. A module listed without scopes stays "all".
+func splitMavenScopes(contexts []JavaClasspathContext, scopes map[string]map[string]string) []JavaClasspathContext {
+	var out []JavaClasspathContext
+	for _, c := range contexts {
+		sc := scopes[c.Dir]
+		if c.Failed != "" || c.Scope != "all" || len(sc) == 0 {
+			out = append(out, c)
+			continue
+		}
+		main := JavaClasspathContext{Dir: c.Dir, Scope: "main"}
+		for _, e := range c.Classpath {
+			switch sc[e] {
+			case "compile", "provided", "system":
+				main.Classpath = append(main.Classpath, e)
+			case "":
+				// Not listed (a reactor module's output directory): kept,
+				// since it is a project dependency, not a test library.
+				if !strings.HasSuffix(e, ".jar") {
+					main.Classpath = append(main.Classpath, e)
+				}
+			}
+		}
+		out = append(out, main, JavaClasspathContext{Dir: c.Dir, Scope: "test", Classpath: c.Classpath})
+	}
+	return out
 }
 
 // mavenModuleDirs maps each reactor module's own artifactId (not its
@@ -499,8 +564,9 @@ func javacClasspathCached(ctx context.Context, j *jdk, root, tmp string) (string
 func javacClasspathCachedContexts(ctx context.Context, j *jdk, root, tmp string) (string, string, []JavaClasspathContext) {
 	key := buildFilesKey(root, j.home)
 	cachePath := filepath.Join(root, ".grove", "java-classpath.json")
-	// Format 2 adds per-context classpaths; an older entry is gathered again.
-	const format = 2
+	// Format 2 adds per-context classpaths, 3 Maven's main and test
+	// contexts with their source roots; an older entry is gathered again.
+	const format = 3
 	var cached struct {
 		Key, Classpath, Note string
 		Format               int
@@ -853,33 +919,53 @@ func javacResolveScoped(ctx context.Context, req Request) ([]core.Edge, []string
 	writeJavaClasspathUsed(req.Root, cp, cpNote, linkedSourcepath, cpContexts)
 	var payload javacPayload
 	batches := javaBatches(req.Root, files)
-	for bi, b := range batches {
+	// Each build context compiles against its own classpath: a module
+	// built against codec 2.0 must see 2.0's declarations, and production
+	// sources must not see test-only jars. Files whose contexts share a
+	// classpath compile together.
+	groups := javaClasspathGroups(units, cpContexts, cp)
+	run := 0
+	for _, b := range batches {
 		inBatch := fileSet(b.files)
-		var batchUnits []string
-		for _, u := range units {
-			if inBatch[u] {
-				batchUnits = append(batchUnits, u)
+		for _, g := range groups {
+			var batchUnits []string
+			for _, u := range g.files {
+				if inBatch[u] {
+					batchUnits = append(batchUnits, u)
+				}
 			}
+			if len(batchUnits) == 0 {
+				continue
+			}
+			// A partial run reads the rest of its batch from source as
+			// needed; a full batch lists every file already.
+			var sp []string
+			for _, r := range g.roots {
+				sp = append(sp, filepath.Join(req.Root, filepath.FromSlash(r)))
+			}
+			if len(batchUnits) < len(b.files) {
+				sp = append(sp, b.roots...)
+			}
+			sourcepath := strings.Join(sp, string(os.PathListSeparator))
+			groupCP := cpFile
+			if g.classpath != cp {
+				groupCP = filepath.Join(tmp, "classpath-"+itoa(run)+".txt")
+				if err := os.WriteFile(groupCP, []byte(g.classpath), 0o600); err != nil {
+					return nil, []string{"javac resolver skipped: " + err.Error()}, nil, nil
+				}
+			}
+			part, err := runJavacResolver(ctx, j, req.Root, tmp, src, groupCP, batchUnits, sourcepath, linkedSourcepath, run, req.Resident)
+			run++
+			if err != nil {
+				return nil, []string{err.Error()}, nil, nil
+			}
+			payload.Files += part.Files
+			payload.Errors += part.Errors
+			payload.Calls = append(payload.Calls, part.Calls...)
+			payload.Members = append(payload.Members, part.Members...)
+			payload.Decls = append(payload.Decls, part.Decls...)
+			payload.Exts = append(payload.Exts, part.Exts...)
 		}
-		if len(batchUnits) == 0 {
-			continue
-		}
-		// A scoped run reads the rest of its batch from source as needed; a
-		// full batch lists every file already.
-		sourcepath := ""
-		if len(batchUnits) < len(b.files) {
-			sourcepath = strings.Join(b.roots, string(os.PathListSeparator))
-		}
-		part, err := runJavacResolver(ctx, j, req.Root, tmp, src, cpFile, batchUnits, sourcepath, linkedSourcepath, bi, req.Resident)
-		if err != nil {
-			return nil, []string{err.Error()}, nil, nil
-		}
-		payload.Files += part.Files
-		payload.Errors += part.Errors
-		payload.Calls = append(payload.Calls, part.Calls...)
-		payload.Members = append(payload.Members, part.Members...)
-		payload.Decls = append(payload.Decls, part.Decls...)
-		payload.Exts = append(payload.Exts, part.Exts...)
 	}
 	// The compiler's declarations are the universe. Whatever the parser did
 	// not index (gson TypeAdapters: 25 adapters in static field initializers,
@@ -1644,4 +1730,203 @@ func RecordJVMClasspath(ctx context.Context, root string, linked []string) {
 	defer os.RemoveAll(tmp)
 	cp, note, contexts := javacClasspathCachedContexts(ctx, j, root, tmp)
 	writeJavaClasspathUsed(root, cp, note, strings.Join(javaLinkedSourceRoots(root, linked), string(os.PathListSeparator)), contexts)
+}
+
+type javaCPGroup struct {
+	classpath string
+	files     []string
+	// roots: source roots read first from source: a test context's own
+	// module's main sources, which Maven and Gradle put on the test
+	// classpath as compiled classes.
+	roots []string
+}
+
+// javaClasspathGroups groups files by the classpath of their build context
+// (javaContextOf); a file in no context, or in one that failed to resolve,
+// gets the merged classpath. Groups are ordered by first file.
+func javaClasspathGroups(files []string, contexts []JavaClasspathContext, merged string) []javaCPGroup {
+	idx := map[string]int{}
+	var out []javaCPGroup
+	for _, f := range files {
+		cp := merged
+		var own []string
+		if c, ok := javaContextOf(contexts, filepath.ToSlash(f)); ok && c.Failed == "" {
+			cp = strings.Join(c.Classpath, string(os.PathListSeparator))
+			if c.Scope == "test" {
+				for _, m := range contexts {
+					if m.Dir == c.Dir && m.Scope == "main" {
+						own = m.Roots
+					}
+				}
+			}
+		}
+		k := cp + "\x00" + strings.Join(own, "\x00")
+		i, ok := idx[k]
+		if !ok {
+			i = len(out)
+			idx[k] = i
+			out = append(out, javaCPGroup{classpath: cp, roots: own})
+		}
+		out[i].files = append(out[i].files, f)
+	}
+	return out
+}
+
+// javaContextOf picks the build context of a repo-relative file: the
+// deepest module or project directory holding it; within it, a context for
+// every scope ("all"), else the test classpath for a file under a test
+// source directory, else main. The root context holds only the root's own
+// sources (under src/): in a multi-module build the root is usually an
+// aggregator, and a file outside every listed module (guava's android/,
+// a second build) is in no context.
+func javaContextOf(contexts []JavaClasspathContext, file string) (JavaClasspathContext, bool) {
+	bestDir, found := "", false
+	for _, c := range contexts {
+		if c.Dir == "" && strings.HasPrefix(file, "src/") || c.Dir != "" && (file == c.Dir || strings.HasPrefix(file, c.Dir+"/")) {
+			if !found || len(c.Dir) > len(bestDir) {
+				bestDir, found = c.Dir, true
+			}
+		}
+	}
+	if !found {
+		return JavaClasspathContext{}, false
+	}
+	rel := strings.TrimPrefix(file, bestDir+"/")
+	test := JavaTestSource(rel)
+	for _, c := range contexts {
+		if c.Dir != bestDir {
+			continue
+		}
+		for _, r := range c.Roots {
+			if strings.HasPrefix(file, r+"/") {
+				return c, true
+			}
+		}
+	}
+	var main, tst, all *JavaClasspathContext
+	for i := range contexts {
+		c := &contexts[i]
+		if c.Dir != bestDir {
+			continue
+		}
+		switch c.Scope {
+		case "test":
+			tst = c
+		case "main":
+			main = c
+		default:
+			all = c
+		}
+	}
+	switch {
+	case all != nil:
+		return *all, true
+	case test && tst != nil:
+		return *tst, true
+	case main != nil:
+		return *main, true
+	case tst != nil:
+		return *tst, true
+	}
+	return JavaClasspathContext{}, false
+}
+
+// JavaTestSource: a path, relative to its module or project, under a test
+// source directory.
+func JavaTestSource(rel string) bool {
+	return strings.HasPrefix(rel, "src/test/") || strings.Contains(rel, "/src/test/") || strings.HasPrefix(rel, "test/")
+}
+
+// JavaContextOf is javaContextOf for readers of the recorded contexts.
+func JavaContextOf(contexts []JavaClasspathContext, file string) (JavaClasspathContext, bool) {
+	return javaContextOf(contexts, file)
+}
+
+var (
+	pomSourceDirectory     = regexp.MustCompile(`<sourceDirectory>\s*([^<]+?)\s*</sourceDirectory>`)
+	pomTestSourceDirectory = regexp.MustCompile(`<testSourceDirectory>\s*([^<]+?)\s*</testSourceDirectory>`)
+	pomExecution           = regexp.MustCompile(`(?s)<execution>.*?</execution>`)
+	pomSourcesBlock        = regexp.MustCompile(`(?s)<sources>(.*?)</sources>`)
+	pomSourceEntry         = regexp.MustCompile(`<source>\s*([^<]+?)\s*</source>`)
+)
+
+// withMavenSourceRoots sets each main and test context's source roots from
+// the module's pom: sourceDirectory and testSourceDirectory (inherited from
+// the poms above it in the repository; Maven's defaults otherwise), and
+// build-helper-maven-plugin's add-source and add-test-source roots.
+func withMavenSourceRoots(root string, contexts []JavaClasspathContext) []JavaClasspathContext {
+	for i := range contexts {
+		c := &contexts[i]
+		if c.Scope != "main" && c.Scope != "test" {
+			continue
+		}
+		mainRoots, testRoots := mavenSourceRoots(root, c.Dir)
+		roots := mainRoots
+		if c.Scope == "test" {
+			roots = testRoots
+		}
+		for _, r := range roots {
+			c.Roots = append(c.Roots, path.Clean(path.Join(c.Dir, r)))
+		}
+	}
+	return contexts
+}
+
+func mavenSourceRoots(root, dir string) (mainRoots, testRoots []string) {
+	main, test := "", ""
+	for d := dir; ; d = path.Dir(d) {
+		if d == "." {
+			d = ""
+		}
+		if b, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(d), "pom.xml")); err == nil {
+			text := string(b)
+			if m := pomSourceDirectory.FindStringSubmatch(text); m != nil && main == "" {
+				main = m[1]
+			}
+			if m := pomTestSourceDirectory.FindStringSubmatch(text); m != nil && test == "" {
+				test = m[1]
+			}
+			if d == dir {
+				for _, ex := range pomExecution.FindAllString(text, -1) {
+					sources := pomSourcesBlock.FindStringSubmatch(ex)
+					if sources == nil {
+						continue
+					}
+					for _, m := range pomSourceEntry.FindAllStringSubmatch(sources[1], -1) {
+						r := strings.TrimPrefix(strings.ReplaceAll(m[1], "${project.basedir}/", ""), "./")
+						if strings.Contains(r, "${") {
+							continue
+						}
+						switch {
+						case strings.Contains(ex, "add-test-source"):
+							testRoots = append(testRoots, r)
+						case strings.Contains(ex, "add-source"):
+							mainRoots = append(mainRoots, r)
+						}
+					}
+				}
+			}
+		}
+		if d == "" {
+			break
+		}
+	}
+	if main == "" {
+		main = "src/main/java"
+	}
+	if test == "" {
+		test = "src/test/java"
+	}
+	clean := func(r string) string {
+		return strings.TrimSuffix(strings.TrimPrefix(strings.ReplaceAll(r, "${project.basedir}/", ""), "./"), "/")
+	}
+	mainRoots = append([]string{clean(main)}, mainRoots...)
+	testRoots = append([]string{clean(test)}, testRoots...)
+	if main == "src/main/java" {
+		mainRoots = append(mainRoots, "src/main/kotlin")
+	}
+	if test == "src/test/java" {
+		testRoots = append(testRoots, "src/test/kotlin")
+	}
+	return mainRoots, testRoots
 }

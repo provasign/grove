@@ -1,7 +1,9 @@
 package manifest
 
 import (
+	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -46,5 +48,54 @@ func TestResolvedAsIndexed(t *testing.T) {
 		if d.Name == "example.com/lib" && (d.Version != "v1.2.0" || d.Current != "") {
 			t.Errorf("without a record = %+v", d)
 		}
+	}
+}
+
+// Review acceptance test: a go.work replace is the version built. The
+// result agrees with go list's selection, and no note carries the
+// replacement's machine path.
+func TestGoWorkReplaceIsSelected(t *testing.T) {
+	goBin, err := exec.LookPath("go")
+	if err != nil {
+		t.Skip("go not available")
+	}
+	parent, _ := filepath.EvalSymlinks(t.TempDir())
+	write := func(rel, body string) {
+		p := filepath.Join(parent, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("app/go.mod", "module example.com/app\n\ngo 1.22\n\nrequire example.com/lib v1.2.3\n")
+	write("app/main.go", "package main\n\nimport \"example.com/lib\"\n\nfunc main() { lib.F() }\n")
+	write("libdir/go.mod", "module example.com/lib\n\ngo 1.22\n")
+	write("libdir/lib.go", "package lib\n\nfunc F() {}\n")
+	write("go.work", "go 1.22\n\nuse ./app\n\nreplace example.com/lib v1.2.3 => ./libdir\n")
+	root := filepath.Join(parent, "app")
+	cmd := exec.Command(goBin, "list", "-m", "-f", "{{if .Replace}}{{.Replace.Path}}{{end}}", "example.com/lib")
+	cmd.Dir = root
+	cmd.Env = append(os.Environ(), "GOFLAGS=", "GOPROXY=off", "GOWORK="+filepath.Join(parent, "go.work"))
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("go list: %v\n%s", err, out)
+	}
+	if !strings.Contains(string(out), "libdir") {
+		t.Fatalf("go list did not select the replacement: %s", out)
+	}
+	var lib Resolved
+	for _, d := range ScanResolved(root) {
+		if d.Name == "example.com/lib" {
+			lib = d
+		}
+	}
+	if !lib.Local || !strings.Contains(lib.Note, "go.work") {
+		t.Errorf("lib = %+v, want the go.work replacement (local)", lib)
+	}
+	b, _ := json.Marshal(lib)
+	if strings.Contains(string(b), parent) {
+		t.Errorf("a machine path in %s", b)
 	}
 }

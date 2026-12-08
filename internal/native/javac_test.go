@@ -111,7 +111,7 @@ func TestJavacClasspathCacheFollowsBuildFiles(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(cache), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	b, _ := json.Marshal(map[string]any{"Key": key, "Classpath": jar, "Format": 2})
+	b, _ := json.Marshal(map[string]any{"Key": key, "Classpath": jar, "Format": 3})
 	if err := os.WriteFile(cache, b, 0o644); err != nil {
 		t.Fatal(err)
 	}

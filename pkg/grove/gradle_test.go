@@ -110,7 +110,7 @@ func TestKotlinOnlyBuildRecordsClasspath(t *testing.T) {
 		"settings.gradle": "rootProject.name = 'kt'\n",
 		// The java plugin gives the same compile classpaths the Kotlin
 		// plugin would, without a plugin download.
-		"build.gradle": "plugins { id 'java' }\nrepositories { maven { url = uri('file://" + filepath.ToSlash(repo) + "') } }\ndependencies { implementation 'example.lib:codec:2.1' }\n",
+		"build.gradle":                "plugins { id 'java' }\nrepositories { maven { url = uri('file://" + filepath.ToSlash(repo) + "') } }\ndependencies { implementation 'example.lib:codec:2.1' }\n",
 		"src/main/kotlin/app/Main.kt": "package app\n\nimport example.lib.Codec\n\nfun run(): Int {\n    return Codec.parse(\"x\")\n}\n",
 	})
 	indexRepo(t, root)

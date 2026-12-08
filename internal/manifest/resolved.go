@@ -198,7 +198,7 @@ func resolvedGo(root, dir, scope string) []Resolved {
 			continue
 		}
 		if rep.New.Version == "" {
-			r.Local, r.Note = true, "replaced by the directory "+rep.New.Path
+			r.Local, r.Note = true, "replaced by "+localDirNote(root, dir, rep.New.Path)
 		} else {
 			// Code imports the old path; the build fetches the new module.
 			r.Version, r.Note = rep.New.Version, "replaced by "+rep.New.Path+" "+rep.New.Version
@@ -251,6 +251,24 @@ func resolvedGo(root, dir, scope string) []Resolved {
 					if v := highest[p]; v != "" && v != r.Version && !r.Local {
 						r.Version, r.Source = v, workFile
 						r.Note = "go.work selects the highest version its members require"
+					}
+				}
+				// go.work replacements override every member's.
+				for _, wr := range w.Replace {
+					r, ok := byPath[wr.Old.Path]
+					if !ok || (wr.Old.Version != "" && wr.Old.Version != r.Version) {
+						continue
+					}
+					if _, member := members[wr.Old.Path]; member {
+						continue
+					}
+					r.Source = workFile
+					if wr.New.Version == "" {
+						r.Local, r.Evidence = true, EvidenceLocked
+						r.Note = "replaced in go.work by " + localDirNote(root, workDir, wr.New.Path)
+					} else {
+						r.Local = false
+						r.Version, r.Note = wr.New.Version, "replaced in go.work by "+wr.New.Path+" "+wr.New.Version
 					}
 				}
 			}
@@ -398,4 +416,18 @@ func NPMCopyFor(deps []Resolved, scope, file, pkg string) (Resolved, bool) {
 		}
 	}
 	return Resolved{}, false
+}
+
+// localDirNote names a replacement directory portably: its path when it
+// is inside the repository, else only that it is a local directory (an
+// absolute or outside path would leave the machine in an upload).
+func localDirNote(root, base, p string) string {
+	abs := p
+	if !filepath.IsAbs(abs) {
+		abs = filepath.Join(base, filepath.FromSlash(p))
+	}
+	if rel, err := filepath.Rel(root, filepath.Clean(abs)); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "the directory " + filepath.ToSlash(rel) + " in this repository"
+	}
+	return "a local directory outside the repository"
 }
