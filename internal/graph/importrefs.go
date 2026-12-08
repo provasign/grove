@@ -152,6 +152,19 @@ func rustSplitUseGroup(s string) []string {
 	return append(out, s[start:])
 }
 
+// rustCrateName: a crate is named by a lowercase identifier in code.
+func rustCrateName(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i, r := range s {
+		if !(r == '_' || r >= 'a' && r <= 'z' || i > 0 && r >= '0' && r <= '9') {
+			return false
+		}
+	}
+	return true
+}
+
 var rustPlatformCrates = map[string]bool{"std": true, "core": true, "alloc": true, "proc_macro": true, "test": true,
 	"crate": true, "self": true, "super": true, "Self": true}
 
@@ -177,8 +190,8 @@ func rustImportKeyer(imports []string) func(string) string {
 		}
 		path := strings.Split(full, "::")
 		path = append(path, segs[1:]...)
-		if len(path) < 2 || rustPlatformCrates[path[0]] {
-			return ""
+		if len(path) < 2 || rustPlatformCrates[path[0]] || !rustCrateName(path[0]) {
+			return "" // an enum or type in scope (use Action::*), not a crate
 		}
 		for _, p := range path {
 			if p == "" || strings.ContainsAny(p, "()<>!") {

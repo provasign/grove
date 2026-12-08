@@ -867,7 +867,7 @@ func noMaven(t *testing.T) {
 func TestExternalRefsImportScopedLanguages(t *testing.T) {
 	root := t.TempDir()
 	writeTree(t, root, map[string]string{
-		"src/lib.rs": "use serde::{Serialize, de::{self, Visitor}};\nuse std::io::Read;\nuse reqwest::blocking::Client as Http;\nuse rand::Rng;\n\npub fn go(r: &mut dyn Read) {\n    Serialize::serialize();\n    de::from_str();\n    Http::new();\n    rand::random();\n    r.read();\n    std::process::exit(0);\n}\n",
+		"src/lib.rs": "use serde::{Serialize, de::{self, Visitor}};\nuse std::io::Read;\nuse reqwest::blocking::Client as Http;\nuse rand::Rng;\n\npub enum Action { Go }\n\npub fn go(r: &mut dyn Read) {\n    use Action::*;\n    Serialize::serialize();\n    de::from_str();\n    Http::new();\n    rand::random();\n    r.read();\n    std::process::exit(0);\n    Action::make();\n}\n",
 		"src/A.kt":   "package com.acme.app\n\nimport okhttp3.OkHttpClient\nimport kotlinx.coroutines.launch\nimport kotlin.math.max\n\nclass A {\n  fun run() {\n    val c = OkHttpClient()\n    launch { }\n    OkHttpClient.Builder().build()\n    max(1, 2)\n    c.newCall(null)\n  }\n}\n",
 		"src/a.php":  "<?php\nnamespace Acme\\App;\n\nuse Monolog\\Logger;\n\nclass A {\n  public function run() {\n    $l = new Logger('x');\n    Logger::create();\n    $l->info('x');\n  }\n}\n",
 		"src/A.cs":   "using Newtonsoft.Json;\nusing System.Text;\nusing J = Newtonsoft.Json.Linq.JObject;\n\nnamespace Acme.App {\n class A {\n  void Run() {\n    JsonConvert.SerializeObject(1);\n    J.Parse(\"{}\");\n    Helper();\n    new StringBuilder();\n  }\n  void Helper() {}\n }\n}\n",
@@ -898,7 +898,8 @@ func TestExternalRefsImportScopedLanguages(t *testing.T) {
 	}
 	for k := range got {
 		if strings.Contains(k, "std") || strings.Contains(k, "kotlin.math") || strings.Contains(k, "Helper") ||
-			strings.Contains(k, "StringBuilder") || strings.Contains(k, "read") || strings.Contains(k, "newCall") || strings.Contains(k, "info") {
+			strings.Contains(k, "StringBuilder") || strings.Contains(k, "read") || strings.Contains(k, "newCall") || strings.Contains(k, "info") ||
+			strings.HasPrefix(k, "rs:Action") {
 			t.Errorf("recorded %s", k)
 		}
 	}
