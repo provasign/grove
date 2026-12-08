@@ -327,6 +327,14 @@ func KeyFor(root, language, kind, filePath, qualifiedName string) (key string, o
 			language = "go"
 		case ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs":
 			language = "typescript"
+		case ".kt", ".kts":
+			language = "kotlin"
+		case ".rs":
+			language = "rust"
+		case ".php":
+			language = "php"
+		case ".cs":
+			language = "csharp"
 		}
 	}
 	if kind == "" {
@@ -351,6 +359,21 @@ func KeyFor(root, language, kind, filePath, qualifiedName string) (key string, o
 		switch kind {
 		case "function", "method", "constructor", "class", "interface", "enum", "annotation", "type":
 			return JavaKey(root, filePath, qualifiedName)
+		}
+	case "kotlin", "php", "csharp", "rust":
+		switch kind {
+		case "function", "method", "constructor", "class", "interface", "enum", "struct", "trait", "type", "object":
+			switch language {
+			case "kotlin":
+				return KotlinKey(root, filePath, qualifiedName)
+			case "php":
+				return PHPKey(root, filePath, qualifiedName)
+			case "csharp":
+				return CSharpKey(root, filePath, qualifiedName)
+			}
+			if keys := RustKeys(root, filePath, qualifiedName); len(keys) > 0 {
+				return keys[0], true
+			}
 		}
 	}
 	return "", false
@@ -390,6 +413,13 @@ func KeysFor(root, language, kind, filePath, qualifiedName string) []string {
 		switch kind {
 		case "", "function", "method", "class":
 			return PythonKeys(filePath, qualifiedName)
+		}
+		return nil
+	}
+	if language == "rust" || (language == "" && strings.HasSuffix(filePath, ".rs")) {
+		switch kind {
+		case "", "function", "method", "constructor", "struct", "enum", "trait", "type", "class":
+			return RustKeys(root, filePath, qualifiedName)
 		}
 		return nil
 	}

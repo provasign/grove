@@ -860,3 +860,46 @@ func noMaven(t *testing.T) {
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 }
+
+// Rust, Kotlin, PHP and C#: calls through imported names are recorded,
+// import-scoped, under each language's key space; the platform, a call on a
+// value and a bare call through a namespace using are not.
+func TestExternalRefsImportScopedLanguages(t *testing.T) {
+	root := t.TempDir()
+	writeTree(t, root, map[string]string{
+		"src/lib.rs": "use serde::{Serialize, de::{self, Visitor}};\nuse std::io::Read;\nuse reqwest::blocking::Client as Http;\nuse rand::Rng;\n\npub fn go(r: &mut dyn Read) {\n    Serialize::serialize();\n    de::from_str();\n    Http::new();\n    rand::random();\n    r.read();\n    std::process::exit(0);\n}\n",
+		"src/A.kt":   "package com.acme.app\n\nimport okhttp3.OkHttpClient\nimport kotlinx.coroutines.launch\nimport kotlin.math.max\n\nclass A {\n  fun run() {\n    val c = OkHttpClient()\n    launch { }\n    OkHttpClient.Builder().build()\n    max(1, 2)\n    c.newCall(null)\n  }\n}\n",
+		"src/a.php":  "<?php\nnamespace Acme\\App;\n\nuse Monolog\\Logger;\n\nclass A {\n  public function run() {\n    $l = new Logger('x');\n    Logger::create();\n    $l->info('x');\n  }\n}\n",
+		"src/A.cs":   "using Newtonsoft.Json;\nusing System.Text;\nusing J = Newtonsoft.Json.Linq.JObject;\n\nnamespace Acme.App {\n class A {\n  void Run() {\n    JsonConvert.SerializeObject(1);\n    J.Parse(\"{}\");\n    Helper();\n    new StringBuilder();\n  }\n  void Helper() {}\n }\n}\n",
+	})
+	indexRepo(t, root)
+	r, err := OpenReader(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	recs, err := r.AllExternalRefs(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]bool{}
+	for _, x := range recs {
+		got[x.Key] = true
+	}
+	for _, k := range []string{
+		"rs:serde#Serialize::serialize", "rs:serde#de::from_str", "rs:reqwest#blocking::Client::new", "rs:rand#random",
+		"jvm:okhttp3#OkHttpClient.OkHttpClient", "jvm:kotlinx.coroutines#launch", "jvm:okhttp3#OkHttpClient.Builder.Builder",
+		"php:Monolog#Logger.__construct", "php:Monolog#Logger.create",
+		"cs:Newtonsoft.Json#JsonConvert.SerializeObject", "cs:Newtonsoft.Json.Linq#JObject.Parse",
+	} {
+		if !got[k] {
+			t.Errorf("missing %s", k)
+		}
+	}
+	for k := range got {
+		if strings.Contains(k, "std") || strings.Contains(k, "kotlin.math") || strings.Contains(k, "Helper") ||
+			strings.Contains(k, "StringBuilder") || strings.Contains(k, "read") || strings.Contains(k, "newCall") || strings.Contains(k, "info") {
+			t.Errorf("recorded %s", k)
+		}
+	}
+}

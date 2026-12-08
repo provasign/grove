@@ -2522,6 +2522,11 @@ func resolveCallEdges(idx *edgeIndex, symbol core.SymbolRecord, sat *interfaceSa
 		// Calls through names imported from another distribution.
 		edges = append(edges, pyExternalRefMarker(&symbol)...)
 	}
+	switch symbol.Language {
+	case "rust", "kotlin", "php", "csharp":
+		// Calls through imported names (importrefs.go).
+		edges = append(edges, importExternalRefMarker(&symbol)...)
+	}
 	return edges
 }
 

@@ -133,3 +133,25 @@ func TestDependencyOfNPMThroughTypeScriptPass(t *testing.T) {
 		t.Errorf("wrap's left-pad = %+v %v", d, ok)
 	}
 }
+
+// rs:, php: and cs: keys resolve through Cargo.lock, composer.lock's
+// autoload namespaces and NuGet package ids.
+func TestDependencyOfImportScopedEcosystems(t *testing.T) {
+	root := t.TempDir()
+	put(t, root, "Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nserde-json = \"1\"\n")
+	put(t, root, "Cargo.lock", "[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\"serde-json\"]\n\n[[package]]\nname = \"serde-json\"\nversion = \"1.0.108\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n")
+	put(t, root, "web/composer.json", `{"require":{"monolog/monolog":"^3"}}`)
+	put(t, root, "web/composer.lock", `{"packages":[{"name":"monolog/monolog","version":"3.5.0","autoload":{"psr-4":{"Monolog\\":"src/Monolog"}}}]}`)
+	put(t, root, "svc/Svc.csproj", `<Project><ItemGroup><PackageReference Include="Newtonsoft.Json" Version="13.0.3" /></ItemGroup></Project>`)
+	deps := ResolvedDependencies(root)
+	for _, c := range []struct{ file, key, name, version string }{
+		{"src/main.rs", "rs:serde_json#to_string", "serde-json", "1.0.108"},
+		{"web/src/A.php", `php:Monolog\Handler#StreamHandler.__construct`, "monolog/monolog", "3.5.0"},
+		{"svc/A.cs", "cs:Newtonsoft.Json.Linq#JObject.Parse", "Newtonsoft.Json", "13.0.3"},
+	} {
+		d, ok := DependencyOf(root, deps, c.file, c.key)
+		if !ok || d.Name != c.name || d.Version != c.version {
+			t.Errorf("DependencyOf(%s, %s) = %+v %v, want %s %s", c.file, c.key, d, ok, c.name, c.version)
+		}
+	}
+}

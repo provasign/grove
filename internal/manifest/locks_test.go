@@ -255,3 +255,74 @@ func TestPythonDistFor(t *testing.T) {
 		t.Errorf("svc's yaml = %+v %v", d, ok)
 	}
 }
+
+func TestResolvedNuGet(t *testing.T) {
+	root := t.TempDir()
+	write(t, filepath.Join(root, "Directory.Packages.props"), `<Project><ItemGroup><PackageVersion Include="Serilog" Version="3.1.1" /></ItemGroup></Project>`)
+	write(t, filepath.Join(root, "src/Api/Api.csproj"), `<Project Sdk="Microsoft.NET.Sdk"><ItemGroup>
+  <PackageReference Include="Newtonsoft.Json" Version="13.0.3" />
+  <PackageReference Include="Serilog" />
+  <PackageReference Include="Polly"><Version>[8.0,9.0)</Version></PackageReference>
+</ItemGroup></Project>`)
+	write(t, filepath.Join(root, "src/Worker/Worker.csproj"), `<Project Sdk="Microsoft.NET.Sdk"><ItemGroup><PackageReference Include="Newtonsoft.Json" Version="12.0.1" /></ItemGroup></Project>`)
+	write(t, filepath.Join(root, "src/Worker/packages.lock.json"), `{"version":1,"dependencies":{"net8.0":{
+  "Newtonsoft.Json":{"type":"Direct","requested":"[12.0.1, )","resolved":"12.0.3"},
+  "System.Memory":{"type":"Transitive","resolved":"4.5.5"},
+  "Api":{"type":"Project"}}}}`)
+	rs := ScanResolved(root)
+	if n := findResolved(rs, "src/Api", "Newtonsoft.Json", ""); n == nil || n.Version != "13.0.3" || n.Evidence != EvidenceDeclared || !n.Direct {
+		t.Errorf("Api Newtonsoft.Json = %+v (all %+v)", n, rs)
+	}
+	if s := findResolved(rs, "src/Api", "Serilog", ""); s == nil || s.Version != "3.1.1" || s.Source != "Directory.Packages.props" {
+		t.Errorf("central Serilog = %+v", s)
+	}
+	if p := findResolved(rs, "src/Api", "Polly", ""); p == nil || p.Note == "" {
+		t.Errorf("ranged Polly = %+v", p)
+	}
+	if w := findResolved(rs, "src/Worker", "Newtonsoft.Json", ""); w == nil || w.Version != "12.0.3" || w.Evidence != EvidenceLocked || !w.Direct {
+		t.Errorf("Worker Newtonsoft.Json = %+v", w)
+	}
+	if m := findResolved(rs, "src/Worker", "System.Memory", ""); m == nil || m.Direct {
+		t.Errorf("transitive System.Memory = %+v", m)
+	}
+	if a := findResolved(rs, "src/Worker", "Api", ""); a != nil {
+		t.Errorf("a project reference listed: %+v", a)
+	}
+	for ns, want := range map[string]string{"Newtonsoft.Json.Linq": "13.0.3", "Newtonsoft.Json": "13.0.3", "Newtonsoft": "", "Serilog.Events": "3.1.1"} {
+		d, ok := NuGetPackageFor(rs, "src/Api", ns)
+		if (want == "") == ok || ok && d.Version != want {
+			t.Errorf("NuGetPackageFor(%s) = %+v %v, want %q", ns, d, ok, want)
+		}
+	}
+}
+
+func TestComposerAndCargoLookups(t *testing.T) {
+	root := t.TempDir()
+	write(t, filepath.Join(root, "composer.json"), `{"require":{"monolog/monolog":"^3"}}`)
+	write(t, filepath.Join(root, "composer.lock"), `{"packages":[
+ {"name":"monolog/monolog","version":"3.5.0","autoload":{"psr-4":{"Monolog\\":"src/Monolog"}}},
+ {"name":"monolog/extras","version":"1.0.0","autoload":{"psr-4":{"Monolog\\Handler\\Extra\\":"src"}}}]}`)
+	rs := ScanResolved(root)
+	for ns, want := range map[string]string{`Monolog`: "monolog/monolog", `Monolog\Handler`: "monolog/monolog", `Monolog\Handler\Extra`: "monolog/extras", `Other`: ""} {
+		d, ok := ComposerPackageFor(rs, "", ns)
+		if (want == "") == ok || ok && d.Name != want {
+			t.Errorf("ComposerPackageFor(%s) = %+v %v, want %q", ns, d.Name, ok, want)
+		}
+	}
+	deps := []Resolved{
+		{Ecosystem: "cargo", Name: "serde-json", Version: "1.0.1", Direct: true},
+		{Ecosystem: "cargo", Name: "rand", Version: "0.7.3"},
+		{Ecosystem: "cargo", Name: "rand", Version: "0.8.5", Direct: true},
+		{Ecosystem: "cargo", Name: "syn", Version: "1.0.0"},
+		{Ecosystem: "cargo", Name: "syn", Version: "2.0.0"},
+	}
+	if d, ok := CargoCrateFor(deps, "", "serde_json"); !ok || d.Version != "1.0.1" {
+		t.Errorf("serde_json = %+v %v", d, ok)
+	}
+	if d, ok := CargoCrateFor(deps, "", "rand"); !ok || d.Version != "0.8.5" {
+		t.Errorf("rand = %+v %v", d, ok)
+	}
+	if d, ok := CargoCrateFor(deps, "", "syn"); !ok || d.Evidence != EvidenceUnknown {
+		t.Errorf("syn = %+v %v", d, ok)
+	}
+}

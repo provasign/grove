@@ -131,6 +131,19 @@ func DependencyOf(root string, deps []ResolvedDependency, file, key string) (Res
 			return ResolvedDependency{}, false
 		}
 		return manifest.NPMCopyFor(deps, scope, file, pkg)
+	case "rs", "php", "cs":
+		eco := map[string]string{"rs": "cargo", "php": "composer", "cs": "nuget"}[eco]
+		scope, found := deepestScope(deps, eco, file)
+		if !found {
+			return ResolvedDependency{}, false
+		}
+		switch eco {
+		case "cargo":
+			return manifest.CargoCrateFor(deps, scope, pkg)
+		case "composer":
+			return manifest.ComposerPackageFor(deps, scope, pkg)
+		}
+		return manifest.NuGetPackageFor(deps, scope, pkg)
 	case "py":
 		scope, found := deepestScope(deps, "pypi", file)
 		if !found {

@@ -7,6 +7,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 )
@@ -496,9 +497,17 @@ func resolvedComposer(dir, scope string) []Resolved {
 	if err != nil {
 		return nil
 	}
+	type composerPkg struct {
+		Name     string `json:"name"`
+		Version  string `json:"version"`
+		Autoload struct {
+			PSR4 map[string]json.RawMessage `json:"psr-4"`
+			PSR0 map[string]json.RawMessage `json:"psr-0"`
+		} `json:"autoload"`
+	}
 	var lock struct {
-		Packages    []struct{ Name, Version string } `json:"packages"`
-		PackagesDev []struct{ Name, Version string } `json:"packages-dev"`
+		Packages    []composerPkg `json:"packages"`
+		PackagesDev []composerPkg `json:"packages-dev"`
 	}
 	if json.Unmarshal(data, &lock) != nil {
 		return nil
@@ -506,10 +515,21 @@ func resolvedComposer(dir, scope string) []Resolved {
 	direct := directNames(dir)["composer"]
 	source := joinScope(scope, "composer.lock")
 	var out []Resolved
-	for i, list := range [][]struct{ Name, Version string }{lock.Packages, lock.PackagesDev} {
+	for i, list := range [][]composerPkg{lock.Packages, lock.PackagesDev} {
 		for _, p := range list {
+			// The namespaces the package autoloads: how a PHP namespace
+			// is traced to the package that provides it.
+			var provides []string
+			for _, m := range []map[string]json.RawMessage{p.Autoload.PSR4, p.Autoload.PSR0} {
+				for ns := range m {
+					if ns = strings.TrimSuffix(ns, `\`); ns != "" {
+						provides = append(provides, ns)
+					}
+				}
+			}
+			sort.Strings(provides)
 			out = append(out, Resolved{Scope: scope, Ecosystem: "composer", Name: p.Name, Version: strings.TrimPrefix(p.Version, "v"),
-				Evidence: EvidenceLocked, Source: source, Direct: direct[p.Name], Dev: i == 1})
+				Evidence: EvidenceLocked, Source: source, Direct: direct[p.Name], Dev: i == 1, Provides: provides})
 		}
 	}
 	return out
@@ -741,6 +761,160 @@ func PythonDistFor(deps []Resolved, scope, module string) (Resolved, bool) {
 		if d, ok := byName(a); ok && len(d.Provides) == 0 {
 			return note(d, "import name matched to the distribution by a known alias"), true
 		}
+	}
+	return Resolved{}, false
+}
+
+// resolvedNuGet reads, for the C# projects in dir, packages.lock.json
+// (locked; every target framework, transitive included), else each
+// *.csproj's PackageReference items (declared), with versions from a
+// Directory.Packages.props above when the project uses central versions.
+func resolvedNuGet(root, dir, scope string) []Resolved {
+	projects, _ := filepath.Glob(filepath.Join(dir, "*.csproj"))
+	if len(projects) == 0 {
+		return nil
+	}
+	var out []Resolved
+	seen := map[string]bool{}
+	if data, err := os.ReadFile(filepath.Join(dir, "packages.lock.json")); err == nil {
+		var lock struct {
+			Dependencies map[string]map[string]struct {
+				Type     string `json:"type"`
+				Resolved string `json:"resolved"`
+			} `json:"dependencies"`
+		}
+		if json.Unmarshal(data, &lock) == nil {
+			frameworks := make([]string, 0, len(lock.Dependencies))
+			for fw := range lock.Dependencies {
+				frameworks = append(frameworks, fw)
+			}
+			sort.Strings(frameworks)
+			for _, fw := range frameworks {
+				for name, d := range lock.Dependencies[fw] {
+					if d.Type == "Project" || seen[name+"@"+d.Resolved] {
+						continue
+					}
+					seen[name+"@"+d.Resolved] = true
+					out = append(out, Resolved{Scope: scope, Ecosystem: "nuget", Name: name, Version: d.Resolved, Evidence: EvidenceLocked,
+						Source: joinScope(scope, "packages.lock.json"), Direct: d.Type == "Direct"})
+				}
+			}
+			return out
+		}
+	}
+	central := map[string]string{}
+	centralSource := ""
+	if propsDir, ok := lockAbove(root, dir, "Directory.Packages.props"); ok {
+		if data, err := os.ReadFile(filepath.Join(propsDir, "Directory.Packages.props")); err == nil {
+			for _, m := range msbuildItem.FindAllStringSubmatch(string(data), -1) {
+				if m[1] == "PackageVersion" {
+					central[strings.ToLower(m[2])] = msbuildVersion(m[3] + m[4])
+				}
+			}
+			centralSource = strings.TrimPrefix(filepath.ToSlash(filepath.Join(relOr(root, propsDir), "Directory.Packages.props")), "./")
+		}
+	}
+	for _, proj := range projects {
+		data, err := os.ReadFile(proj)
+		if err != nil {
+			continue
+		}
+		src := joinScope(scope, filepath.Base(proj))
+		for _, m := range msbuildItem.FindAllStringSubmatch(string(data), -1) {
+			if m[1] != "PackageReference" || seen[strings.ToLower(m[2])] {
+				continue
+			}
+			seen[strings.ToLower(m[2])] = true
+			r := Resolved{Scope: scope, Ecosystem: "nuget", Name: m[2], Version: msbuildVersion(m[3] + m[4]), Evidence: EvidenceDeclared, Source: src, Direct: true}
+			if r.Version == "" {
+				if v, ok := central[strings.ToLower(m[2])]; ok {
+					r.Version, r.Source = v, centralSource
+				}
+			}
+			if strings.ContainsAny(r.Version, "[]()*,") {
+				r.Note = "a version range; the restored version is in obj/project.assets.json"
+			}
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// msbuildItem: <PackageReference Include="X" Version="1.2" /> or with a
+// nested <Version>1.2</Version>; also PackageVersion (central versions).
+var msbuildItem = regexp.MustCompile(`(?s)<(PackageReference|PackageVersion)\s+Include="([^"]+)"([^>]*?)(?:/>|>(.*?)</(?:PackageReference|PackageVersion)>)`)
+
+func msbuildVersion(attrs string) string {
+	if m := msbuildVersionAttr.FindStringSubmatch(attrs); m != nil {
+		return m[1]
+	}
+	return ""
+}
+
+var msbuildVersionAttr = regexp.MustCompile(`(?:Version="|<Version>)([^"<]+)`)
+
+// NuGetPackageFor: the package in the build unit at scope whose id is the
+// longest dotted prefix of a C# namespace (Newtonsoft.Json provides
+// Newtonsoft.Json.Linq). Package ids and namespaces agree by convention,
+// not by rule: the note says so.
+func NuGetPackageFor(deps []Resolved, scope, namespace string) (Resolved, bool) {
+	ns := strings.ToLower(namespace)
+	var best Resolved
+	for _, d := range deps {
+		if d.Ecosystem != "nuget" || d.Scope != scope {
+			continue
+		}
+		id := strings.ToLower(d.Name)
+		if (ns == id || strings.HasPrefix(ns, id+".")) && len(d.Name) > len(best.Name) {
+			best = d
+		}
+	}
+	if best.Name == "" {
+		return Resolved{}, false
+	}
+	best.Note = strings.TrimPrefix(best.Note+"; namespace matched to the package id by prefix", "; ")
+	return best, true
+}
+
+// ComposerPackageFor: the package in the build unit at scope whose
+// autoload namespace is the longest prefix of a PHP namespace.
+func ComposerPackageFor(deps []Resolved, scope, namespace string) (Resolved, bool) {
+	var best Resolved
+	bestLen := -1
+	for _, d := range deps {
+		if d.Ecosystem != "composer" || d.Scope != scope {
+			continue
+		}
+		for _, p := range d.Provides {
+			if (namespace == p || strings.HasPrefix(namespace, p+`\`)) && len(p) > bestLen {
+				best, bestLen = d, len(p)
+			}
+		}
+	}
+	return best, bestLen >= 0
+}
+
+// CargoCrateFor: the crate a Rust path's first segment names ("-" in a
+// package name is "_" in code). With two locked versions, the direct one.
+func CargoCrateFor(deps []Resolved, scope, crate string) (Resolved, bool) {
+	var found []Resolved
+	for _, d := range deps {
+		if d.Ecosystem == "cargo" && d.Scope == scope && strings.ReplaceAll(d.Name, "-", "_") == crate {
+			found = append(found, d)
+		}
+	}
+	switch {
+	case len(found) == 1:
+		return found[0], true
+	case len(found) > 1:
+		for _, d := range found {
+			if d.Direct {
+				return d, true
+			}
+		}
+		d := found[0]
+		d.Evidence, d.Note = EvidenceUnknown, "several versions locked and none is a direct dependency"
+		return d, true
 	}
 	return Resolved{}, false
 }

@@ -292,11 +292,21 @@ func nestedManifestDirs(root string) []string {
 		}
 		visited += len(entries)
 		if depth > 0 {
+			found := false
 			for _, name := range manifestNames {
 				if _, err := os.Stat(filepath.Join(dir, name)); err == nil {
-					out = append(out, dir)
+					found = true
 					break
 				}
+			}
+			if !found {
+				// A C# project's file is named after the project.
+				if m, _ := filepath.Glob(filepath.Join(dir, "*.csproj")); len(m) > 0 {
+					found = true
+				}
+			}
+			if found {
+				out = append(out, dir)
 			}
 		}
 		for _, e := range entries {
