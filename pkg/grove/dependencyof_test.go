@@ -1,7 +1,9 @@
 package grove
 
 import (
+	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 
@@ -60,5 +62,74 @@ func TestDependencyOfJava(t *testing.T) {
 	d, ok := DependencyOf(root, nil, "src/main/java/App.java", "jvm:example.lib#Codec.parse")
 	if !ok || d.Ecosystem != "maven" || d.Name != "example.lib:codec" || d.Version != "1.0" || d.Evidence != EvidenceLocked {
 		t.Errorf("java dependency = %+v %v", d, ok)
+	}
+}
+
+// The TypeScript pass records a call into an installed package; the
+// lockfile's two copies of left-pad are told apart by the calling file:
+// the project's own code loads the top-level 1.3.0, code under wrap loads
+// wrap's nested 1.1.0.
+func TestDependencyOfNPMThroughTypeScriptPass(t *testing.T) {
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("node not available")
+	}
+	tsDir := findTypeScript()
+	if tsDir == "" {
+		if os.Getenv("GROVE_TEST_REQUIRE_TS") == "1" {
+			t.Fatal("GROVE_TEST_REQUIRE_TS=1 but no typescript package found (GROVE_TEST_TYPESCRIPT)")
+		}
+		t.Skip("no typescript package found to link into the test project")
+	}
+	root, _ := filepath.EvalSymlinks(t.TempDir())
+	pad := func(v string) map[string]string {
+		return map[string]string{
+			"package.json": `{"name":"left-pad","version":"` + v + `","types":"index.d.ts","main":"index.js"}`,
+			"index.d.ts":   "export declare function leftPad(s: string, n: number): string;\n",
+			"index.js":     "exports.leftPad = (s, n) => s.padStart(n);\n",
+		}
+	}
+	files := map[string]string{
+		"package.json":  `{"name":"app","dependencies":{"left-pad":"^1.3.0","wrap":"1.0.0"},"devDependencies":{"typescript":"5"}}`,
+		"tsconfig.json": `{"compilerOptions":{"strict":true,"module":"commonjs","target":"es2020","moduleResolution":"node"},"include":["src"]}`,
+		"package-lock.json": `{"lockfileVersion":3,"packages":{"":{"name":"app"},
+"node_modules/left-pad":{"version":"1.3.0"},
+"node_modules/wrap":{"version":"1.0.0"},
+"node_modules/wrap/node_modules/left-pad":{"version":"1.1.0"},
+"node_modules/typescript":{"version":"5.9.3","dev":true}}}`,
+		"src/main.ts": "import { leftPad } from 'left-pad'\n\nexport function pad(s: string): string {\n  return leftPad(s, 4)\n}\n",
+	}
+	for f, c := range pad("1.3.0") {
+		files["node_modules/left-pad/"+f] = c
+	}
+	for f, c := range pad("1.1.0") {
+		files["node_modules/wrap/node_modules/left-pad/"+f] = c
+	}
+	files["node_modules/wrap/package.json"] = `{"name":"wrap","version":"1.0.0","types":"index.d.ts"}`
+	files["node_modules/wrap/index.d.ts"] = "export declare function wrap(s: string): string;\n"
+	writeTree(t, root, files)
+	if err := os.Symlink(tsDir, filepath.Join(root, "node_modules", "typescript")); err != nil {
+		t.Skip("symlinks unavailable:", err)
+	}
+	indexRepo(t, root)
+	r, err := OpenReader(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	refs, err := r.ExternalRefs(context.Background(), []string{"npm:left-pad#leftPad"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(refs) != 1 || refs[0].File != "src/main.ts" || refs[0].Line != 4 {
+		t.Fatalf("left-pad references = %+v", refs)
+	}
+	deps := ResolvedDependencies(root)
+	d, ok := DependencyOf(root, deps, refs[0].File, refs[0].Key)
+	if !ok || d.Version != "1.3.0" || d.Path != "node_modules/left-pad" || !d.Direct {
+		t.Errorf("project code's left-pad = %+v %v", d, ok)
+	}
+	d, ok = DependencyOf(root, deps, "node_modules/wrap/index.js", refs[0].Key)
+	if !ok || d.Version != "1.1.0" {
+		t.Errorf("wrap's left-pad = %+v %v", d, ok)
 	}
 }
