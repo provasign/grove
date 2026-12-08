@@ -6,6 +6,9 @@
 - **Java: third-party `javax.*` and `com.sun.*` packages are recorded as external references.** Every `javax.`, `com.sun.`, `sun.`, `jdk.`, `org.w3c.dom` and `org.xml.sax` package was treated as the JDK's, so calls into `javax.inject`, `javax.servlet`, `javax.persistence` or `com.sun.jersey` jars were dropped and a linked repository never found those consumers. The javac resolver now reports whether the declaring type is in a named module (the JDK image); classpath jars and linked sources are in the unnamed module. Only `java.*` is still dropped by name.
 - **An existing index rebuilds once** on first open (resolver version change).
 
+**Changes**
+- **`Reader.ExternalRefs` with many keys is about ten times faster on large indexes.** The store tested each key as a substring of every record, so each key added a full pass: on grafana (296k reference sites) 70 keys took 1.06 s. Above three keys the reader now reads every record once and filters in memory: 0.11 s. One key is unchanged (about 60 ms there).
+
 ## v0.66.0 - 2026-11-28
 
 **Changes**

@@ -2,6 +2,7 @@ package grove
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -674,6 +675,30 @@ public class Main implements Box.Opener {
 		if strings.HasPrefix(key, "jvm:java.") {
 			t.Errorf("a JDK reference was recorded: %s", key)
 		}
+	}
+	// Asked for more keys than externalRefScanKeys, ExternalRefs reads every
+	// record and filters in memory; asked one key at a time, the store
+	// filters. Both must give the same sites in the same order.
+	many := []string{"jvm:com.acme.lib#Box.create", "jvm:com.acme.lib#Box.Lid.lift", "jvm:com.acme.lib#Box.open",
+		"jvm:com.acme.lib#Box.Box", "jvm:com.acme.lib#Box", "jvm:com.acme.lib#NoSuch"}
+	scanned, err := ar.ExternalRefs(ctx, many)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var filtered []ExternalRef
+	for _, r := range all {
+		for _, k := range many {
+			if r.Key == k {
+				filtered = append(filtered, r)
+			}
+		}
+	}
+	if fmt.Sprint(scanned) != fmt.Sprint(filtered) {
+		t.Errorf("ExternalRefs over %d keys = %v, want %v", len(many), scanned, filtered)
+	}
+	one, err := ar.ExternalRefs(ctx, many[:1])
+	if err != nil || len(one) != 1 || one[0].Key != many[0] {
+		t.Errorf("ExternalRefs(one key) = %v, %v", one, err)
 	}
 	// The library's own index records nothing about itself.
 	if self, _ := lr.AllExternalRefs(ctx); len(self) != 0 {

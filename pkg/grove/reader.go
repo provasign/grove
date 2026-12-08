@@ -69,14 +69,29 @@ type ExternalRef struct {
 	Col  int    `json:"col,omitempty"`
 }
 
+// externalRefScanKeys is the number of keys above which ExternalRefs reads
+// every record once and filters in memory. The store's key filter is a
+// substring test per key over every record: on grafana (296k sites) one key
+// costs about 58 ms, 70 keys 1.06 s; one full read and parse costs 0.16 s.
+const externalRefScanKeys = 3
+
 // ExternalRefs returns the places in this repository where a function
 // names, by call or as a value, a function, method or type another module
-// declares under one of keys, ordered by file and line. Only languages with
-// a compiler pass that records them are covered (Go today). A reference
-// outside any function (a package-level variable's type, a struct field's
-// type) is not recorded.
+// declares under one of keys, ordered by file and line. Go, Java,
+// JavaScript/TypeScript and Python record them. A Go reference outside any
+// function (a package-level variable's type, a struct field's type) is not
+// recorded.
 func (r *Reader) ExternalRefs(ctx context.Context, keys []string) ([]ExternalRef, error) {
-	records, err := r.st.ExternalRefRecords(ctx, keys)
+	if len(keys) == 0 {
+		return nil, nil
+	}
+	var records []core.Edge
+	var err error
+	if len(keys) > externalRefScanKeys {
+		records, err = r.st.AllExternalRefRecords(ctx)
+	} else {
+		records, err = r.st.ExternalRefRecords(ctx, keys)
+	}
 	if err != nil {
 		return nil, err
 	}
