@@ -1,6 +1,7 @@
 package grove
 
 import (
+	"path"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -87,7 +88,7 @@ func ResolvedDependencies(root string) []ResolvedDependency {
 		return e.result
 	}
 	resolvedMu.Unlock()
-	result := manifest.ScanResolved(root)
+	result := manifest.ResolvedAsIndexed(root)
 	resolvedMu.Lock()
 	resolvedCache[root] = resolvedEntry{at: time.Now(), result: result}
 	resolvedMu.Unlock()
@@ -198,6 +199,25 @@ func DependencyOf(root string, deps []ResolvedDependency, file, key string) (Res
 		return d, true
 	}
 	return ResolvedDependency{}, false
+}
+
+// DependencyOfRef is DependencyOf for one recorded reference: an npm
+// reference whose declaring copy was recorded (ExternalRef.Declared) is
+// attributed to that copy, not to the one Node loads from the file.
+func DependencyOfRef(root string, deps []ResolvedDependency, ref ExternalRef) (ResolvedDependency, bool) {
+	if ref.Declared != "" && strings.HasPrefix(ref.Key, "npm:") {
+		for _, d := range deps {
+			if d.Ecosystem == "npm" && d.Path != "" && path.Join(d.Scope, d.Path) == ref.Declared {
+				d.Note = strings.TrimPrefix(d.Note+"; the copy that declares it, reached through another package", "; ")
+				return d, true
+			}
+		}
+		pkg := strings.TrimPrefix(ref.Key, "npm:")
+		pkg, _, _ = strings.Cut(pkg, "#")
+		return ResolvedDependency{Ecosystem: "npm", Name: pkg, Evidence: EvidenceUnknown, Path: ref.Declared,
+			Note: "declared in " + ref.Declared + ", which no lockfile lists"}, true
+	}
+	return DependencyOf(root, deps, ref.File, ref.Key)
 }
 
 // deepestScope is the deepest build-unit directory of ecosystem eco that

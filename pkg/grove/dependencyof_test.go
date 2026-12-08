@@ -5,8 +5,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 
+	"github.com/provasign/grove/internal/manifest"
 	"github.com/provasign/grove/internal/native"
 )
 
@@ -153,5 +155,97 @@ func TestDependencyOfImportScopedEcosystems(t *testing.T) {
 		if !ok || d.Name != c.name || d.Version != c.version {
 			t.Errorf("DependencyOf(%s, %s) = %+v %v, want %s %s", c.file, c.key, d, ok, c.name, c.version)
 		}
+	}
+}
+
+// Milestone fixture: a package re-exported through another, with two
+// installed copies, then a lockfile-only edit. A site re-exported through
+// wrap is attributed to the copy that declares it (wrap's nested 1.1.0);
+// after the lock changes, each site keeps the version the index was built
+// against and the current lock is shown beside it.
+func TestNPMReexportAndLockOnlyEdit(t *testing.T) {
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("node not available")
+	}
+	tsDir := findTypeScript()
+	if tsDir == "" {
+		if os.Getenv("GROVE_TEST_REQUIRE_TS") == "1" {
+			t.Fatal("GROVE_TEST_REQUIRE_TS=1 but no typescript package found (GROVE_TEST_TYPESCRIPT)")
+		}
+		t.Skip("no typescript package found to link into the test project")
+	}
+	root, _ := filepath.EvalSymlinks(t.TempDir())
+	pad := func(v string) map[string]string {
+		return map[string]string{
+			"package.json": `{"name":"left-pad","version":"` + v + `","types":"index.d.ts","main":"index.js"}`,
+			"index.d.ts":   "export declare function leftPad(s: string, n: number): string;\n",
+			"index.js":     "exports.leftPad = (s, n) => s.padStart(n);\n",
+		}
+	}
+	lock := func(top string) string {
+		return `{"lockfileVersion":3,"packages":{"":{"name":"app"},
+"node_modules/left-pad":{"version":"` + top + `"},
+"node_modules/wrap":{"version":"1.0.0"},
+"node_modules/wrap/node_modules/left-pad":{"version":"1.1.0"},
+"node_modules/typescript":{"version":"5.9.3","dev":true}}}`
+	}
+	files := map[string]string{
+		"package.json":      `{"name":"app","dependencies":{"left-pad":"^1.3.0","wrap":"1.0.0"},"devDependencies":{"typescript":"5"}}`,
+		"tsconfig.json":     `{"compilerOptions":{"strict":true,"module":"commonjs","target":"es2020","moduleResolution":"node"},"include":["src"]}`,
+		"package-lock.json": lock("1.3.0"),
+		"src/direct.ts":     "import { leftPad } from 'left-pad'\n\nexport function a(s: string): string {\n  return leftPad(s, 4)\n}\n",
+		"src/through.ts":    "import { leftPad } from 'wrap'\n\nexport function b(s: string): string {\n  return leftPad(s, 2)\n}\n",
+	}
+	for f, c := range pad("1.3.0") {
+		files["node_modules/left-pad/"+f] = c
+	}
+	for f, c := range pad("1.1.0") {
+		files["node_modules/wrap/node_modules/left-pad/"+f] = c
+	}
+	files["node_modules/wrap/package.json"] = `{"name":"wrap","version":"1.0.0","types":"index.d.ts"}`
+	files["node_modules/wrap/index.d.ts"] = "export { leftPad } from 'left-pad';\n"
+	writeTree(t, root, files)
+	if err := os.Symlink(tsDir, filepath.Join(root, "node_modules", "typescript")); err != nil {
+		t.Skip("symlinks unavailable:", err)
+	}
+	indexRepo(t, root)
+	r, err := OpenReader(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	refs, err := r.AllExternalRefs(context.Background())
+	r.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sites := map[string]ExternalRef{}
+	for _, x := range refs {
+		sites[x.File] = x
+	}
+	attributed := func(deps []ResolvedDependency, file string) ResolvedDependency {
+		t.Helper()
+		x, ok := sites[file]
+		if !ok {
+			t.Fatalf("no reference recorded in %s: %+v", file, refs)
+		}
+		d, ok := DependencyOfRef(root, deps, x)
+		if !ok {
+			t.Fatalf("%s %s not attributed", x.File, x.Key)
+		}
+		return d
+	}
+	deps := manifest.ResolvedAsIndexed(root)
+	if d := attributed(deps, "src/direct.ts"); d.Version != "1.3.0" {
+		t.Errorf("direct site = %+v", d)
+	}
+	if d := attributed(deps, "src/through.ts"); d.Version != "1.1.0" {
+		t.Errorf("re-exported site = %+v, want wrap's nested 1.1.0", d)
+	}
+	// Lock-only edit: no source changes, no re-index.
+	writeTree(t, root, map[string]string{"package-lock.json": lock("1.3.1")})
+	deps = manifest.ResolvedAsIndexed(root)
+	d := attributed(deps, "src/direct.ts")
+	if d.Version != "1.3.0" || d.Current != "1.3.1" || !strings.Contains(d.Note, "now says 1.3.1") {
+		t.Errorf("after a lock-only edit = %+v, want the indexed 1.3.0 with the current 1.3.1 shown", d)
 	}
 }

@@ -137,3 +137,37 @@ func lessVersion(a, b []int) bool {
 func onPath(t *testing.T, exe string) {
 	t.Setenv("PATH", filepath.Dir(exe)+string(os.PathListSeparator)+os.Getenv("PATH"))
 }
+
+// mavenLocalRepo is a temporary Maven local repository for a fixture: the
+// user's cached plugins and libraries are linked in (Maven reads them; the
+// fixture's own artifacts go only here), and the project's
+// .mvn/maven.config points Maven at it. Skips without a cached
+// maven-dependency-plugin, since the fixture must not download.
+func mavenLocalRepo(t *testing.T, project string) string {
+	t.Helper()
+	if _, err := exec.LookPath("mvn"); err != nil {
+		t.Skip("mvn not on PATH")
+	}
+	home, _ := os.UserHomeDir()
+	user := filepath.Join(home, ".m2", "repository")
+	if _, err := os.Stat(filepath.Join(user, "org", "apache", "maven", "plugins", "maven-dependency-plugin")); err != nil {
+		t.Skip("maven-dependency-plugin is not in the local Maven repository")
+	}
+	local := t.TempDir()
+	entries, _ := os.ReadDir(user)
+	for _, e := range entries {
+		if e.Name() == "example" {
+			continue
+		}
+		if err := os.Symlink(filepath.Join(user, e.Name()), filepath.Join(local, e.Name())); err != nil {
+			t.Skip("symlinks unavailable:", err)
+		}
+	}
+	if err := os.MkdirAll(filepath.Join(project, ".mvn"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(project, ".mvn", "maven.config"), []byte("-Dmaven.repo.local="+local+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return local
+}

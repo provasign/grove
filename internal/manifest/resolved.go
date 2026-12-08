@@ -47,6 +47,9 @@ type Resolved struct {
 	// Provides: for pypi, the top-level import names the installed
 	// distribution provides, when a virtual environment was read.
 	Provides []string `json:"provides,omitempty"`
+	// Current: what the build files say now, when it differs from Version,
+	// the version the index was built against (ResolvedAsIndexed).
+	Current string `json:"current,omitempty"`
 }
 
 // GoWorkspaceUsedFile records, under .grove, the go.work the last Go pass
@@ -81,6 +84,12 @@ func goWorkFor(root string) (string, bool) {
 			return rec.GoWork, rec.GoWork != ""
 		}
 	}
+	return goWorkDiscovered(root)
+}
+
+// goWorkDiscovered is the nearest go.work strictly above root that uses
+// it, whatever the Go pass recorded.
+func goWorkDiscovered(root string) (string, bool) {
 	workDir, data := findUp(filepath.Dir(root), "go.work")
 	if data == nil {
 		return "", false

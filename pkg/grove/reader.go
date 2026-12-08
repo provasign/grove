@@ -67,6 +67,35 @@ type ExternalRef struct {
 	From string `json:"from"` // qualified name of the calling symbol
 	Line int    `json:"line"`
 	Col  int    `json:"col,omitempty"`
+	// Declared: for npm, the install directory of the copy that declares
+	// the target, when it is not the copy Node's resolution loads from
+	// File (a package re-exported through another). DependencyOfRef uses it.
+	Declared string `json:"declared,omitempty"`
+}
+
+// withDeclaringCopies fills ExternalRef.Declared from the declaring-copy
+// records (few: only re-exported targets have one).
+func (r *Reader) withDeclaringCopies(ctx context.Context, refs []ExternalRef) ([]ExternalRef, error) {
+	records, err := r.st.AllExternalCopyRecords(ctx)
+	if err != nil || len(records) == 0 {
+		return refs, err
+	}
+	type site struct {
+		file, from, key string
+		line, col       int
+	}
+	dirs := map[site]string{}
+	for _, x := range parseExternalRefs(records, nil) {
+		key, dir, ok := strings.Cut(x.Key, "=")
+		if ok {
+			dirs[site{x.File, x.From, key, x.Line, x.Col}] = dir
+		}
+	}
+	for i := range refs {
+		x := &refs[i]
+		x.Declared = dirs[site{x.File, x.From, x.Key, x.Line, x.Col}]
+	}
+	return refs, nil
 }
 
 // externalRefScanKeys is the number of keys above which ExternalRefs reads
@@ -99,7 +128,7 @@ func (r *Reader) ExternalRefs(ctx context.Context, keys []string) ([]ExternalRef
 	for _, k := range keys {
 		want[k] = true
 	}
-	return parseExternalRefs(records, want), nil
+	return r.withDeclaringCopies(ctx, parseExternalRefs(records, want))
 }
 
 // parseExternalRefs expands marker records into sites, keeping the keys in
@@ -172,7 +201,7 @@ func (r *Reader) AllExternalRefs(ctx context.Context) ([]ExternalRef, error) {
 	if err != nil {
 		return nil, err
 	}
-	return parseExternalRefs(records, nil), nil
+	return r.withDeclaringCopies(ctx, parseExternalRefs(records, nil))
 }
 
 // CapabilityRefs returns every call the index records into the

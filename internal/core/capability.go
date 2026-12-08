@@ -11,6 +11,12 @@ import "strings"
 // records and assume no standard-library key, never see these.
 const EdgeCapabilityRef EdgeType = "capability-ref"
 
+// EdgeExternalCopy records, on a caller (From == To), the install
+// directory of the npm copy that declares a reference's target, when it is
+// not the copy Node's resolution loads from the calling file (a package
+// re-exported through another): "npm:left-pad#leftPad=node_modules/wrap/node_modules/left-pad@4:10".
+const EdgeExternalCopy EdgeType = "external-copy"
+
 // capabilityPackages is the recording allowlist per key space: a package
 // matches itself and, for an entry ending in "/" or ".", every package
 // below it; an entry with "#" names one type or function. Classification

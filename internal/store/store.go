@@ -253,15 +253,26 @@ func (s *Store) AllExternalRefRecords(ctx context.Context) ([]core.Edge, error) 
 // AllCapabilityRefRecords returns every capability record
 // (core.EdgeCapabilityRef): calls into the standard-library allowlist.
 func (s *Store) AllCapabilityRefRecords(ctx context.Context) ([]core.Edge, error) {
+	return s.markerRecords(ctx, core.EdgeCapabilityRef)
+}
+
+// AllExternalCopyRecords returns every declaring-copy record
+// (core.EdgeExternalCopy).
+func (s *Store) AllExternalCopyRecords(ctx context.Context) ([]core.Edge, error) {
+	return s.markerRecords(ctx, core.EdgeExternalCopy)
+}
+
+// markerRecords returns every self-marker record of one type.
+func (s *Store) markerRecords(ctx context.Context, t core.EdgeType) ([]core.Edge, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT from_node, lines FROM edges_v WHERE edge_type = 'capability-ref' ORDER BY from_node`)
+		`SELECT from_node, lines FROM edges_v WHERE edge_type = ? ORDER BY from_node`, string(t))
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	var out []core.Edge
 	for rows.Next() {
-		e := core.Edge{Type: core.EdgeCapabilityRef}
+		e := core.Edge{Type: t}
 		if err := rows.Scan(&e.From, &e.Lines); err != nil {
 			return nil, err
 		}

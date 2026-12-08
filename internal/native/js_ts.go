@@ -349,6 +349,9 @@ func (jsTSAnalyzer) Analyze(ctx context.Context, req Request) Result {
 			Ext      string `json:"ext"`
 			ExtPkg   string `json:"extPkg"`
 			ExtOwner string `json:"extOwner"`
+			// ExtDir: the declaring copy's install directory, when Node's
+			// resolution from the calling file loads another copy.
+			ExtDir string `json:"extDir"`
 		} `json:"calls"`
 		// Exts: constructions and type uses of another package's class,
 		// interface or type.
@@ -360,6 +363,7 @@ func (jsTSAnalyzer) Analyze(ctx context.Context, req Request) Result {
 			Col      int    `json:"col"`
 			Ext      string `json:"ext"`
 			ExtPkg   string `json:"extPkg"`
+			ExtDir   string `json:"extDir"`
 		} `json:"exts"`
 		Types []struct {
 			From     string `json:"from"`
@@ -408,7 +412,7 @@ func (jsTSAnalyzer) Analyze(ctx context.Context, req Request) Result {
 	}
 	calls := newPositionedEdges()
 	marks := resolvedMarks{}
-	extRefs := jsRefMarks{ext: resolvedMarks{}, cap: resolvedMarks{}} // "npm:pkg#name@line:col" (core.EdgeExternalRef; node: modules core.EdgeCapabilityRef)
+	extRefs := jsRefMarks{ext: resolvedMarks{}, cap: resolvedMarks{}, copies: resolvedMarks{}} // "npm:pkg#name@line:col" (core.EdgeExternalRef; node: modules core.EdgeCapabilityRef)
 	for _, edge := range payload.Calls {
 		from, okFrom := symbols.atOrTopLevel(edge.From, edge.FromName, edge.FromLine)
 		if edge.Ext != "" {
@@ -420,6 +424,7 @@ func (jsTSAnalyzer) Analyze(ctx context.Context, req Request) Result {
 						name = edge.ExtOwner + "." + name
 					}
 					extRefs.add(from.ID, "npm:"+edge.ExtPkg+"#"+name, edge.Line, edge.Col)
+					extRefs.copyOf(from.ID, "npm:"+edge.ExtPkg+"#"+name, edge.ExtDir, edge.Line, edge.Col)
 				}
 			}
 			continue
@@ -442,11 +447,13 @@ func (jsTSAnalyzer) Analyze(ctx context.Context, req Request) Result {
 	for _, use := range payload.Exts {
 		if from, ok := symbols.atOrTopLevel(use.From, use.FromName, use.FromLine); ok && use.ExtPkg != "" && jsIdentifierName(use.Ext) {
 			extRefs.add(from.ID, "npm:"+use.ExtPkg+"#"+use.Ext, use.Line, use.Col)
+			extRefs.copyOf(from.ID, "npm:"+use.ExtPkg+"#"+use.Ext, use.ExtDir, use.Line, use.Col)
 		}
 	}
 	edges = append(edges, marks.edges()...)
 	edges = append(edges, extRefs.ext.edgesOf(core.EdgeExternalRef)...)
 	edges = append(edges, extRefs.cap.edgesOf(core.EdgeCapabilityRef)...)
+	edges = append(edges, extRefs.copies.edgesOf(core.EdgeExternalCopy)...)
 	for _, edge := range payload.Types {
 		from, okFrom := symbols.atOrTopLevel(edge.From, edge.FromName, edge.FromLine)
 		to, okTo := symbols.at(edge.To, edge.ToName, edge.ToLine)
@@ -954,6 +961,32 @@ function externalPackage(checker, sym) {
   }
   return name;
 }
+// declaringCopy: the install directory (relative to the project) of the
+// copy of pkg that declares sym, when Node's resolution from fromFile
+// would load a different copy: a symbol re-exported through another
+// package (wrap re-exports its own nested left-pad). Undefined otherwise,
+// and for DefinitelyTyped declarations.
+function declaringCopy(checker, sym, fromFile, pkg) {
+  if (sym && sym.flags & ts.SymbolFlags.Alias) sym = checker.getAliasedSymbol(sym);
+  if (!pkg || !sym || !sym.declarations || !sym.declarations.length) return undefined;
+  const file = sym.declarations[0].getSourceFile().fileName.replace(/\\/g, '/');
+  const marker = '/node_modules/';
+  const at = file.lastIndexOf(marker);
+  if (at < 0) return undefined;
+  const declDir = file.slice(0, at + marker.length) + pkg;
+  if (!file.startsWith(declDir + '/')) return undefined;
+  let loads;
+  for (let dir = path.dirname(fromFile); ; ) {
+    const cand = path.join(dir, 'node_modules', pkg);
+    if (fs.existsSync(path.join(cand, 'package.json'))) { loads = cand; break; }
+    const up = path.dirname(dir);
+    if (up === dir) break;
+    dir = up;
+  }
+  const real = (p) => { try { return fs.realpathSync(p); } catch (e) { return p; } };
+  if (loads && real(loads) === real(declDir)) return undefined;
+  return rel(declDir);
+}
 // externalOwner: the class or interface that declares an external member,
 // so a call is keyed Owner.name and two classes of one package with a
 // same-named method do not share a key. A method of an object literal
@@ -1128,6 +1161,8 @@ function visit(checker, options, host, sf, node, stack) {
     if (extPkg) {
       const at = sf.getLineAndCharacterOfPosition(expr.getStart(sf));
       const use = {from: rel(sf.fileName), fromName, fromLine, ext, extPkg, line: at.line + 1, col: at.character + 1};
+      const extDir = declaringCopy(checker, sym, sf.fileName, extPkg);
+      if (extDir) use.extDir = extDir;
       const key = JSON.stringify(use);
       if (!extKeys.has(key)) { extKeys.add(key); exts.push(use); }
     }
@@ -1145,6 +1180,8 @@ function visit(checker, options, host, sf, node, stack) {
       const extPkg = externalPackage(checker, sym);
       if (extPkg) {
         call.extPkg = extPkg;
+        const extDir = declaringCopy(checker, sym, sf.fileName, extPkg);
+        if (extDir) call.extDir = extDir;
         const owner = externalOwner(checker, sym);
         if (owner) call.extOwner = owner;
       }
@@ -1189,6 +1226,8 @@ function visit(checker, options, host, sf, node, stack) {
       if (extPkg) {
         const at = sf.getLineAndCharacterOfPosition(nameNode.getStart(sf));
         const use = {from: rel(sf.fileName), fromName, fromLine, ext, extPkg, line: at.line + 1, col: at.character + 1};
+        const extDir = declaringCopy(checker, typeSym, sf.fileName, extPkg);
+        if (extDir) use.extDir = extDir;
         const key = JSON.stringify(use);
         if (!extKeys.has(key)) { extKeys.add(key); exts.push(use); }
       }
@@ -1494,7 +1533,16 @@ func jsIdentifierName(s string) bool {
 // jsRefMarks routes a reference by package: Node's own modules ("node:")
 // are the platform, recorded only when on the capability allowlist; every
 // other package is an external reference.
-type jsRefMarks struct{ ext, cap resolvedMarks }
+type jsRefMarks struct{ ext, cap, copies resolvedMarks }
+
+// copyOf records, for a reference whose declaring copy is not the one
+// Node's resolution loads from the calling file, that copy's directory
+// (core.EdgeExternalCopy: "key=dir@line:col").
+func (m jsRefMarks) copyOf(caller, key, dir string, line, col int) {
+	if dir != "" && !strings.ContainsAny(dir, ",@=") {
+		m.copies.add(caller, key+"="+dir, line, col)
+	}
+}
 
 func (m jsRefMarks) add(caller, key string, line, col int) {
 	if strings.HasPrefix(key, "npm:node:") {

@@ -137,7 +137,7 @@ const (
 // IsMarkerEdge reports the stored per-symbol records that are not graph edges.
 func IsMarkerEdge(t EdgeType) bool {
 	return t == EdgeResolvedCalls || t == EdgeExternalContract || t == EdgeFuncFieldCall || t == EdgeFuncFieldStore ||
-		t == EdgeExternalIfaceCall || t == EdgeFuncSlotFlow || t == EdgeExternalRef || t == EdgeCapabilityRef
+		t == EdgeExternalIfaceCall || t == EdgeFuncSlotFlow || t == EdgeExternalRef || t == EdgeCapabilityRef || t == EdgeExternalCopy
 }
 
 type Edge struct {

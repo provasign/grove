@@ -18,6 +18,7 @@ import (
 
 	"github.com/provasign/grove/internal/core"
 	"github.com/provasign/grove/internal/graph"
+	"github.com/provasign/grove/internal/manifest"
 	"github.com/provasign/grove/internal/native"
 	"github.com/provasign/grove/internal/parser"
 	"github.com/provasign/grove/internal/store"
@@ -901,6 +902,9 @@ func (i *Indexer) indexWithOptions(ctx context.Context, root string, opts Option
 			native.RecordJVMClasspath(ctx, root, nativeCfg.LinkedRoots)
 		}
 	}
+	// The versions this index is built against: answers keep them until
+	// the next index, and show a lockfile changed since beside them.
+	manifest.WriteResolvedAtIndex(root)
 	if len(nativeResult.Symbols) > 0 {
 		// Compiler-declared symbols (native.Result.Symbols) join the parsed
 		// ones in the store and in this run's symbol set, in store order, so
