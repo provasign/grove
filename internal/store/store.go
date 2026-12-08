@@ -1977,3 +1977,21 @@ func ignoreItself(groveDir string) {
 	}
 	_ = os.WriteFile(p, []byte("# The index Grove keeps for this project; never commit it.\n*\n"), 0o600)
 }
+
+// IndexedLanguages lists the distinct languages of indexed files, sorted.
+func (s *Store) IndexedLanguages(ctx context.Context) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT language FROM file_index ORDER BY language`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var l string
+		if err := rows.Scan(&l); err != nil {
+			return nil, err
+		}
+		out = append(out, l)
+	}
+	return out, rows.Err()
+}

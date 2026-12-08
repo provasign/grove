@@ -3,6 +3,7 @@ package grove
 import (
 	"context"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -121,5 +122,34 @@ func TestKotlinOnlyBuildRecordsClasspath(t *testing.T) {
 	d, ok := DependencyOf(root, nil, "src/main/kotlin/app/Main.kt", "jvm:example.lib#Codec.parse")
 	if !ok || d.Name != "example.lib:codec" || d.Version != "2.1" {
 		t.Errorf("Kotlin site = %+v %v", d, ok)
+	}
+	r, err := OpenReader(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	st := r.State(context.Background())
+	if !slices.Contains(st.Languages, "kotlin") || slices.Contains(st.Languages, "java") {
+		t.Errorf("languages = %v, want kotlin and no java", st.Languages)
+	}
+	if ev := RefEvidence("jvm:example.lib#Codec.parse", "src/main/kotlin/app/Main.kt"); ev != "import-scoped" {
+		t.Errorf("Kotlin site evidence = %q", ev)
+	}
+}
+
+func TestRefEvidence(t *testing.T) {
+	for _, c := range []struct{ key, file, want string }{
+		{"go:example.com/x#F", "a.go", "resolved"},
+		{"jvm:a.b#C.m", "A.java", "resolved"},
+		{"jvm:a.b#C.m", "A.kt", "import-scoped"},
+		{"npm:x#f", "a.ts", "resolved"},
+		{"py:x#f", "a.py", "import-scoped"},
+		{"rs:serde#de::Deserialize", "a.rs", "import-scoped"},
+		{"php:Monolog#Logger.info", "a.php", "import-scoped"},
+		{"cs:Newtonsoft.Json#JsonConvert.SerializeObject", "a.cs", "import-scoped"},
+	} {
+		if got := RefEvidence(c.key, c.file); got != c.want {
+			t.Errorf("RefEvidence(%q, %q) = %q, want %q", c.key, c.file, got, c.want)
+		}
 	}
 }

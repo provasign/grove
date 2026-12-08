@@ -319,6 +319,24 @@ type IndexState struct {
 	// was resolved by name only, and holds no compiler-resolved external
 	// references: their absence then means "not analysed", not "none".
 	NativeComplete []string
+	// Languages names the languages of the indexed files ("go", "java",
+	// "kotlin", ...), sorted.
+	Languages []string
+}
+
+// RefEvidence says how the recorder found an external reference:
+// "resolved" when a compiler pass bound it (Go, Java, TypeScript),
+// "import-scoped" when it is a name the file imported under that package,
+// with no compiler behind it (Python, Rust, PHP, C#, and Kotlin, whose
+// jvm: keys share Java's prefix).
+func RefEvidence(key, file string) string {
+	switch {
+	case strings.HasPrefix(key, "py:"), strings.HasPrefix(key, "rs:"), strings.HasPrefix(key, "php:"), strings.HasPrefix(key, "cs:"):
+		return "import-scoped"
+	case strings.HasPrefix(key, "jvm:") && (strings.HasSuffix(file, ".kt") || strings.HasSuffix(file, ".kts")):
+		return "import-scoped"
+	}
+	return "resolved"
 }
 
 // LinkedDigest identifies a set of linked repositories, for comparing with
@@ -342,6 +360,7 @@ func (r *Reader) State(ctx context.Context) IndexState {
 	if raw, ok, _ := r.st.GetMeta(ctx, core.MetaNativeComplete); ok && raw != "" {
 		_ = json.Unmarshal([]byte(raw), &st.NativeComplete)
 	}
+	st.Languages, _ = r.st.IndexedLanguages(ctx)
 	return st
 }
 
