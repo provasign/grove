@@ -130,6 +130,9 @@ func pnpmVersion(v string) string {
 // "/name@1.0.0" (v6), "/name/1.0.0" (v5), scoped names included.
 func pnpmPackageKey(k string) (name, version string) {
 	k = strings.TrimPrefix(k, "/")
+	if i := strings.IndexByte(k, '('); i > 0 {
+		k = k[:i] // a peer suffix: "a@1.0.0(p@2.0.0)"
+	}
 	if at := strings.LastIndex(k, "@"); at > 0 {
 		return k[:at], pnpmVersion(k[at+1:])
 	}

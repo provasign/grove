@@ -1,6 +1,7 @@
 package native
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -35,6 +36,29 @@ func TestParseMavenClasspathLog(t *testing.T) {
 	}
 	if ctxs[3].Dir != "gwt" || !strings.Contains(ctxs[3].Failed, "Could not resolve") {
 		t.Errorf("failed module = %+v", ctxs[3])
+	}
+}
+
+// An optional dependency is listed with " (optional)" after its file; it
+// is on the module's production classpath like any compile dependency.
+func TestParseMavenScopesOptional(t *testing.T) {
+	log := strings.Join([]string{
+		"[INFO] --- dependency:3.6.0:build-classpath (default-cli) @ lib ---",
+		"[INFO] Dependencies classpath:",
+		"/m2/xz-1.9.jar" + string(os.PathListSeparator) + "/m2/osgi-6.jar" + string(os.PathListSeparator) + "/m2/junit-4.jar",
+		"[INFO] --- dependency:3.6.0:list (default-cli) @ lib ---",
+		"[INFO] The following files have been resolved:",
+		"[INFO]    org.tukaani:xz:jar:1.9:compile:/m2/xz-1.9.jar (optional) -- module org.tukaani.xz",
+		"[INFO]    org.osgi:org.osgi.core:jar:6.0.0:provided:/m2/osgi-6.jar -- module org.osgi.core (auto)",
+		"[INFO]    junit:junit:jar:4.13.2:test:/m2/junit-4.jar (optional)",
+		"[INFO] ------------------------------------------------------------------------",
+	}, "\n")
+	ctxs, _ := parseMavenClasspathLog(log, map[string]string{"lib": ""})
+	if len(ctxs) != 2 || ctxs[0].Scope != "main" {
+		t.Fatalf("contexts = %+v", ctxs)
+	}
+	if got := strings.Join(ctxs[0].Classpath, ","); got != "/m2/xz-1.9.jar,/m2/osgi-6.jar" {
+		t.Errorf("main classpath = %s", got)
 	}
 }
 
@@ -88,5 +112,45 @@ func TestParseGradleClasspath(t *testing.T) {
 	}
 	if strings.TrimSpace(stripGradleMarkers(raw)) == "" {
 		t.Error("stripGradleMarkers dropped classpath entries")
+	}
+}
+
+func TestParseGradleEdgesAndArtifacts(t *testing.T) {
+	root := "/r"
+	raw := strings.Join([]string{
+		"#grove-context\t/r/app\ttestCompileClasspath",
+		"/c/guava.jar",
+		"#grove-artifact\t/r/app\ttestCompileClasspath\tm:g:guava:1\t/c/guava.jar",
+		"#grove-edge\t/r/app\ttestCompileClasspath\tp:/r/app\tp:/r/core",
+		"#grove-context\t/r/app\ttestRuntimeClasspath",
+		"#grove-artifact\t/r/app\ttestRuntimeClasspath\tm:h:h2:2\t/c/h2.jar",
+		"#grove-artifact\t/r/app\ttestRuntimeClasspath\tp::core\t/r/core/build/libs/core.jar",
+		"#grove-edge\t/r/app\ttestRuntimeClasspath\tp:/r/core\tm:g:guava:1",
+		"#grove-edge-failed\t/r/app\ttestRuntimeClasspath\tp:/r/app\tx:y:2",
+		"/c/h2.jar", // a runtime classpath's files are not javac's
+		"#grove-context\t/r\tcompileClasspath",
+		"#grove-edge\t/r\tcompileClasspath\tp:/r\tm:g:guava:1",
+	}, "\n")
+	ctxs := parseGradleClasspath(raw, root)
+	if len(ctxs) != 2 {
+		t.Fatalf("contexts: %+v", ctxs)
+	}
+	app := ctxs[0]
+	if app.Dir != "app" || app.Scope != "test" || len(app.Classpath) != 1 {
+		t.Fatalf("app test context: %+v", app)
+	}
+	want := []JavaDependencyEdge{
+		{Config: "testCompileClasspath", From: "p:app", To: "p:core"},
+		{Config: "testRuntimeClasspath", From: "p:core", To: "m:g:guava:1"},
+		{Config: "testRuntimeClasspath", From: "p:app", Failed: "x:y:2"},
+	}
+	if fmt.Sprint(app.Edges) != fmt.Sprint(want) {
+		t.Errorf("edges:\n got  %+v\n want %+v", app.Edges, want)
+	}
+	if len(app.Artifacts) != 2 || app.Artifacts[1].Node != "m:h:h2:2" {
+		t.Errorf("module artifacts only, runtime ones included: %+v", app.Artifacts)
+	}
+	if r := ctxs[1]; r.Dir != "" || len(r.Edges) != 1 || r.Edges[0].From != "p:" {
+		t.Errorf("the root project is p: with an empty dir: %+v", r)
 	}
 }

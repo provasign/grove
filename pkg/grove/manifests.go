@@ -255,3 +255,22 @@ func deepestScope(deps []ResolvedDependency, eco, file string) (string, bool) {
 	}
 	return best, found
 }
+
+// DependencyGraphNode is a package at one version, or a build unit of the
+// repository (Unit set).
+type DependencyGraphNode = manifest.GraphNode
+
+// DependencyGraphEdge is one "depends on" a lockfile or the Go module
+// cache records.
+type DependencyGraphEdge = manifest.GraphEdge
+
+// DependencyGraphGap is a file whose edges are not all read.
+type DependencyGraphGap = manifest.GraphGap
+
+// RepositoryDependencyGraph reads which package depends on which, for the
+// build units RepositoryDependencies lists, from the same files. It runs
+// no build tool. Java and Kotlin edges come from the index's recorded
+// build-tool resolution instead.
+func RepositoryDependencyGraph(root string) ([]DependencyGraphEdge, []DependencyGraphGap) {
+	return manifest.ScanGraphRepository(filepath.Clean(root))
+}

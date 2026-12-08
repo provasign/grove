@@ -160,6 +160,31 @@ type JavaClasspathContext struct {
 	// testSourceDirectory and build-helper roots). Without them a file under
 	// a test directory is a test source.
 	Roots []string `json:"roots,omitempty"`
+	// Edges: Gradle's resolution of this source set's compile and runtime
+	// classpaths, each dependency to the version Gradle selected. Maven
+	// records none (its edges are read from the selected artifacts' POMs).
+	Edges []JavaDependencyEdge `json:"edges,omitempty"`
+	// Artifacts: the files of the module components those classpaths hold
+	// (a runtime-only dependency included); absolute, machine-local.
+	Artifacts []JavaComponentArtifact `json:"artifacts,omitempty"`
+}
+
+// JavaComponentArtifact is a file Gradle resolved for a module component.
+type JavaComponentArtifact struct {
+	Config string `json:"config"`
+	Node   string `json:"node"` // "m:group:module:version"
+	File   string `json:"file"`
+}
+
+// JavaDependencyEdge is one dependency as Gradle resolved it. A node is
+// "m:group:module:version", "p:<repo-relative project dir>" or
+// "o:<display name>" (another kind of component).
+type JavaDependencyEdge struct {
+	Config string `json:"config"`
+	From   string `json:"from"`
+	To     string `json:"to,omitempty"`
+	// Failed: the requested dependency Gradle could not resolve.
+	Failed string `json:"failed,omitempty"`
 }
 
 // javacClasspathContexts is javacClasspath with each build context's own
@@ -224,7 +249,7 @@ var (
 	mavenClasspathHeader = regexp.MustCompile(`^\[INFO\] --- (?:maven-)?dependency(?:-plugin)?:[^:]+:build-classpath \([^)]*\) @ (\S+) ---`)
 	mavenListHeader      = regexp.MustCompile(`^\[INFO\] --- (?:maven-)?dependency(?:-plugin)?:[^:]+:list \([^)]*\) @ (\S+) ---`)
 	// group:artifact:type[:classifier]:version:scope:/absolute/file [-- module ...]
-	mavenListEntry    = regexp.MustCompile(`^\[INFO\]\s+[^\s:]+:[^\s:]+:[^\s:]+(?::[^\s:]+)?:[^\s:]+:(compile|provided|runtime|test|system):(.+?)(?:\s+--\s+module\s.*)?$`)
+	mavenListEntry    = regexp.MustCompile(`^\[INFO\]\s+[^\s:]+:[^\s:]+:[^\s:]+(?::[^\s:]+)?:[^\s:]+:(compile|provided|runtime|test|system):(.+?)(?:\s+\(optional\))?(?:\s+--\s+module\s.*)?$`)
 	mavenFailedModule = regexp.MustCompile(`^\[ERROR\] Failed to execute goal(?: .*?)? on project (\S+?): (.*)$`)
 	pomArtifactID     = regexp.MustCompile(`(?s)<artifactId>\s*([^<\s]+)\s*</artifactId>`)
 	pomParentBlock    = regexp.MustCompile(`(?s)<parent>.*?</parent>`)
@@ -402,6 +427,8 @@ const gradleInitScript = `allprojects {
             .findAll { it != null && it.canBeResolved }
         def out = new File(System.getProperty("grove.cp.out"))
         def dir = project.projectDir.absolutePath
+        def projectDirs = [:]
+        project.rootProject.allprojects.each { projectDirs[it.path] = it.projectDir.absolutePath }
         doLast {
             configs.each { c ->
                 try {
@@ -410,6 +437,34 @@ const gradleInitScript = `allprojects {
                     files.each { out << it.absolutePath + "\n" }
                 } catch (Exception e) {
                     out << "#grove-failed\t" + dir + "\t" + c.name + "\t" + (e.message ?: e.class.name).replace("\n", " ") + "\n"
+                    return
+                }
+                // Gradle's own resolution: each edge to the version it selected.
+                try {
+                    def node = { id ->
+                        if (id instanceof org.gradle.api.artifacts.component.ModuleComponentIdentifier) {
+                            return "m:" + id.group + ":" + id.module + ":" + id.version
+                        }
+                        if (id instanceof org.gradle.api.artifacts.component.ProjectComponentIdentifier) {
+                            return "p:" + (projectDirs[id.projectPath] ?: id.projectPath)
+                        }
+                        return "o:" + id.displayName
+                    }
+                    c.incoming.artifacts.artifacts.each { a ->
+                        out << "#grove-artifact\t" + dir + "\t" + c.name + "\t" + node(a.id.componentIdentifier) + "\t" + a.file.absolutePath + "\n"
+                    }
+                    c.incoming.resolutionResult.allDependencies.each { d ->
+                        if (d.constraint) {
+                            return
+                        }
+                        if (d instanceof org.gradle.api.artifacts.result.ResolvedDependencyResult) {
+                            out << "#grove-edge\t" + dir + "\t" + c.name + "\t" + node(d.from.id) + "\t" + node(d.selected.id) + "\n"
+                        } else {
+                            out << "#grove-edge-failed\t" + dir + "\t" + c.name + "\t" + node(d.from.id) + "\t" + d.requested.displayName + "\n"
+                        }
+                    }
+                } catch (Exception e) {
+                    out << "#grove-edge-failed\t" + dir + "\t" + c.name + "\t\t" + (e.message ?: e.class.name).replace("\n", " ") + "\n"
                 }
             }
         }
@@ -483,11 +538,89 @@ func parseGradleClasspath(raw, root string) []JavaClasspathContext {
 			}
 			continue
 		}
+		if rest, ok := strings.CutPrefix(line, "#grove-edge\t"); ok {
+			addGradleEdge(&out, idx, root, rest, false)
+			continue
+		}
+		if rest, ok := strings.CutPrefix(line, "#grove-edge-failed\t"); ok {
+			addGradleEdge(&out, idx, root, rest, true)
+			continue
+		}
+		if rest, ok := strings.CutPrefix(line, "#grove-artifact\t"); ok {
+			addGradleArtifact(&out, idx, root, rest)
+			continue
+		}
 		if cur >= 0 && line != "" {
 			out[cur].Classpath = append(out[cur].Classpath, line)
 		}
 	}
 	return out
+}
+
+// gradleEdgeScope: the context a configuration's edges are kept with
+// (a runtime classpath's with the compile classpath of the same source set).
+var gradleEdgeScope = map[string]string{
+	"compileClasspath": "main", "runtimeClasspath": "main",
+	"testCompileClasspath": "test", "testRuntimeClasspath": "test",
+}
+
+// gradleContext is the context index a "#grove-*" line's directory and
+// configuration belong to.
+func gradleContext(idx map[string]int, root, dir, config string) (int, bool) {
+	scope := gradleEdgeScope[config]
+	rel, err := filepath.Rel(root, dir)
+	if scope == "" || err != nil {
+		return 0, false
+	}
+	rel = filepath.ToSlash(rel)
+	if rel == "." {
+		rel = ""
+	}
+	i, ok := idx[rel+"\x00"+scope]
+	return i, ok
+}
+
+// addGradleArtifact keeps one "#grove-artifact" line (dir, configuration,
+// component, file): a component of that classpath that has a file, which
+// a platform or BOM component does not.
+func addGradleArtifact(out *[]JavaClasspathContext, idx map[string]int, root, rest string) {
+	parts := strings.SplitN(rest, "\t", 4)
+	if len(parts) != 4 || !strings.HasPrefix(parts[2], "m:") {
+		return
+	}
+	if i, ok := gradleContext(idx, root, parts[0], parts[1]); ok {
+		(*out)[i].Artifacts = append((*out)[i].Artifacts, JavaComponentArtifact{Config: parts[1], Node: parts[2], File: parts[3]})
+	}
+}
+
+// addGradleEdge keeps one "#grove-edge" line (dir, configuration, from,
+// to) with its project's context. A project node ("p:<dir>") is made
+// repo-relative; a failed edge's to is what was requested.
+func addGradleEdge(out *[]JavaClasspathContext, idx map[string]int, root, rest string, failed bool) {
+	parts := strings.SplitN(rest, "\t", 4)
+	if len(parts) != 4 {
+		return
+	}
+	i, ok := gradleContext(idx, root, parts[0], parts[1])
+	if !ok {
+		return
+	}
+	node := func(n string) string {
+		if d, ok := strings.CutPrefix(n, "p:"); ok && filepath.IsAbs(d) {
+			if r, err := filepath.Rel(root, d); err == nil {
+				if r = filepath.ToSlash(r); r == "." {
+					r = ""
+				}
+				return "p:" + r
+			}
+		}
+		return n
+	}
+	e := JavaDependencyEdge{Config: parts[1], From: node(parts[2]), To: node(parts[3])}
+	if failed {
+		e.Failed, e.To = parts[3], ""
+	}
+	(*out)[i].Edges = append((*out)[i].Edges, e)
 }
 
 // gradleClasspath asks Gradle (the project's wrapper when present) for every
@@ -565,8 +698,9 @@ func javacClasspathCachedContexts(ctx context.Context, j *jdk, root, tmp string)
 	key := buildFilesKey(root, j.home)
 	cachePath := filepath.Join(root, ".grove", "java-classpath.json")
 	// Format 2 adds per-context classpaths, 3 Maven's main and test
-	// contexts with their source roots; an older entry is gathered again.
-	const format = 3
+	// contexts with their source roots, 4 Gradle's dependency edges; an
+	// older entry is gathered again.
+	const format = 5
 	var cached struct {
 		Key, Classpath, Note string
 		Format               int

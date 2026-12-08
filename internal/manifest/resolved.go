@@ -302,10 +302,11 @@ func resolvedNPM(dir, scope string) []Resolved {
 	var lock struct {
 		LockfileVersion int `json:"lockfileVersion"`
 		Packages        map[string]struct {
-			Version string `json:"version"`
-			Name    string `json:"name"`
-			Dev     bool   `json:"dev"`
-			Link    bool   `json:"link"`
+			Version  string `json:"version"`
+			Name     string `json:"name"`
+			Dev      bool   `json:"dev"`
+			Link     bool   `json:"link"`
+			Resolved string `json:"resolved"`
 		} `json:"packages"`
 		Dependencies map[string]npmV1Dep `json:"dependencies"`
 	}
@@ -331,6 +332,9 @@ func resolvedNPM(dir, scope string) []Resolved {
 			r.Direct = direct[installed] && p == "node_modules/"+installed
 			if e.Link {
 				r.Note = "linked to a local directory"
+				if e.Resolved != "" {
+					r.Note = "linked to " + e.Resolved // relative to the lockfile, as pnpm's
+				}
 			}
 			out = append(out, r)
 		}
@@ -350,7 +354,7 @@ func resolvedNPM(dir, scope string) []Resolved {
 			r := Resolved{Scope: scope, Ecosystem: "npm", Name: name, Version: version, Evidence: EvidenceLocked,
 				Source: source, Path: p, Dev: d.Dev, Direct: prefix == "" && direct[installed]}
 			if strings.HasPrefix(d.Version, "file:") || strings.HasPrefix(d.Version, "link:") {
-				r.Local, r.Version, r.Note = true, "", "linked to a local directory"
+				r.Local, r.Version, r.Note = true, "", "linked to "+strings.TrimPrefix(strings.TrimPrefix(d.Version, "file:"), "link:")
 			}
 			out = append(out, r)
 			walk(p+"/", d.Dependencies)

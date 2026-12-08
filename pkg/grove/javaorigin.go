@@ -316,3 +316,68 @@ func classifierOf(file, artifact, version string) string {
 	}
 	return c
 }
+
+// JavaDependencyEdge is one dependency as Gradle resolved it; see
+// native.JavaDependencyEdge for the node forms.
+type JavaDependencyEdge = native.JavaDependencyEdge
+
+// JavaComponentArtifact is a file Gradle resolved for a module component.
+type JavaComponentArtifact = native.JavaComponentArtifact
+
+// JavaModuleResolution is what the last Java pass recorded for one Maven
+// module or Gradle project: the artifacts its main and test classpaths
+// hold, with coordinates, and for Gradle the build tool's own edges and
+// the files of every component its compile and runtime classpaths hold.
+type JavaModuleResolution struct {
+	Dir       string // repo-relative; "" the root
+	Tool      string // "maven" or "gradle"
+	Artifacts []JavaArtifact
+	Edges     []JavaDependencyEdge
+	Files     []JavaComponentArtifact
+	Failed    []string // a classpath the build tool could not resolve
+}
+
+// JavaModuleResolutions reads the per-module resolution the last Java pass
+// under root recorded; false when none was (no Java build, or the pass ran
+// before contexts were recorded).
+func JavaModuleResolutions(root string) ([]JavaModuleResolution, bool) {
+	_, used, ok := JavaClasspath(root)
+	if !ok || len(used.Contexts) == 0 {
+		return nil, false
+	}
+	byDir := map[string]*JavaModuleResolution{}
+	var order []string
+	seen := map[string]map[string]bool{}
+	for _, c := range used.Contexts {
+		m := byDir[c.Dir]
+		if m == nil {
+			m = &JavaModuleResolution{Dir: c.Dir, Tool: "gradle"}
+			if _, err := os.Stat(filepath.Join(root, filepath.FromSlash(c.Dir), "pom.xml")); err == nil {
+				m.Tool = "maven"
+			}
+			byDir[c.Dir] = m
+			order = append(order, c.Dir)
+			seen[c.Dir] = map[string]bool{}
+		}
+		if c.Failed != "" {
+			m.Failed = append(m.Failed, c.Scope+": "+c.Failed)
+		}
+		for _, e := range c.Classpath {
+			if !seen[c.Dir][e] {
+				seen[c.Dir][e] = true
+				m.Artifacts = append(m.Artifacts, javaArtifactOf(e))
+			}
+		}
+		m.Edges = append(m.Edges, c.Edges...)
+		m.Files = append(m.Files, c.Artifacts...)
+	}
+	out := make([]JavaModuleResolution, 0, len(order))
+	for _, d := range order {
+		out = append(out, *byDir[d])
+	}
+	return out, true
+}
+
+// JavaArtifactOf reads what can be told about one jar: its coordinates
+// from the jar's own Maven metadata or its place in a Maven or Gradle cache.
+func JavaArtifactOf(entry string) JavaArtifact { return javaArtifactOf(entry) }
