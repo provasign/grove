@@ -117,7 +117,7 @@ func scanRequirements(root string, r *Result) {
 			p = filepath.Clean(p)
 			// The distribution's name is in that directory's own manifest.
 			var other Result
-			scanPython(p, &other)
+			scanPyproject(p, &other)
 			name := filepath.Base(p)
 			if len(other.Packages) > 0 {
 				name = other.Packages[0].Name
@@ -215,6 +215,14 @@ func scanGradle(root string, r *Result) {
 
 func scanPython(root string, r *Result) {
 	scanRequirements(root, r)
+	scanPyproject(root, r)
+}
+
+// scanPyproject reads pyproject.toml alone. scanRequirements uses it for
+// the name of a "-e <dir>" project: reading that directory's own
+// requirements.txt too recursed without end on "-e ." and on two projects
+// that install each other.
+func scanPyproject(root string, r *Result) {
 	data, err := os.ReadFile(filepath.Join(root, "pyproject.toml"))
 	if err != nil {
 		return

@@ -201,3 +201,23 @@ func TestScanNestedPackagesGradleAndRequirements(t *testing.T) {
 		t.Fatalf("requirements.txt pin: %+v", q)
 	}
 }
+
+// "-e ." names the project itself; "-e ../b" from b back to a is a cycle.
+// Neither may recurse.
+func TestRequirementsEditableSelfAndCycle(t *testing.T) {
+	parent := t.TempDir()
+	a, b := filepath.Join(parent, "a"), filepath.Join(parent, "b")
+	write(t, filepath.Join(a, "requirements.txt"), "-e .\n-e ../b\n")
+	write(t, filepath.Join(a, "pyproject.toml"), "[project]\nname = \"alpha\"\n")
+	write(t, filepath.Join(b, "requirements.txt"), "-e ../a\n")
+	write(t, filepath.Join(b, "pyproject.toml"), "[project]\nname = \"beta\"\n")
+	r := Scan(a)
+	var names []string
+	for _, q := range r.Requires {
+		names = append(names, q.Name)
+	}
+	// alpha is the project itself, not a requirement.
+	if strings.Join(names, ",") != "beta" {
+		t.Errorf("requires = %v", names)
+	}
+}
