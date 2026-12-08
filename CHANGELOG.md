@@ -3,6 +3,7 @@
 ## Unreleased
 
 **Fixes**
+- **A `requirements.txt` with `-e .` no longer crashes the manifest scan.** Naming the project's own directory, or two projects installing each other with `-e`, recursed until the stack overflowed (since v0.64.0). The name of a `-e` project is now read from its `pyproject.toml` alone.
 - **Java: third-party `javax.*` and `com.sun.*` packages are recorded as external references.** Every `javax.`, `com.sun.`, `sun.`, `jdk.`, `org.w3c.dom` and `org.xml.sax` package was treated as the JDK's, so calls into `javax.inject`, `javax.servlet`, `javax.persistence` or `com.sun.jersey` jars were dropped and a linked repository never found those consumers. The javac resolver now reports whether the declaring type is in a named module (the JDK image); classpath jars and linked sources are in the unnamed module. Only `java.*` is still dropped by name.
 - **An existing index rebuilds once** on first open (resolver version change).
 
