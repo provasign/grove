@@ -1,0 +1,9 @@
+{
+  "language": "kotlin",
+  "requires": ["java", "mvn"],
+  "sites": [
+    {"key": "jvm:example.lib#Codec", "file": "src/main/kotlin/app/Main.kt", "line": 5, "dependency": "example.lib:codec", "version": "2.1"},
+    {"key": "jvm:example.lib#Codec.LIMIT", "file": "src/main/kotlin/app/Main.kt", "line": 6, "dependency": "example.lib:codec", "version": "2.1"},
+    {"key": "jvm:example.lib#Codec.Codec", "file": "src/main/kotlin/app/Main.kt", "line": 10, "dependency": "example.lib:codec", "version": "2.1"}
+  ]
+}

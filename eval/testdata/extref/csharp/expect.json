@@ -1,0 +1,26 @@
+{
+  "language": "csharp",
+  "sites": [
+    {
+      "key": "cs:Newtonsoft.Json#JsonConvert.DeserializeObject",
+      "file": "Json.cs",
+      "line": 8,
+      "dependency": "Newtonsoft.Json",
+      "version": "13.0.3"
+    },
+    {
+      "key": "cs:Newtonsoft.Json#JsonConvert.SerializeObject",
+      "file": "Program.cs",
+      "line": 9,
+      "dependency": "Newtonsoft.Json",
+      "version": "13.0.3"
+    },
+    {
+      "key": "cs:Serilog#Log.Information",
+      "file": "Program.cs",
+      "line": 13,
+      "dependency": "Serilog",
+      "version": "3.1.1"
+    }
+  ]
+}

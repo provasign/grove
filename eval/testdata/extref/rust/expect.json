@@ -1,0 +1,7 @@
+{
+  "language": "rust",
+  "sites": [
+    {"key": "rs:serde_json#from_str", "file": "src/main.rs", "line": 5, "dependency": "serde_json", "version": "1.0.108"},
+    {"key": "rs:serde_json#to_string", "file": "src/main.rs", "line": 6, "dependency": "serde_json", "version": "1.0.108"}
+  ]
+}

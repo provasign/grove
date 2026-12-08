@@ -1,0 +1,12 @@
+{
+  "language": "go",
+  "requires": ["go"],
+  "sites": [
+    {"key": "go:example.com/lib#Client", "file": "cmd/main.go", "line": 9, "dependency": "example.com/lib", "version": "v1.4.2"},
+    {"key": "go:example.com/lib#Client.Timeout", "file": "cmd/main.go", "line": 10, "dependency": "example.com/lib", "version": "v1.4.2"},
+    {"key": "go:example.com/lib#Client.Do", "file": "cmd/main.go", "line": 11, "dependency": "example.com/lib", "version": "v1.4.2"},
+    {"key": "go:example.com/lib#Parse", "file": "cmd/main.go", "line": 15, "dependency": "example.com/lib", "version": "v1.4.2"},
+    {"key": "go:example.com/lib#Client", "file": "cmd/main.go", "line": 16, "dependency": "example.com/lib", "version": "v1.4.2"},
+    {"key": "go:example.com/lib#Version", "file": "cmd/main.go", "line": 17, "dependency": "example.com/lib", "version": "v1.4.2"}
+  ]
+}

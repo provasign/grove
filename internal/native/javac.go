@@ -1108,6 +1108,17 @@ func javacResolveScoped(ctx context.Context, req Request) ([]core.Edge, []string
 		}
 		edges[i].Lines = strings.Join(parts, ",")
 	}
+	// Fields another artifact declares (Codec.LIMIT), read or written.
+	for _, m := range payload.Members {
+		if m.Ext == "" || m.ExtProject {
+			continue
+		}
+		if from, ok := symbols.at(m.From, m.FromName, m.FromLine); ok {
+			if key, ok := javaExternalKey(m.ExtPkg, m.ExtType, m.Ext, m.ExtPlatform); ok {
+				extRefs.add(from.ID, key, m.Line, m.Col)
+			}
+		}
+	}
 	edges = append(edges, marks.edges()...)
 	edges = append(edges, extRefs.edgesOf(core.EdgeExternalRef)...)
 	edges = append(edges, capRefs.edgesOf(core.EdgeCapabilityRef)...)

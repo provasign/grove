@@ -33,6 +33,8 @@ func main() {
 		err = cmdRun(os.Args[2:])
 	case "universe":
 		err = cmdUniverse(os.Args[2:])
+	case "extref":
+		err = cmdExtRef(os.Args[2:])
 	default:
 		usage()
 	}
@@ -46,7 +48,8 @@ func usage() {
 	fmt.Fprintln(os.Stderr, `usage:
   grove-eval truth --repo PATH --out truth.jsonl [--include-tests] [--commit SHA]
   grove-eval score --repo PATH --truth truth.jsonl --out-dir DIR
-  grove-eval run   --repo PATH --out-dir DIR [--include-tests] [--commit SHA]`)
+  grove-eval run   --repo PATH --out-dir DIR [--include-tests] [--commit SHA]
+  grove-eval extref [--fixtures DIR] [--out-dir DIR] [--baseline baseline.json]`)
 	os.Exit(2)
 }
 
@@ -190,6 +193,10 @@ type baselineEntry struct {
 	// to sag when a grammar bump (or extractor regression) loses symbols.
 	MinUniverse float64 `json:"minUniverse"`
 	Tolerance   float64 `json:"tolerance"`
+	// External-reference fixtures ("extref/<fixture>"): the version
+	// attribution floor and the unknown-origin ceiling.
+	VersionAccuracy float64 `json:"versionAccuracy,omitempty"`
+	MaxUnknownShare float64 `json:"maxUnknownShare,omitempty"`
 }
 
 func gate(card eval.Scorecard, baselinePath string) error {
@@ -290,4 +297,90 @@ func score(repo, outDir string, header eval.TruthFile, edges []eval.TruthEdge) (
 	}
 	fmt.Printf("score: wrote %s and %s\n", filepath.Join(outDir, "scorecard.json"), filepath.Join(outDir, "scorecard.md"))
 	return card, nil
+}
+
+// cmdExtRef scores the external-reference fixtures (design section 7):
+// per language, reference-site precision and recall, version attribution
+// accuracy and the share of sites with unknown origin.
+func cmdExtRef(args []string) error {
+	fs := flag.NewFlagSet("extref", flag.ExitOnError)
+	dir := fs.String("fixtures", "testdata/extref", "directory of fixtures (each: expect.json, tree/)")
+	outDir := fs.String("out-dir", "", "directory for extref-scorecard.json and .md")
+	baseline := fs.String("baseline", "", "baseline JSON; exit 1 if a fixture regresses or a gated fixture was skipped")
+	_ = fs.Parse(args)
+	scores, err := eval.ScoreExtRefFixtures(context.Background(), *dir)
+	if err != nil {
+		return err
+	}
+	md := eval.ExtRefMarkdown(scores)
+	fmt.Print(md)
+	for _, s := range scores {
+		for _, m := range s.Missing {
+			fmt.Printf("  %s missing: %s\n", s.Fixture, m)
+		}
+		for _, m := range s.Extra {
+			fmt.Printf("  %s extra: %s\n", s.Fixture, m)
+		}
+		for _, m := range s.WrongVersion {
+			fmt.Printf("  %s version: %s\n", s.Fixture, m)
+		}
+	}
+	if *outDir != "" {
+		if err := os.MkdirAll(*outDir, 0o755); err != nil {
+			return err
+		}
+		js, _ := json.MarshalIndent(scores, "", "  ")
+		if err := os.WriteFile(filepath.Join(*outDir, "extref-scorecard.json"), append(js, '\n'), 0o644); err != nil {
+			return err
+		}
+		if err := os.WriteFile(filepath.Join(*outDir, "extref-scorecard.md"), []byte(md), 0o644); err != nil {
+			return err
+		}
+	}
+	if *baseline == "" {
+		return nil
+	}
+	return gateExtRef(scores, *baseline)
+}
+
+func gateExtRef(scores []eval.ExtRefScore, baselinePath string) error {
+	raw, err := os.ReadFile(baselinePath)
+	if err != nil {
+		return err
+	}
+	var entries map[string]baselineEntry
+	if err := json.Unmarshal(raw, &entries); err != nil {
+		return fmt.Errorf("%s: %w", baselinePath, err)
+	}
+	var failures []string
+	for _, s := range scores {
+		name := "extref/" + s.Fixture
+		entry, ok := entries[name]
+		if !ok {
+			failures = append(failures, name+": no baseline entry")
+			continue
+		}
+		if s.Skipped != "" {
+			failures = append(failures, name+": skipped ("+s.Skipped+")")
+			continue
+		}
+		tol := entry.Tolerance
+		if s.Precision < entry.Precision-tol {
+			failures = append(failures, fmt.Sprintf("%s: precision %.4f < baseline %.4f", name, s.Precision, entry.Precision))
+		}
+		if s.Recall < entry.Recall-tol {
+			failures = append(failures, fmt.Sprintf("%s: recall %.4f < baseline %.4f", name, s.Recall, entry.Recall))
+		}
+		if s.VersionAccuracy < entry.VersionAccuracy-tol {
+			failures = append(failures, fmt.Sprintf("%s: version accuracy %.4f < baseline %.4f", name, s.VersionAccuracy, entry.VersionAccuracy))
+		}
+		if s.UnknownShare > entry.MaxUnknownShare+tol {
+			failures = append(failures, fmt.Sprintf("%s: unknown share %.4f > ceiling %.4f", name, s.UnknownShare, entry.MaxUnknownShare))
+		}
+	}
+	if len(failures) > 0 {
+		return fmt.Errorf("gate: external references regressed:\n  %s", strings.Join(failures, "\n  "))
+	}
+	fmt.Printf("gate: %d external-reference fixtures within baseline\n", len(scores))
+	return nil
 }

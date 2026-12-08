@@ -138,5 +138,61 @@
   "recall": 0.8367,
   "tolerance": 0.005,
   "minUniverse": 0.99
+ },
+ "extref/csharp": {
+  "precision": 1.0,
+  "recall": 0.3333,
+  "versionAccuracy": 1.0,
+  "maxUnknownShare": 0.0,
+  "tolerance": 0
+ },
+ "extref/go": {
+  "precision": 1.0,
+  "recall": 1.0,
+  "versionAccuracy": 1.0,
+  "maxUnknownShare": 0.0,
+  "tolerance": 0
+ },
+ "extref/java": {
+  "precision": 1.0,
+  "recall": 1.0,
+  "versionAccuracy": 1.0,
+  "maxUnknownShare": 0.0,
+  "tolerance": 0
+ },
+ "extref/kotlin": {
+  "precision": 1.0,
+  "recall": 0.3333,
+  "versionAccuracy": 1.0,
+  "maxUnknownShare": 0.0,
+  "tolerance": 0
+ },
+ "extref/php": {
+  "precision": 1.0,
+  "recall": 1.0,
+  "versionAccuracy": 1.0,
+  "maxUnknownShare": 0.0,
+  "tolerance": 0
+ },
+ "extref/python": {
+  "precision": 1.0,
+  "recall": 1.0,
+  "versionAccuracy": 1.0,
+  "maxUnknownShare": 0.25,
+  "tolerance": 0
+ },
+ "extref/rust": {
+  "precision": 1.0,
+  "recall": 1.0,
+  "versionAccuracy": 1.0,
+  "maxUnknownShare": 0.0,
+  "tolerance": 0
+ },
+ "extref/ts": {
+  "precision": 1.0,
+  "recall": 1.0,
+  "versionAccuracy": 1.0,
+  "maxUnknownShare": 0.0,
+  "tolerance": 0
  }
 }

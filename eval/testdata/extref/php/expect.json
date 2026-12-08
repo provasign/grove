@@ -1,0 +1,8 @@
+{
+  "language": "php",
+  "sites": [
+    {"key": "php:Monolog#Logger.__construct", "file": "src/App.php", "line": 12, "dependency": "monolog/monolog", "version": "3.5.0"},
+    {"key": "php:Monolog\\Handler#StreamHandler.__construct", "file": "src/App.php", "line": 13, "dependency": "monolog/monolog", "version": "3.5.0"},
+    {"key": "php:Monolog#Logger.toMonologLevel", "file": "src/App.php", "line": 19, "dependency": "monolog/monolog", "version": "3.5.0"}
+  ]
+}

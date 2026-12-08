@@ -155,7 +155,7 @@ func (goAnalyzer) Analyze(ctx context.Context, req Request) Result {
 	cachePath := filepath.Join(req.Root, ".grove", "golist-cache.json")
 	out, cacheHit := loadGoListCache(cachePath, topoKey)
 	if !cacheHit {
-		args := []string{"list", "-mod=readonly", "-json", "./..."}
+		args := []string{"list", goModFlag(req.Root), "-json", "./..."}
 		_, inWorkspace := goWorkspaceFor(req.Root)
 		if inWorkspace {
 			// -e: a workspace often has a few packages whose dependencies
@@ -186,7 +186,7 @@ func (goAnalyzer) Analyze(ctx context.Context, req Request) Result {
 			wsStderr := stderr.String()
 			disabledBefore := cleanResolved(req.Root)
 			goWorkDisabled.Store(disabledBefore, true)
-			retry := goCommand(ctx, req.Root, "list", "-mod=readonly", "-json", "./...")
+			retry := goCommand(ctx, req.Root, "list", goModFlag(req.Root), "-json", "./...")
 			stderr.Reset()
 			retry.Stderr = &stderr
 			out, err = retry.Output()
@@ -398,6 +398,19 @@ func filterSymbolsByDirs(symbols []core.SymbolRecord, dirs map[string]bool) []co
 // GOMODCACHE/GOCACHE/GOPATH are carried through the allowlist so the shared
 // module cache and build cache still work; module downloads are simply
 // disabled for this side-effect-free analysis pass.
+// goModFlag is how analysis reads modules: -mod=vendor for a module that
+// vendors its dependencies (vendor/modules.txt, outside a workspace), as
+// the go command itself defaults to; else -mod=readonly. Neither edits
+// go.mod.
+func goModFlag(root string) string {
+	if _, err := os.Stat(filepath.Join(root, "vendor", "modules.txt")); err == nil {
+		if _, inWorkspace := goWorkspaceFor(root); !inWorkspace {
+			return "-mod=vendor"
+		}
+	}
+	return "-mod=readonly"
+}
+
 func goAnalyzerEnv(root string) []string {
 	// GOTOOLCHAIN=local always: a `toolchain goX.Y.Z` directive in go.mod
 	// otherwise makes `go list` download and re-exec a different toolchain over
@@ -411,7 +424,7 @@ func goAnalyzerEnv(root string) []string {
 	if ws, ok := goWorkspaceFor(root); ok {
 		gowork = "GOWORK=" + ws.file
 	}
-	env := scrubbedEnv("GOTOOLCHAIN=local", "GOFLAGS=-mod=readonly", gowork)
+	env := scrubbedEnv("GOTOOLCHAIN=local", "GOFLAGS="+goModFlag(root), gowork)
 	if untrustedMode(root) {
 		// Cut network module fetches so a hostile go.mod cannot drive egress to
 		// attacker-named modules. In trusted mode the operator's GOPROXY (from

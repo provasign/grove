@@ -1233,6 +1233,22 @@ function visit(checker, options, host, sf, node, stack) {
       }
     }
   }
+  if (fromName && ts.isIdentifier(node) && isValueReference(node)) {
+    // A value another package exports, read through an imported binding
+    // (a constant, an object, a function passed rather than called).
+    // Calls and types are recorded above.
+    const sym = checker.getSymbolAtLocation(node);
+    const ext = sym && externalName(checker, sym);
+    const extPkg = ext ? externalPackage(checker, sym) : undefined;
+    if (extPkg) {
+      const at = sf.getLineAndCharacterOfPosition(node.getStart(sf));
+      const use = {from: rel(sf.fileName), fromName, fromLine, ext, extPkg, line: at.line + 1, col: at.character + 1};
+      const extDir = declaringCopy(checker, sym, sf.fileName, extPkg);
+      if (extDir) use.extDir = extDir;
+      const key = JSON.stringify(use);
+      if (!extKeys.has(key)) { extKeys.add(key); exts.push(use); }
+    }
+  }
   if (fromName) {
     let target, write = false, nameNode;
     if (ts.isPropertyAccessExpression(node) &&
@@ -1284,6 +1300,25 @@ function visit(checker, options, host, sf, node, stack) {
   }
   const next = stack.concat(node);
   ts.forEachChild(node, child => visit(checker, options, host, sf, child, next));
+}
+// isValueReference: an identifier read as a value, not a declaration,
+// an import or export specifier, a callee (calls are recorded on their
+// own), a property name, or a type.
+function isValueReference(node) {
+  const p = node.parent;
+  if (!p) return false;
+  if (ts.isImportSpecifier(p) || ts.isImportClause(p) || ts.isNamespaceImport(p) || ts.isImportEqualsDeclaration(p) ||
+      ts.isExportSpecifier(p) || ts.isExportAssignment(p)) return false;
+  if ((ts.isCallExpression(p) || ts.isNewExpression(p)) && p.expression === node) return false;
+  if (ts.isTaggedTemplateExpression(p) && p.tag === node) return false;
+  if (ts.isPropertyAccessExpression(p) && p.name === node) return false;
+  if (ts.isQualifiedName(p) || ts.isTypeReferenceNode(p) || ts.isExpressionWithTypeArguments(p)) return false;
+  if ((ts.isVariableDeclaration(p) || ts.isParameter(p) || ts.isFunctionDeclaration(p) || ts.isClassDeclaration(p) ||
+       ts.isPropertyAssignment(p) || ts.isPropertyDeclaration(p) || ts.isMethodDeclaration(p) || ts.isBindingElement(p) ||
+       ts.isInterfaceDeclaration(p) || ts.isTypeAliasDeclaration(p) || ts.isEnumDeclaration(p) || ts.isEnumMember(p) ||
+       ts.isPropertySignature(p) || ts.isMethodSignature(p) || ts.isLabeledStatement(p)) && p.name === node) return false;
+  if (ts.isJsxOpeningElement(p) || ts.isJsxSelfClosingElement(p) || ts.isJsxClosingElement(p) || ts.isJsxAttribute(p)) return false;
+  return true;
 }
 // memberDeclInfo is declInfo restricted to members: a property, accessor or
 // method declared on a class, interface, or object type -- never a local.

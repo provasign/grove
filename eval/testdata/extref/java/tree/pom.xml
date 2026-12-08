@@ -1,0 +1,13 @@
+<project>
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>example.app</groupId>
+  <artifactId>app</artifactId>
+  <version>1.0</version>
+  <properties><maven.compiler.release>8</maven.compiler.release></properties>
+  <repositories>
+    <repository><id>fixture</id><url>file://${project.basedir}/repo</url></repository>
+  </repositories>
+  <dependencies>
+    <dependency><groupId>example.lib</groupId><artifactId>codec</artifactId><version>2.1</version></dependency>
+  </dependencies>
+</project>

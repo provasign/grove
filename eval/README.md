@@ -1020,6 +1020,41 @@ Blast radius accuracy is a consequence of edge accuracy, not a separate
 knob. This section exists so nobody "optimizes" this without re-running
 the sweep.
 
+## External references (hand-written fixtures)
+
+Calls into dependencies are recorded as `external-ref` sites (key, file, line), and each site is
+attributed to the dependency and version the build uses there. There is no compiler oracle for
+that pairing, so each language has a small repository under `testdata/extref/<fixture>/tree` and
+an `expect.json` written by hand from its source. Each expected site gives the key, file, line,
+dependency and version; `""` for both means the origin cannot be known from the repository and
+must be left unattributed.
+
+What counts as a site: a use whose source names an imported package, type, function or value.
+For the compiler-backed languages (Go, Java, TypeScript), members reached through a declared type
+count too. Directories the repository ignores are stored as `_vendor` and `_node_modules`.
+
+```bash
+# needs go, java + mvn, node, and GROVE_TEST_TYPESCRIPT=<path to a typescript package>
+grove-eval extref --fixtures testdata/extref --baseline baseline.json
+```
+
+Scores on 2026-12-08 (baseline entries `extref/<fixture>`, tolerance 0):
+
+| Fixture | Sites | Precision | Recall | Version accuracy | Unknown share | Misses |
+|---|---|---|---|---|---|---|
+| csharp | 3 | 1.0000 | 0.3333 | 1.0000 | 0.0000 | a file with two non-platform `using`s, packages not restored |
+| go | 6 | 1.0000 | 1.0000 | 1.0000 | 0.0000 | |
+| java | 6 | 1.0000 | 1.0000 | 1.0000 | 0.0000 | |
+| kotlin | 3 | 1.0000 | 0.3333 | 1.0000 | 0.0000 | a type annotation and a static field read: the import recorder records calls |
+| php | 3 | 1.0000 | 1.0000 | 1.0000 | 0.0000 | |
+| python | 4 | 1.0000 | 1.0000 | 1.0000 | 0.2500 | one import whose distribution cannot be identified, left unknown as expected |
+| rust | 2 | 1.0000 | 1.0000 | 1.0000 | 0.0000 | |
+| ts | 3 | 1.0000 | 1.0000 | 1.0000 | 0.0000 | |
+
+Writing them found three recorder gaps, fixed with them: a vendored Go module was type-checked
+partially (analysis forced `-mod=readonly`), TypeScript did not record a value read through an
+imported binding, and javac dropped every field another artifact declares.
+
 ## Roadmap
 
 - raise the flask tests-edge hit rate: werkzeug test-client indirection

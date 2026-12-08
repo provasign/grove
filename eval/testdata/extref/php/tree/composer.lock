@@ -1,0 +1,13 @@
+{
+    "_readme": ["This file locks the dependencies of your project to a known state"],
+    "content-hash": "0",
+    "packages": [
+        {
+            "name": "monolog/monolog",
+            "version": "3.5.0",
+            "autoload": {"psr-4": {"Monolog\\": "src/Monolog"}},
+            "type": "library"
+        }
+    ],
+    "packages-dev": []
+}
