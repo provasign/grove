@@ -175,6 +175,19 @@ func (r *Reader) AllExternalRefs(ctx context.Context) ([]ExternalRef, error) {
 	return parseExternalRefs(records, nil), nil
 }
 
+// CapabilityRefs returns every call the index records into the
+// standard-library capability allowlist (cryptography, process execution,
+// the network, deserialization and reflection, SQL), keyed as external
+// references are ("go:crypto/md5#Sum"). They are never in AllExternalRefs,
+// so link bundles and cross-repository matching do not see them.
+func (r *Reader) CapabilityRefs(ctx context.Context) ([]ExternalRef, error) {
+	records, err := r.st.AllCapabilityRefRecords(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return parseExternalRefs(records, nil), nil
+}
+
 // FileImports returns, per indexed file, the modules and packages it
 // imports as written: Go import paths, npm package specifiers, Python
 // modules, Java imports. The parser's own annotations (aliases, imported

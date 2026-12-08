@@ -809,6 +809,7 @@ func goSemanticPackageEdges(root, pkgPath, dir string, files []string, symbolIdx
 	fieldCalls := resolvedMarks{} // caller -> "dir:Type.Field@line:col" (core.EdgeFuncFieldCall)
 	ifaceCalls := resolvedMarks{} // caller -> "pkg.Iface.Method@line:col" (core.EdgeExternalIfaceCall)
 	extRefs := resolvedMarks{}    // caller -> "go:path#Type.Method@line:col" (core.EdgeExternalRef)
+	capRefs := resolvedMarks{}    // caller -> "go:crypto/md5#Sum@line:col" (core.EdgeCapabilityRef)
 	var fieldStores []core.Edge
 	add := func(edge core.Edge) { pe.add(edge, 0, 0) }
 	lines := goLineReader(fset)
@@ -905,6 +906,8 @@ func goSemanticPackageEdges(root, pkgPath, dir string, files []string, symbolIdx
 					}
 					if key, ok := goExternalRefKey(dir, goCalledFunc(n.Fun, info), pkgDirsByImport, pkg); ok {
 						extRefs.add(caller.ID, key, line, col)
+					} else if key, ok := goCapabilityRefKey(goCalledFunc(n.Fun, info)); ok {
+						capRefs.add(caller.ID, key, line, col)
 					}
 					for _, key := range flow.callKeys(n.Fun, info, dir, pkgDirsByImport, pkg) {
 						fieldCalls.add(caller.ID, key, line, col)
@@ -1011,6 +1014,9 @@ func goSemanticPackageEdges(root, pkgPath, dir string, files []string, symbolIdx
 							// Another module's function used as a value.
 							line, col := lines(n.Pos())
 							extRefs.add(caller.ID, key, line, col)
+						} else if key, ok := goCapabilityRefKey(fnObj); ok {
+							line, col := lines(n.Pos())
+							capRefs.add(caller.ID, key, line, col)
 						}
 						return true
 					}
@@ -1065,6 +1071,7 @@ func goSemanticPackageEdges(root, pkgPath, dir string, files []string, symbolIdx
 	}
 	out = append(out, ifaceCalls.edgesOf(core.EdgeExternalIfaceCall)...)
 	out = append(out, extRefs.edgesOf(core.EdgeExternalRef)...)
+	out = append(out, capRefs.edgesOf(core.EdgeCapabilityRef)...)
 	if importsC(parsed) {
 		// FakeImportC leaves every C.x reference untyped, so a cgo package
 		// always has type errors; they are not a partial analysis.
@@ -1470,6 +1477,25 @@ func goExternalRefKey(currentDir string, fn *types.Func, pkgDirsByImport map[str
 		name = recv + "." + name
 	}
 	return "go:" + path + "#" + name, true
+}
+
+// goCapabilityRefKey names a standard-library function or method on the
+// capability allowlist (core.CapabilityKey): "go:crypto/md5#Sum".
+func goCapabilityRefKey(fn *types.Func) (string, bool) {
+	if fn == nil || fn.Pkg() == nil {
+		return "", false
+	}
+	path := fn.Pkg().Path()
+	first, _, _ := strings.Cut(path, "/")
+	if strings.Contains(first, ".") {
+		return "", false // not the standard library
+	}
+	name := fn.Name()
+	if recv := goFuncReceiverName(fn); recv != "" {
+		name = recv + "." + name
+	}
+	key := "go:" + path + "#" + name
+	return key, core.CapabilityKey(key)
 }
 
 // goExternalTypeKey names another module's type that obj refers to:

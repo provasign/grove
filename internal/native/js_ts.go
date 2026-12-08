@@ -408,7 +408,7 @@ func (jsTSAnalyzer) Analyze(ctx context.Context, req Request) Result {
 	}
 	calls := newPositionedEdges()
 	marks := resolvedMarks{}
-	extRefs := resolvedMarks{} // caller -> "npm:pkg#name@line:col" (core.EdgeExternalRef)
+	extRefs := jsRefMarks{ext: resolvedMarks{}, cap: resolvedMarks{}} // "npm:pkg#name@line:col" (core.EdgeExternalRef; node: modules core.EdgeCapabilityRef)
 	for _, edge := range payload.Calls {
 		from, okFrom := symbols.atOrTopLevel(edge.From, edge.FromName, edge.FromLine)
 		if edge.Ext != "" {
@@ -445,7 +445,8 @@ func (jsTSAnalyzer) Analyze(ctx context.Context, req Request) Result {
 		}
 	}
 	edges = append(edges, marks.edges()...)
-	edges = append(edges, extRefs.edgesOf(core.EdgeExternalRef)...)
+	edges = append(edges, extRefs.ext.edgesOf(core.EdgeExternalRef)...)
+	edges = append(edges, extRefs.cap.edgesOf(core.EdgeCapabilityRef)...)
 	for _, edge := range payload.Types {
 		from, okFrom := symbols.atOrTopLevel(edge.From, edge.FromName, edge.FromLine)
 		to, okTo := symbols.at(edge.To, edge.ToName, edge.ToLine)
@@ -932,7 +933,18 @@ function externalPackage(checker, sym) {
       dir = up;
     }
   }
-  if (!name || name === 'typescript' || name === '@types/node') return undefined;
+  if (name === '@types/node') {
+    // Node's own modules: "node:<module>" from the enclosing
+    // declare module "crypto" (or "node:crypto"). The Go side keeps them
+    // only as capability records, never as external references.
+    for (let n = sym.declarations[0]; n; n = n.parent) {
+      if (ts.isModuleDeclaration(n) && n.name && ts.isStringLiteral(n.name)) {
+        return 'node:' + n.name.text.replace(/^node:/, '');
+      }
+    }
+    return undefined;
+  }
+  if (!name || name === 'typescript') return undefined;
   // DefinitelyTyped: @types/express describes express, and
   // @types/scope__name describes @scope/name. The package that declares
   // the code is the one another repository's manifest names.
@@ -1477,4 +1489,19 @@ func jsIdentifierName(s string) bool {
 		}
 	}
 	return true
+}
+
+// jsRefMarks routes a reference by package: Node's own modules ("node:")
+// are the platform, recorded only when on the capability allowlist; every
+// other package is an external reference.
+type jsRefMarks struct{ ext, cap resolvedMarks }
+
+func (m jsRefMarks) add(caller, key string, line, col int) {
+	if strings.HasPrefix(key, "npm:node:") {
+		if core.CapabilityKey(key) {
+			m.cap.add(caller, key, line, col)
+		}
+		return
+	}
+	m.ext.add(caller, key, line, col)
 }

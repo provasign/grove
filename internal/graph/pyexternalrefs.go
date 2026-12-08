@@ -40,7 +40,7 @@ func pyExternalRefMarker(symbol *core.SymbolRecord) []core.Edge {
 	}
 	own := pyOwnTopLevels(symbol.FilePath)
 	seen := map[string]bool{}
-	var marks []string
+	var marks, caps []string
 	for _, cs := range symbol.CallSites {
 		if cs.Line <= 0 {
 			continue
@@ -63,24 +63,40 @@ func pyExternalRefMarker(symbol *core.SymbolRecord) []core.Edge {
 			continue // the module itself called
 		}
 		top, _, _ := strings.Cut(module, ".")
-		if name == "" || strings.HasPrefix(module, ".") || own[top] || pyStdlib[top] {
+		if name == "" || strings.HasPrefix(module, ".") || own[top] || strings.Contains(name, "(") {
+			// A name through a call's result (requests.get().json) names
+			// nothing the module declares; the inner call is its own site.
 			continue
 		}
-		mark := "py:" + module + "#" + name + "@" + strconv.Itoa(cs.Line)
+		key := "py:" + module + "#" + name
+		mark := key + "@" + strconv.Itoa(cs.Line)
 		if cs.Col > 0 {
 			mark += ":" + strconv.Itoa(cs.Col)
 		}
-		if !seen[mark] {
-			seen[mark] = true
+		if seen[mark] {
+			continue
+		}
+		seen[mark] = true
+		switch {
+		case !pyStdlib[top]:
 			marks = append(marks, mark)
+		case core.CapabilityKey(key):
+			caps = append(caps, mark) // the standard library, on the capability allowlist
 		}
 	}
-	if len(marks) == 0 {
-		return nil
+	var out []core.Edge
+	for _, m := range []struct {
+		t     core.EdgeType
+		marks []string
+	}{{core.EdgeExternalRef, marks}, {core.EdgeCapabilityRef, caps}} {
+		if len(m.marks) == 0 {
+			continue
+		}
+		sort.Strings(m.marks)
+		out = append(out, core.Edge{From: symbol.ID, To: symbol.ID, Type: m.t, Confidence: 0.6,
+			Source: core.EvidenceSourceHeuristic, Lines: strings.Join(m.marks, ",")})
 	}
-	sort.Strings(marks)
-	return []core.Edge{{From: symbol.ID, To: symbol.ID, Type: core.EdgeExternalRef, Confidence: 0.6,
-		Source: core.EvidenceSourceHeuristic, Lines: strings.Join(marks, ",")}}
+	return out
 }
 
 // pyOwnTopLevels returns the top-level package names a file's own path

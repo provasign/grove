@@ -250,6 +250,27 @@ func (s *Store) AllExternalRefRecords(ctx context.Context) ([]core.Edge, error) 
 	return out, rows.Err()
 }
 
+// AllCapabilityRefRecords returns every capability record
+// (core.EdgeCapabilityRef): calls into the standard-library allowlist.
+func (s *Store) AllCapabilityRefRecords(ctx context.Context) ([]core.Edge, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT from_node, lines FROM edges_v WHERE edge_type = 'capability-ref' ORDER BY from_node`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []core.Edge
+	for rows.Next() {
+		e := core.Edge{Type: core.EdgeCapabilityRef}
+		if err := rows.Scan(&e.From, &e.Lines); err != nil {
+			return nil, err
+		}
+		e.To = e.From
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
 // FileStat returns the size and mtime recorded for an indexed file.
 func (s *Store) FileStat(ctx context.Context, filePath string) (size, mtime int64, ok bool) {
 	err := s.db.QueryRowContext(ctx,
