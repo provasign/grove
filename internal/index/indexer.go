@@ -888,6 +888,19 @@ func (i *Indexer) indexWithOptions(ctx context.Context, root string, opts Option
 	if err := i.recordNativeAttempts(ctx, retryState, nativeResult); err != nil {
 		return nil, result, err
 	}
+	if nativeCfg.Enabled && (scope == nil || scope["kotlin"]) {
+		// A Kotlin build with no Java source runs no Java pass, which is
+		// what records the JVM classpath: record it here, so a Kotlin
+		// reference's version comes from the build, not only a manifest.
+		hasKotlin, hasJava := false, false
+		for k := range symbols {
+			hasKotlin = hasKotlin || symbols[k].Language == "kotlin"
+			hasJava = hasJava || symbols[k].Language == "java"
+		}
+		if hasKotlin && !hasJava {
+			native.RecordJVMClasspath(ctx, root, nativeCfg.LinkedRoots)
+		}
+	}
 	if len(nativeResult.Symbols) > 0 {
 		// Compiler-declared symbols (native.Result.Symbols) join the parsed
 		// ones in the store and in this run's symbol set, in store order, so
@@ -1475,7 +1488,15 @@ func (i *Indexer) syncCompilerInputs(ctx context.Context, root string, inputs ma
 	}
 	// Inputs outside the tree (a go.work above the repository and the
 	// workspace members it is built against), tracked by pseudo-name.
-	for name, fingerprint := range native.ExternalCompilerInputs(root, i.nativeConfig.LinkedRoots) {
+	external := native.ExternalCompilerInputs(root, i.nativeConfig.LinkedRoots)
+	for rel := range inputs {
+		if strings.HasSuffix(rel, ".csproj") {
+			// Restoring NuGet packages changes what the C# pass records.
+			external[native.NuGetRestoredInput] = native.NuGetRestoredFingerprint(root)
+			break
+		}
+	}
+	for name, fingerprint := range external {
 		current[name] = compilerInputState{SHA: fingerprint}
 		if prev, ok := stored[name]; !ok || prev.SHA != fingerprint {
 			changed[name] = true

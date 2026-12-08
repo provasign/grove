@@ -64,6 +64,10 @@ type JavaOrigin struct {
 	// OtherContext: the type is on no classpath of the file's own context,
 	// only on another's; the artifact is a guess.
 	OtherContext bool `json:"otherContext,omitempty"`
+	// TestOnly: a production file names a type that only its own
+	// project's test classpath holds; production code does not build
+	// against it.
+	TestOnly bool `json:"testOnly,omitempty"`
 }
 
 // JavaClasspath reads the classpath the last Java pass gave javac, in its
@@ -130,6 +134,18 @@ func JavaOriginOf(root, file, key string) (JavaOrigin, bool) {
 	for _, e := range c.Classpath {
 		if javaEntryHas(e, class) {
 			return JavaOrigin{Kind: "classpath", Artifact: javaArtifactOf(e), Context: label}, true
+		}
+	}
+	if c.Scope == "main" {
+		for _, t := range used.Contexts {
+			if t.Dir != c.Dir || t.Scope != "test" {
+				continue
+			}
+			for _, e := range t.Classpath {
+				if javaEntryHas(e, class) {
+					return JavaOrigin{Kind: "classpath", Artifact: javaArtifactOf(e), Context: label, OtherContext: true, TestOnly: true}, true
+				}
+			}
 		}
 	}
 	for _, e := range used.Classpath {

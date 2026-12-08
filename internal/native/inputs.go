@@ -41,7 +41,7 @@ func CompilerInputAnalyzers(relPath string) []string {
 		return []string{"rust"}
 	case "compile_commands.json":
 		return []string{"cfamily"}
-	case "Directory.Build.props":
+	case "Directory.Build.props", "Directory.Packages.props", "packages.lock.json", NuGetRestoredInput:
 		return []string{"csharp"}
 	case "composer.json":
 		return []string{"php"}

@@ -80,9 +80,12 @@ func (csharpAnalyzer) Analyze(ctx context.Context, req Request) Result {
 	projectRefCount := len(edges)
 	semanticEdges := csharpSemanticEdges(req.Symbols)
 	edges = append(edges, semanticEdges...)
+	refEdges, refNote := csharpExternalRefEdges(req.Root, req.Symbols)
+	edges = append(edges, refEdges...)
 	return Result{
 		Edges: edges,
 		Diagnostics: []string{
+			refNote,
 			"loaded " + itoa(len(projects)) + " csproj file(s)",
 			"resolved " + itoa(projectRefCount) + " native project-reference edge(s)",
 			"resolved " + itoa(countNativeEdges(semanticEdges, core.EdgeCalls)) + " native call edge(s)",

@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 )
 
 // Lockfiles beyond go.mod and package-lock.json: pnpm, yarn, Cargo,
@@ -770,6 +771,34 @@ func PythonDistFor(deps []Resolved, scope, module string) (Resolved, bool) {
 // *.csproj's PackageReference items (declared), with versions from a
 // Directory.Packages.props above when the project uses central versions.
 func resolvedNuGet(root, dir, scope string) []Resolved {
+	out := resolvedNuGetVersions(root, dir, scope)
+	for i := range out {
+		// The namespaces the restored assemblies declare public types in:
+		// Microsoft.CodeAnalysis.Common provides Microsoft.CodeAnalysis.
+		for ns := range NuGetTypes(out[i].Name, out[i].Version) {
+			out[i].Provides = append(out[i].Provides, ns)
+		}
+		sort.Strings(out[i].Provides)
+	}
+	return out
+}
+
+var nugetNSCache sync.Map // name@version -> map[string]map[string]bool
+
+// NuGetTypes is NuGetNamespaces, read once per process.
+func NuGetTypes(name, version string) map[string]map[string]bool {
+	k := NuGetPackagesDir() + "|" + strings.ToLower(name) + "@" + version
+	if v, ok := nugetNSCache.Load(k); ok {
+		return v.(map[string]map[string]bool)
+	}
+	m := NuGetNamespaces(name, version)
+	if len(m) > 0 { // a package not restored yet may be restored later
+		nugetNSCache.Store(k, m)
+	}
+	return m
+}
+
+func resolvedNuGetVersions(root, dir, scope string) []Resolved {
 	projects, _ := filepath.Glob(filepath.Join(dir, "*.csproj"))
 	if len(projects) == 0 {
 		return nil
@@ -858,6 +887,17 @@ var msbuildVersionAttr = regexp.MustCompile(`(?:Version="|<Version>)([^"<]+)`)
 // Newtonsoft.Json.Linq). Package ids and namespaces agree by convention,
 // not by rule: the note says so.
 func NuGetPackageFor(deps []Resolved, scope, namespace string) (Resolved, bool) {
+	// A restored package's assemblies say which namespaces it declares.
+	for _, d := range deps {
+		if d.Ecosystem != "nuget" || d.Scope != scope {
+			continue
+		}
+		for _, p := range d.Provides {
+			if p == namespace {
+				return d, true
+			}
+		}
+	}
 	ns := strings.ToLower(namespace)
 	var best Resolved
 	for _, d := range deps {

@@ -1613,3 +1613,35 @@ func javaLinkedSourceRoots(root string, linked []string) []string {
 
 // HasJDK reports whether a working JDK was found for the Java pass.
 func HasJDK() bool { return findJDK() != nil }
+
+// JDKHome is the home of the JDK the resolver runs with, or "" when none
+// was found.
+func JDKHome() string {
+	if j := findJDK(); j != nil {
+		return j.home
+	}
+	return ""
+}
+
+// RecordJVMClasspath gathers the build's JVM classpath per context (Maven
+// module, Gradle project and source set) and records it as the Java pass
+// does, for a build the Java pass does not run on: Kotlin with no Java
+// source. Cached on the build files, as the Java pass's is; untrusted mode
+// runs no build tool and records why.
+func RecordJVMClasspath(ctx context.Context, root string, linked []string) {
+	if !anyFile(root, "pom.xml", "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts") {
+		return
+	}
+	j := findJDK()
+	if j == nil {
+		writeJavaClasspathUsed(root, "", "no JDK 11+ found, so the build's classpath was not gathered", "", nil)
+		return
+	}
+	tmp, err := os.MkdirTemp("", "grove-jvmcp-")
+	if err != nil {
+		return
+	}
+	defer os.RemoveAll(tmp)
+	cp, note, contexts := javacClasspathCachedContexts(ctx, j, root, tmp)
+	writeJavaClasspathUsed(root, cp, note, strings.Join(javaLinkedSourceRoots(root, linked), string(os.PathListSeparator)), contexts)
+}

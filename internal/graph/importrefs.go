@@ -7,6 +7,7 @@ import (
 	"unicode"
 
 	"github.com/provasign/grove/internal/core"
+	"github.com/provasign/grove/internal/csrefs"
 )
 
 // importExternalRefMarker records, for Rust, Kotlin, PHP and C# symbols,
@@ -293,50 +294,9 @@ func phpImportKeyer(imports []string) func(string) string {
 
 // --- C# -----------------------------------------------------------------
 
-func csharpPlatform(ns string) bool {
-	root, _, _ := strings.Cut(ns, ".")
-	return root == "System" || ns == "Microsoft.CSharp" || strings.HasPrefix(ns, "Microsoft.Win32") ||
-		strings.HasPrefix(ns, "Microsoft.VisualBasic") || root == "Windows"
-}
-
+// csharpImportKeyer: from the symbol alone (csrefs.Keyer without types).
+// The C# native pass replaces a symbol's record where the restored
+// assemblies and the repository's declarations say otherwise.
 func csharpImportKeyer(imports []string) func(string) string {
-	aliases := map[string]string{} // local -> Namespace.Type
-	var namespaces []string
-	for _, imp := range imports {
-		imp = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(imp), "global::"))
-		if local, full, ok := strings.Cut(imp, "="); ok {
-			local, full = strings.TrimSpace(local), strings.TrimSpace(full)
-			if strings.Contains(full, ".") && !csharpPlatform(full) {
-				aliases[local] = full
-			}
-			continue
-		}
-		if imp != "" && !csharpPlatform(imp) {
-			namespaces = append(namespaces, imp)
-		}
-	}
-	if len(aliases)+len(namespaces) == 0 {
-		return nil
-	}
-	return func(callee string) string {
-		head, _, rest := calleeParts(callee)
-		if !capitalized(head) {
-			return ""
-		}
-		member, _, _ := strings.Cut(rest, ".")
-		if full, ok := aliases[head]; ok {
-			i := strings.LastIndex(full, ".")
-			if rest == "" {
-				return "cs:" + full[:i] + "#" + full[i+1:] + "." + full[i+1:] // constructor
-			}
-			return "cs:" + full[:i] + "#" + full[i+1:] + "." + member
-		}
-		// Through a namespace using: Type.Member only (a bare capitalized
-		// call is as likely the file's own method), and only when one
-		// non-platform namespace is imported.
-		if len(namespaces) != 1 || rest == "" {
-			return ""
-		}
-		return "cs:" + namespaces[0] + "#" + head + "." + member
-	}
+	return csrefs.Keyer(imports, nil)
 }

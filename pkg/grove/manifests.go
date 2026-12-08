@@ -167,6 +167,15 @@ func DependencyOf(root string, deps []ResolvedDependency, file, key string) (Res
 		}
 		a := o.Artifact
 		d := ResolvedDependency{Scope: o.Context, Ecosystem: "maven", Version: a.Version, Evidence: a.Evidence, Source: source, Note: a.Note}
+		if o.TestOnly {
+			// Production code gains nothing from the test classpath.
+			name := pkg
+			if a.Coordinates() != "" {
+				name = a.Group + ":" + a.Artifact
+			}
+			return ResolvedDependency{Scope: o.Context, Ecosystem: "maven", Name: name, Evidence: EvidenceUnknown, Source: source,
+				Note: "only on the test classpath of this project; production code does not build against it"}, true
+		}
 		if o.OtherContext {
 			d.Evidence = EvidenceUnknown
 			why := "not on the classpath of " + o.Context + ", only on another module's"
