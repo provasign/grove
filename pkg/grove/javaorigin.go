@@ -54,6 +54,16 @@ type JavaOrigin struct {
 	Artifact JavaArtifact `json:"artifact,omitempty"`
 	// SourceRoot: the linked source root holding it, for Kind "source".
 	SourceRoot string `json:"sourceRoot,omitempty"`
+	// Context: the module (Maven) or project and source set (Gradle) whose
+	// classpath decided: "dir" or "dir (test)"; "" when the record has no
+	// per-context classpaths and the merged one was used.
+	Context string `json:"context,omitempty"`
+	// Unresolved: the build tool could not resolve the classpath of the
+	// referencing file's context; the reason.
+	Unresolved string `json:"unresolved,omitempty"`
+	// OtherContext: the type is on no classpath of the file's own context,
+	// only on another's; the artifact is a guess.
+	OtherContext bool `json:"otherContext,omitempty"`
 }
 
 // JavaClasspath reads the classpath the last Java pass gave javac, in its
@@ -70,12 +80,14 @@ func JavaClasspath(root string) (entries []JavaArtifact, used native.JavaClasspa
 	return entries, used, true
 }
 
-// JavaOriginOf finds where javac took the type of a "jvm:" key from, by
-// javac's own search: a linked source root first (the Java pass prefers
-// source), then the classpath in order. The top-level type decides: javac
-// resolves "jvm:p#A.B.m" through A, the first A.class it finds, and B and m
-// are members of that A.
-func JavaOriginOf(root, key string) (JavaOrigin, bool) {
+// JavaOriginOf finds where the type of a "jvm:" key referenced from file
+// (repo-relative) comes from, by javac's own search: a linked source root
+// first (the Java pass prefers source), then the classpath of the file's
+// build context in order (its Maven module, or its Gradle project's main or
+// test compile classpath). The top-level type decides: javac resolves
+// "jvm:p#A.B.m" through A, the first A.class it finds, and B and m are
+// members of that A.
+func JavaOriginOf(root, file, key string) (JavaOrigin, bool) {
 	rest, ok := strings.CutPrefix(key, "jvm:")
 	if !ok {
 		return JavaOrigin{}, false
@@ -96,12 +108,81 @@ func JavaOriginOf(root, key string) (JavaOrigin, bool) {
 			return JavaOrigin{Kind: "source", SourceRoot: sr}, true
 		}
 	}
+	c, found := javaContextFor(used.Contexts, file)
+	if !found {
+		for _, e := range used.Classpath {
+			if javaEntryHas(e, class) {
+				return JavaOrigin{Kind: "classpath", Artifact: javaArtifactOf(e)}, true
+			}
+		}
+		return JavaOrigin{}, false
+	}
+	label := c.Dir
+	if label == "" {
+		label = "."
+	}
+	if c.Scope == "main" || c.Scope == "test" {
+		label += " (" + c.Scope + ")"
+	}
+	if c.Failed != "" {
+		return JavaOrigin{Context: label, Unresolved: c.Failed}, true
+	}
+	for _, e := range c.Classpath {
+		if javaEntryHas(e, class) {
+			return JavaOrigin{Kind: "classpath", Artifact: javaArtifactOf(e), Context: label}, true
+		}
+	}
 	for _, e := range used.Classpath {
 		if javaEntryHas(e, class) {
-			return JavaOrigin{Kind: "classpath", Artifact: javaArtifactOf(e)}, true
+			return JavaOrigin{Kind: "classpath", Artifact: javaArtifactOf(e), Context: label, OtherContext: true}, true
 		}
 	}
 	return JavaOrigin{}, false
+}
+
+// javaContextFor picks the build context of file: the deepest module or
+// project directory holding it; within a Gradle project, the test compile
+// classpath for a file under a test source directory, else main.
+func javaContextFor(contexts []native.JavaClasspathContext, file string) (native.JavaClasspathContext, bool) {
+	bestDir, found := "", false
+	for _, c := range contexts {
+		if c.Dir == "" || file == c.Dir || strings.HasPrefix(file, c.Dir+"/") {
+			if !found || len(c.Dir) > len(bestDir) {
+				bestDir, found = c.Dir, true
+			}
+		}
+	}
+	if !found {
+		return native.JavaClasspathContext{}, false
+	}
+	rel := strings.TrimPrefix(file, bestDir+"/")
+	test := strings.HasPrefix(rel, "src/test/") || strings.Contains(rel, "/src/test/") || strings.HasPrefix(rel, "test/")
+	var main, tst, all *native.JavaClasspathContext
+	for i := range contexts {
+		c := &contexts[i]
+		if c.Dir != bestDir {
+			continue
+		}
+		switch c.Scope {
+		case "test":
+			tst = c
+		case "main":
+			main = c
+		default:
+			all = c
+		}
+	}
+	switch {
+	case all != nil:
+		return *all, true
+	case test && tst != nil:
+		return *tst, true
+	case main != nil:
+		return *main, true
+	case tst != nil:
+		return *tst, true
+	}
+	return native.JavaClasspathContext{}, false
 }
 
 func joinPkgPath(dir, name string) string {

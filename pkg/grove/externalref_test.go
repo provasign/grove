@@ -713,7 +713,7 @@ public class Main implements Box.Opener {
 	if _, used, ok := JavaClasspath(app); !ok || len(used.SourceRoot) == 0 {
 		t.Errorf("no classpath record after the Java pass: %+v %v", used, ok)
 	}
-	if o, ok := JavaOriginOf(app, "jvm:com.acme.lib#Box.create"); !ok || o.Kind != "source" {
+	if o, ok := JavaOriginOf(app, "src/main/java/com/acme/app/Main.java", "jvm:com.acme.lib#Box.create"); !ok || o.Kind != "source" {
 		t.Errorf("origin of Box.create = %+v %v, want the linked source", o, ok)
 	}
 }

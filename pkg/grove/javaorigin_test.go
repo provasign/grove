@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/provasign/grove/internal/native"
@@ -60,25 +61,25 @@ func TestJavaOriginFollowsClasspathOrder(t *testing.T) {
 	writeJar(t, v2, []string{"example/lib/Codec.class"}, "groupId=example.lib\nartifactId=codec\nversion=2.0\n")
 
 	writeUsed(t, root, native.JavaClasspathUsed{Classpath: []string{v1, v2}})
-	o, ok := JavaOriginOf(root, "jvm:example.lib#Codec.parse")
+	o, ok := JavaOriginOf(root, "", "jvm:example.lib#Codec.parse")
 	if !ok || o.Kind != "classpath" || o.Artifact.Coordinates() != "example.lib:codec:1.0" || o.Artifact.Evidence != "locked" {
 		t.Fatalf("v1 first: %+v %v", o, ok)
 	}
 	// A nested type is a $ class file.
-	if o, ok := JavaOriginOf(root, "jvm:example.lib#Codec.Inner.run"); !ok || o.Artifact.Version != "1.0" {
+	if o, ok := JavaOriginOf(root, "", "jvm:example.lib#Codec.Inner.run"); !ok || o.Artifact.Version != "1.0" {
 		t.Errorf("nested type: %+v %v", o, ok)
 	}
 
 	writeUsed(t, root, native.JavaClasspathUsed{Classpath: []string{v2, v1}})
-	if o, ok := JavaOriginOf(root, "jvm:example.lib#Codec.parse"); !ok || o.Artifact.Version != "2.0" {
+	if o, ok := JavaOriginOf(root, "", "jvm:example.lib#Codec.parse"); !ok || o.Artifact.Version != "2.0" {
 		t.Errorf("v2 first: %+v %v", o, ok)
 	}
 	// javac resolves Codec first, from v2; Inner is then a member of v2's
 	// Codec, even though only v1 has Codec$Inner.class.
-	if o, ok := JavaOriginOf(root, "jvm:example.lib#Codec.Inner"); !ok || o.Artifact.Version != "2.0" {
+	if o, ok := JavaOriginOf(root, "", "jvm:example.lib#Codec.Inner"); !ok || o.Artifact.Version != "2.0" {
 		t.Errorf("nested type follows its top-level class: %+v %v", o, ok)
 	}
-	if _, ok := JavaOriginOf(root, "jvm:other.pkg#Missing"); ok {
+	if _, ok := JavaOriginOf(root, "", "jvm:other.pkg#Missing"); ok {
 		t.Error("a type on no entry was given an origin")
 	}
 }
@@ -117,7 +118,42 @@ func TestJavaOriginPrefersLinkedSource(t *testing.T) {
 	jar := filepath.Join(t.TempDir(), "repository/example/lib/codec/1.0/codec-1.0.jar")
 	writeJar(t, jar, []string{"example/lib/Codec.class"}, "groupId=example.lib\nartifactId=codec\nversion=1.0\n")
 	writeUsed(t, root, native.JavaClasspathUsed{Classpath: []string{jar}, SourceRoot: []string{src}})
-	if o, ok := JavaOriginOf(root, "jvm:example.lib#Codec.parse"); !ok || o.Kind != "source" || o.SourceRoot != src {
+	if o, ok := JavaOriginOf(root, "", "jvm:example.lib#Codec.parse"); !ok || o.Kind != "source" || o.SourceRoot != src {
 		t.Errorf("linked source: %+v %v", o, ok)
+	}
+}
+
+// Each file resolves through its own module's classpath: two modules build
+// against different versions of one artifact; a module whose classpath
+// failed is reported, not guessed.
+func TestJavaOriginPerContext(t *testing.T) {
+	root := t.TempDir()
+	repo := t.TempDir()
+	v1 := filepath.Join(repo, "repository/example/lib/codec/1.0/codec-1.0.jar")
+	v2 := filepath.Join(repo, "repository/example/lib/codec/2.0/codec-2.0.jar")
+	writeJar(t, v1, []string{"example/lib/Codec.class"}, "groupId=example.lib\nartifactId=codec\nversion=1.0\n")
+	writeJar(t, v2, []string{"example/lib/Codec.class"}, "groupId=example.lib\nartifactId=codec\nversion=2.0\n")
+	writeUsed(t, root, native.JavaClasspathUsed{
+		Classpath: []string{v1, v2},
+		Contexts: []native.JavaClasspathContext{
+			{Dir: "", Scope: "all", Classpath: []string{v1}},
+			{Dir: "web", Scope: "main", Classpath: []string{v2}},
+			{Dir: "web", Scope: "test", Classpath: []string{v1}},
+			{Dir: "gwt", Scope: "all", Failed: "Could not resolve dependencies"},
+		},
+	})
+	for file, want := range map[string]string{
+		"core/src/main/java/A.java":    "1.0",
+		"web/src/main/java/B.java":     "2.0",
+		"web/src/test/java/BTest.java": "1.0",
+	} {
+		o, ok := JavaOriginOf(root, file, "jvm:example.lib#Codec.parse")
+		if !ok || o.Artifact.Version != want {
+			t.Errorf("%s: origin = %+v %v, want %s", file, o, ok, want)
+		}
+	}
+	d, ok := DependencyOf(root, nil, "gwt/src/G.java", "jvm:example.lib#Codec")
+	if !ok || d.Evidence != EvidenceUnknown || !strings.Contains(d.Note, "did not resolve") {
+		t.Errorf("failed context = %+v %v", d, ok)
 	}
 }

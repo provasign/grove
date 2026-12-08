@@ -132,17 +132,32 @@ func DependencyOf(root string, deps []ResolvedDependency, file, key string) (Res
 		}
 		return manifest.NPMCopyFor(deps, scope, file, pkg)
 	case "jvm":
-		o, ok := JavaOriginOf(root, key)
+		o, ok := JavaOriginOf(root, file, key)
 		if !ok {
 			return ResolvedDependency{}, false
 		}
 		source := filepath.ToSlash(filepath.Join(".grove", native.JavaClasspathUsedFile))
+		if o.Unresolved != "" {
+			return ResolvedDependency{Scope: o.Context, Ecosystem: "maven", Name: pkg, Evidence: EvidenceUnknown, Source: source,
+				Note: "the classpath of " + o.Context + " did not resolve: " + o.Unresolved}, true
+		}
 		if o.Kind == "source" {
 			return ResolvedDependency{Ecosystem: "maven", Name: pkg, Evidence: EvidenceObserved, Source: source, Local: true,
 				Note: "read from a linked repository's source"}, true
 		}
 		a := o.Artifact
-		d := ResolvedDependency{Ecosystem: "maven", Version: a.Version, Evidence: a.Evidence, Source: source, Note: a.Note}
+		d := ResolvedDependency{Scope: o.Context, Ecosystem: "maven", Version: a.Version, Evidence: a.Evidence, Source: source, Note: a.Note}
+		if o.OtherContext {
+			d.Evidence = EvidenceUnknown
+			why := "not on the classpath of " + o.Context + ", only on another module's"
+			if o.Context == "." {
+				why = "the file is in no module the build listed; version from another module's classpath"
+			}
+			d.Note = why
+			if a.Note != "" {
+				d.Note += "; " + a.Note
+			}
+		}
 		switch {
 		case a.Directory:
 			d.Name, d.Local = pkg, true

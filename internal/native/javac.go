@@ -12,6 +12,7 @@ import (
 	"io/fs"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -140,81 +141,303 @@ func (j *jdk) env() []string {
 // gwt module needs a test jar the reactor has not built) used to fail the
 // whole command and leave every module without library types.
 func javacClasspath(ctx context.Context, j *jdk, root, tmp string) (string, string) {
+	cp, note, _ := javacClasspathContexts(ctx, j, root, tmp)
+	return cp, note
+}
+
+// JavaClasspathContext is the classpath of one build context: a Maven
+// module (Scope "all": Maven selects one version of each dependency per
+// module, for every scope), or a Gradle project's main or test compile
+// classpath (Gradle can select different versions for each).
+type JavaClasspathContext struct {
+	Dir       string   `json:"dir"`   // repo-relative directory of the module or project; "" is the root
+	Scope     string   `json:"scope"` // all | main | test
+	Classpath []string `json:"classpath,omitempty"`
+	// Failed: the build tool could not resolve this context's classpath.
+	Failed string `json:"failed,omitempty"`
+}
+
+// javacClasspathContexts is javacClasspath with each build context's own
+// classpath. javac is given the merged one (every context's entries, in
+// the build tool's order); the contexts say which versions each module
+// builds against.
+func javacClasspathContexts(ctx context.Context, j *jdk, root, tmp string) (string, string, []JavaClasspathContext) {
 	if untrustedMode(root) {
 		// Maven and Gradle both execute repository-defined build logic.
-		return "", "build-tool classpath skipped in untrusted mode; external types unresolved"
+		return "", "build-tool classpath skipped in untrusted mode; external types unresolved", nil
 	}
 	if !anyFile(root, "pom.xml") {
 		if anyFile(root, "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts") {
 			return gradleClasspath(ctx, j, root, tmp)
 		}
-		return "", "no Maven or Gradle build found; external types unresolved"
+		return "", "no Maven or Gradle build found; external types unresolved", nil
 	}
 	if !commandExists("mvn") {
-		return "", "mvn not found, so the Maven classpath is unavailable; external types unresolved"
+		return "", "mvn not found, so the Maven classpath is unavailable; external types unresolved", nil
 	}
+	modules := mavenModuleDirs(root)
 	out := filepath.Join(tmp, "cp.txt")
 	for _, offline := range []bool{true, false} {
-		_ = os.Remove(out)
-		args := []string{"-q", "-B", "-fae", "dependency:build-classpath", "-Dmdep.outputFile=" + out,
-			"-Dmdep.appendOutput=true", "-Dmdep.includeScope=test"}
-		if offline {
-			args = append([]string{"-o"}, args...)
+		// Each module's classpath is printed under the header that names
+		// the module (no -q). A build whose log is silenced (-q in
+		// .mvn/maven.config) prints none: run again writing one merged
+		// file, which carries no per-module classpaths.
+		log, runErr := runMavenBuildClasspath(ctx, j, root, offline, "")
+		contexts, printed := parseMavenClasspathLog(log, modules)
+		var merged []string
+		for _, c := range contexts {
+			merged = append(merged, c.Classpath...)
 		}
-		cmd := exec.CommandContext(ctx, "mvn", args...)
-		cmd.Dir = root
-		cmd.Env = j.env()
-		runErr := cmd.Run()
-		b, err := os.ReadFile(out)
-		if err != nil {
-			continue
-		}
-		if cp := normalizeClasspath(string(b)); cp != "" {
-			if runErr != nil {
-				return cp, "Maven classpath resolved for some modules only; types from the rest are unresolved"
+		raw := strings.Join(merged, string(os.PathListSeparator))
+		if !printed {
+			_ = os.Remove(out)
+			_, runErr = runMavenBuildClasspath(ctx, j, root, offline, out)
+			b, err := os.ReadFile(out)
+			if err != nil {
+				continue
 			}
-			return cp, ""
+			raw, printed = string(b), true
 		}
-		if runErr == nil && strings.TrimSpace(string(b)) == "" {
+		if cp := normalizeClasspath(raw); cp != "" {
+			if runErr != nil {
+				return cp, "Maven classpath resolved for some modules only; types from the rest are unresolved", contexts
+			}
+			return cp, "", contexts
+		}
+		if runErr == nil && printed && strings.TrimSpace(raw) == "" {
 			// Maven succeeded and listed nothing: the project has no
 			// dependencies, so there is nothing to resolve. Reporting it as
 			// "not resolvable" degraded a dependency-free library's index.
-			return "", ""
+			return "", "", contexts
 		}
 	}
-	return "", "Maven classpath not resolvable; external types unresolved"
+	return "", "Maven classpath not resolvable; external types unresolved", nil
+}
+
+var (
+	mavenClasspathHeader = regexp.MustCompile(`^\[INFO\] --- (?:maven-)?dependency(?:-plugin)?:[^:]+:build-classpath \([^)]*\) @ (\S+) ---`)
+	mavenFailedModule    = regexp.MustCompile(`^\[ERROR\] Failed to execute goal(?: .*?)? on project (\S+?): (.*)$`)
+	pomArtifactID        = regexp.MustCompile(`(?s)<artifactId>\s*([^<\s]+)\s*</artifactId>`)
+	pomParentBlock       = regexp.MustCompile(`(?s)<parent>.*?</parent>`)
+	pomModule            = regexp.MustCompile(`<module>\s*([^<]+?)\s*</module>`)
+)
+
+// runMavenBuildClasspath runs dependency:build-classpath over the reactor,
+// -fae so one unresolvable module does not hide the rest. With outFile set
+// every module's classpath is appended to it instead of printed.
+func runMavenBuildClasspath(ctx context.Context, j *jdk, root string, offline bool, outFile string) (string, error) {
+	args := []string{"-B", "-fae", "dependency:build-classpath", "-Dmdep.includeScope=test"}
+	if outFile != "" {
+		args = append([]string{"-q"}, args...)
+		args = append(args, "-Dmdep.outputFile="+outFile, "-Dmdep.appendOutput=true")
+	}
+	if offline {
+		args = append([]string{"-o"}, args...)
+	}
+	cmd := exec.CommandContext(ctx, "mvn", args...)
+	cmd.Dir = root
+	cmd.Env = j.env()
+	var log bytes.Buffer
+	cmd.Stdout = &log
+	err := cmd.Run()
+	return log.String(), err
+}
+
+// parseMavenClasspathLog reads `mvn -B dependency:build-classpath` output:
+// each module's header, "Dependencies classpath:", then the classpath on
+// the next line. A module whose dependencies did not resolve appears in a
+// "Failed to execute goal ... on project <artifactId>" line instead.
+// modules maps an artifactId to its repo-relative directory.
+func parseMavenClasspathLog(log string, modules map[string]string) (contexts []JavaClasspathContext, printed bool) {
+	lines := strings.Split(log, "\n")
+	current := ""
+	for i := 0; i < len(lines); i++ {
+		line := strings.TrimRight(lines[i], "\r")
+		if m := mavenClasspathHeader.FindStringSubmatch(line); m != nil {
+			current = m[1]
+			continue
+		}
+		if current != "" && strings.HasSuffix(line, "Dependencies classpath:") && i+1 < len(lines) {
+			cp := strings.TrimSpace(lines[i+1])
+			i++
+			printed = true
+			dir, ok := modules[current]
+			if !ok {
+				dir = current
+			}
+			var entries []string
+			for _, e := range strings.Split(cp, string(os.PathListSeparator)) {
+				if e != "" {
+					entries = append(entries, e)
+				}
+			}
+			contexts = append(contexts, JavaClasspathContext{Dir: dir, Scope: "all", Classpath: entries})
+			current = ""
+			continue
+		}
+		if m := mavenFailedModule.FindStringSubmatch(line); m != nil {
+			dir, ok := modules[m[1]]
+			if !ok {
+				dir = m[1]
+			}
+			contexts = append(contexts, JavaClasspathContext{Dir: dir, Scope: "all", Failed: m[2]})
+		}
+	}
+	return contexts, printed
+}
+
+// mavenModuleDirs maps each reactor module's own artifactId (not its
+// parent's) to its repo-relative directory. It follows <module> entries
+// from the root pom, as Maven's reactor does (profiles' modules included),
+// rather than every pom.xml in the tree: a repository can hold a second
+// build that reuses the same artifactIds (guava's android flavor).
+func mavenModuleDirs(root string) map[string]string {
+	out := map[string]string{}
+	seen := map[string]bool{}
+	var visit func(rel string, depth int)
+	visit = func(rel string, depth int) {
+		if depth > 8 || seen[rel] {
+			return
+		}
+		seen[rel] = true
+		b, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(rel), "pom.xml"))
+		if err != nil {
+			return
+		}
+		text := pomParentBlock.ReplaceAllString(string(b), "")
+		if m := pomArtifactID.FindStringSubmatch(text); m != nil {
+			if _, dup := out[m[1]]; !dup {
+				out[m[1]] = rel
+			}
+		}
+		for _, m := range pomModule.FindAllStringSubmatch(text, -1) {
+			child := path.Clean(path.Join(rel, strings.TrimSuffix(strings.TrimSpace(m[1]), "/pom.xml")))
+			if child == "." {
+				child = ""
+			}
+			if strings.HasPrefix(child, "..") {
+				continue
+			}
+			visit(child, depth+1)
+		}
+	}
+	visit("", 0)
+	return out
 }
 
 // gradleInitScript adds a task to every project that writes its resolved
 // test and main classpaths, one entry per line.
+// Before each configuration's entries it writes a marker line naming the
+// project directory and the configuration; a configuration that fails to
+// resolve gets a failure marker with the reason.
 const gradleInitScript = `allprojects {
     tasks.register("groveClasspath") {
         def configs = ["testCompileClasspath", "testRuntimeClasspath", "compileClasspath", "runtimeClasspath"]
             .collect { project.configurations.findByName(it) }
             .findAll { it != null && it.canBeResolved }
         def out = new File(System.getProperty("grove.cp.out"))
+        def dir = project.projectDir.absolutePath
         doLast {
             configs.each { c ->
-                try { c.resolve().each { out << it.absolutePath + "\n" } } catch (Exception ignored) {}
+                try {
+                    def files = c.resolve()
+                    out << "#grove-context\t" + dir + "\t" + c.name + "\n"
+                    files.each { out << it.absolutePath + "\n" }
+                } catch (Exception e) {
+                    out << "#grove-failed\t" + dir + "\t" + c.name + "\t" + (e.message ?: e.class.name).replace("\n", " ") + "\n"
+                }
             }
         }
     }
 }
 `
 
+// stripGradleMarkers drops the init script's context and failure lines.
+func stripGradleMarkers(raw string) string {
+	var kept []string
+	for _, line := range strings.Split(raw, "\n") {
+		if !strings.HasPrefix(line, "#grove-") {
+			kept = append(kept, line)
+		}
+	}
+	return strings.Join(kept, "\n")
+}
+
+// parseGradleClasspath reads the init script's output into the main and
+// test compile classpath of each project. Runtime configurations are part
+// of the merged classpath javac gets but not of a context: compile
+// classpaths say which version the code compiles against.
+func parseGradleClasspath(raw, root string) []JavaClasspathContext {
+	var out []JavaClasspathContext
+	idx := map[string]int{}
+	cur := -1
+	for _, line := range strings.Split(raw, "\n") {
+		line = strings.TrimRight(line, "\r")
+		if rest, ok := strings.CutPrefix(line, "#grove-context\t"); ok {
+			cur = -1
+			dir, conf, _ := strings.Cut(rest, "\t")
+			scope := map[string]string{"compileClasspath": "main", "testCompileClasspath": "test"}[conf]
+			if scope == "" {
+				continue
+			}
+			rel, err := filepath.Rel(root, dir)
+			if err != nil {
+				continue
+			}
+			rel = filepath.ToSlash(rel)
+			if rel == "." {
+				rel = ""
+			}
+			k := rel + "\x00" + scope
+			if i, ok := idx[k]; ok {
+				cur = i
+			} else {
+				idx[k] = len(out)
+				cur = len(out)
+				out = append(out, JavaClasspathContext{Dir: rel, Scope: scope})
+			}
+			continue
+		}
+		if rest, ok := strings.CutPrefix(line, "#grove-failed\t"); ok {
+			cur = -1
+			parts := strings.SplitN(rest, "\t", 3)
+			if len(parts) == 3 {
+				scope := map[string]string{"compileClasspath": "main", "testCompileClasspath": "test"}[parts[1]]
+				if scope == "" {
+					continue
+				}
+				rel, err := filepath.Rel(root, parts[0])
+				if err != nil {
+					continue
+				}
+				rel = filepath.ToSlash(rel)
+				if rel == "." {
+					rel = ""
+				}
+				out = append(out, JavaClasspathContext{Dir: rel, Scope: scope, Failed: parts[2]})
+			}
+			continue
+		}
+		if cur >= 0 && line != "" {
+			out[cur].Classpath = append(out[cur].Classpath, line)
+		}
+	}
+	return out
+}
+
 // gradleClasspath asks Gradle (the project's wrapper when present) for every
 // project's resolved classpath, offline first, then online.
-func gradleClasspath(ctx context.Context, j *jdk, root, tmp string) (string, string) {
+func gradleClasspath(ctx context.Context, j *jdk, root, tmp string) (string, string, []JavaClasspathContext) {
 	runner := filepath.Join(root, "gradlew")
 	if st, err := os.Stat(runner); err != nil || st.Mode()&0o111 == 0 {
 		if !commandExists("gradle") {
-			return "", "no Gradle wrapper or gradle executable, so the Gradle classpath is unavailable; external types unresolved"
+			return "", "no Gradle wrapper or gradle executable, so the Gradle classpath is unavailable; external types unresolved", nil
 		}
 		runner = "gradle"
 	}
 	script := filepath.Join(tmp, "grove-classpath.gradle")
 	if err := os.WriteFile(script, []byte(gradleInitScript), 0o600); err != nil {
-		return "", "Gradle classpath skipped: " + err.Error()
+		return "", "Gradle classpath skipped: " + err.Error(), nil
 	}
 	out := filepath.Join(tmp, "gradle-cp.txt")
 	jdks := allJDKs()
@@ -223,10 +446,11 @@ func gradleClasspath(ctx context.Context, j *jdk, root, tmp string) (string, str
 	}
 	for _, jj := range jdks {
 		if cp, note, ok := gradleClasspathWith(ctx, jj, runner, root, script, out); ok {
-			return cp, note
+			b, _ := os.ReadFile(out)
+			return cp, note, parseGradleClasspath(string(b), root)
 		}
 	}
-	return "", "Gradle classpath not resolvable; external types unresolved"
+	return "", "Gradle classpath not resolvable; external types unresolved", nil
 }
 
 func gradleClasspathWith(ctx context.Context, j *jdk, runner, root, script, out string) (string, string, bool) {
@@ -255,7 +479,7 @@ func gradleClasspathWith(ctx context.Context, j *jdk, runner, root, script, out 
 			}
 			return cp, "", true
 		}
-		if runErr == nil && strings.TrimSpace(string(b)) == "" {
+		if runErr == nil && strings.TrimSpace(stripGradleMarkers(string(b))) == "" {
 			return "", "", true
 		}
 	}
@@ -268,22 +492,33 @@ func gradleClasspathWith(ctx context.Context, j *jdk, runner, root, script, out 
 // strip library types from an index that had them. Any pom.xml or Gradle
 // file change re-resolves.
 func javacClasspathCached(ctx context.Context, j *jdk, root, tmp string) (string, string) {
+	cp, note, _ := javacClasspathCachedContexts(ctx, j, root, tmp)
+	return cp, note
+}
+
+func javacClasspathCachedContexts(ctx context.Context, j *jdk, root, tmp string) (string, string, []JavaClasspathContext) {
 	key := buildFilesKey(root, j.home)
 	cachePath := filepath.Join(root, ".grove", "java-classpath.json")
-	var cached struct{ Key, Classpath, Note string }
-	if b, err := os.ReadFile(cachePath); err == nil && json.Unmarshal(b, &cached) == nil &&
-		key != "" && cached.Key == key && classpathEntriesExist(cached.Classpath) {
-		return cached.Classpath, cached.Note
+	// Format 2 adds per-context classpaths; an older entry is gathered again.
+	const format = 2
+	var cached struct {
+		Key, Classpath, Note string
+		Format               int
+		Contexts             []JavaClasspathContext `json:",omitempty"`
 	}
-	cp, note := javacClasspath(ctx, j, root, tmp)
+	if b, err := os.ReadFile(cachePath); err == nil && json.Unmarshal(b, &cached) == nil &&
+		key != "" && cached.Key == key && cached.Format == format && classpathEntriesExist(cached.Classpath) {
+		return cached.Classpath, cached.Note, cached.Contexts
+	}
+	cp, note, contexts := javacClasspathContexts(ctx, j, root, tmp)
 	if key != "" && cp != "" {
-		cached.Key, cached.Classpath, cached.Note = key, cp, note
+		cached.Key, cached.Classpath, cached.Note, cached.Format, cached.Contexts = key, cp, note, format, contexts
 		if b, err := json.Marshal(cached); err == nil {
 			_ = os.MkdirAll(filepath.Dir(cachePath), 0o755)
 			_ = os.WriteFile(cachePath, b, 0o644)
 		}
 	}
-	return cp, note
+	return cp, note, contexts
 }
 
 // buildFilesKey hashes every Maven/Gradle build file under root (skipping
@@ -336,11 +571,14 @@ type JavaClasspathUsed struct {
 	Classpath  []string `json:"classpath"`            // in javac's search order
 	Note       string   `json:"note,omitempty"`       // why it is empty or partial
 	SourceRoot []string `json:"sourceRoot,omitempty"` // linked repositories' source roots
-	At         string   `json:"at"`
+	// Contexts: each module's (Maven) or project source set's (Gradle) own
+	// classpath; empty when the build tool did not report them.
+	Contexts []JavaClasspathContext `json:"contexts,omitempty"`
+	At       string                 `json:"at"`
 }
 
-func writeJavaClasspathUsed(root, cp, note, linkedSourcepath string) {
-	rec := JavaClasspathUsed{Note: note, At: time.Now().UTC().Format(time.RFC3339)}
+func writeJavaClasspathUsed(root, cp, note, linkedSourcepath string, contexts []JavaClasspathContext) {
+	rec := JavaClasspathUsed{Note: note, At: time.Now().UTC().Format(time.RFC3339), Contexts: contexts}
 	for _, e := range strings.Split(cp, string(os.PathListSeparator)) {
 		if e != "" {
 			rec.Classpath = append(rec.Classpath, e)
@@ -602,7 +840,7 @@ func javacResolveScoped(ctx context.Context, req Request) ([]core.Edge, []string
 	defer os.RemoveAll(tmp)
 	src := filepath.Join(tmp, "GroveJavacResolver.java")
 	cpFile := filepath.Join(tmp, "classpath.txt")
-	cp, cpNote := javacClasspathCached(ctx, j, req.Root, tmp)
+	cp, cpNote, cpContexts := javacClasspathCachedContexts(ctx, j, req.Root, tmp)
 	if err := os.WriteFile(src, []byte(javacResolverSource), 0o600); err != nil {
 		return nil, []string{"javac resolver skipped: " + err.Error()}, nil, nil
 	}
@@ -612,7 +850,7 @@ func javacResolveScoped(ctx context.Context, req Request) ([]core.Edge, []string
 	// Linked repositories' sources: a dependency checked out beside this
 	// project is read from there when its jar is not on the classpath.
 	linkedSourcepath := strings.Join(javaLinkedSourceRoots(req.Root, req.LinkedRoots), string(os.PathListSeparator))
-	writeJavaClasspathUsed(req.Root, cp, cpNote, linkedSourcepath)
+	writeJavaClasspathUsed(req.Root, cp, cpNote, linkedSourcepath, cpContexts)
 	var payload javacPayload
 	batches := javaBatches(req.Root, files)
 	for bi, b := range batches {
