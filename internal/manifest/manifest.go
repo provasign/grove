@@ -320,8 +320,12 @@ func manifestDirs(root string, bounded bool) []string {
 			}
 			switch name := e.Name(); {
 			case strings.HasPrefix(name, "."), name == "node_modules", name == "vendor", name == "target",
-				name == "build", name == "dist", name == "out", name == "testdata", name == "__pycache__",
-				strings.EqualFold(name, "fixtures"), name == "__fixtures__":
+				name == "build", name == "dist", name == "out", name == "testdata", name == "__pycache__":
+				continue
+			case !bounded && (strings.EqualFold(name, "fixtures") || name == "__fixtures__"):
+				// A bill of materials leaves test fixtures' manifests out;
+				// the index keeps them (a unit there still attributes its
+				// files' references).
 				continue
 			}
 			walk(filepath.Join(dir, e.Name()), depth+1)

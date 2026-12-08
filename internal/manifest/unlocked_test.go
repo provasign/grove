@@ -154,3 +154,27 @@ packages:
 		t.Fatalf("got %v", got)
 	}
 }
+
+// Test fixtures' manifests are left out of a bill of materials, not out of
+// the index: a unit under fixtures still attributes its files' references.
+func TestFixturesSkippedOnlyForRepository(t *testing.T) {
+	root := t.TempDir()
+	writeTree(t, root, map[string]string{
+		"fixtures/app/package.json":      `{"dependencies":{"left-pad":"1"}}`,
+		"fixtures/app/package-lock.json": `{"lockfileVersion":3,"packages":{"":{},"node_modules/left-pad":{"version":"1.3.0"}}}`,
+	})
+	in := func(rs []Resolved) bool {
+		for _, r := range rs {
+			if r.Name == "left-pad" && r.Scope == "fixtures/app" {
+				return true
+			}
+		}
+		return false
+	}
+	if !in(ScanResolved(root)) {
+		t.Error("the index's view dropped the fixtures unit")
+	}
+	if in(ScanResolvedRepository(root)) {
+		t.Error("the repository's view (a bill of materials) kept the fixtures unit")
+	}
+}
