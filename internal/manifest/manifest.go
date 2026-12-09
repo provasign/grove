@@ -283,8 +283,84 @@ func nestedManifestDirs(root string) []string { return manifestDirs(root, true) 
 // but the skipped trees: a bill of materials may not drop a build unit for
 // its depth or for the repository's size.
 func manifestDirs(root string, bounded bool) []string {
+	out, _ := walkManifestDirs(root, bounded)
+	return out
+}
+
+// SkippedDir is a directory the repository's view does not read that holds
+// build files: test fixtures, or a dot-directory that is not a tool's.
+type SkippedDir struct {
+	Dir    string `json:"dir"` // repo-relative
+	Reason string `json:"reason"`
+}
+
+// SkippedManifestDirs lists the directories the repository's view leaves
+// out that hold build files, so a bill of materials can name them.
+func SkippedManifestDirs(root string) []SkippedDir {
+	root = filepath.Clean(root)
+	_, skipped := walkManifestDirs(root, false)
+	var out []SkippedDir
+	for _, s := range skipped {
+		if holdsManifest(filepath.Join(root, filepath.FromSlash(s.Dir))) {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// toolDotDirs are dot-directories that hold tools' state, not a project's
+// own build files.
+var toolDotDirs = map[string]bool{".git": true, ".hg": true, ".svn": true, ".venv": true, ".yarn": true, ".pnpm-store": true,
+	".next": true, ".nuxt": true, ".cache": true, ".gradle": true, ".m2": true, ".idea": true, ".vscode": true, ".grove": true,
+	".prism": true, ".tox": true, ".nox": true, ".mypy_cache": true, ".pytest_cache": true, ".ruff_cache": true, ".terraform": true,
+	".angular": true, ".svelte-kit": true, ".turbo": true, ".parcel-cache": true, ".expo": true, ".dart_tool": true, ".build": true,
+	".swiftpm": true, ".bundle": true, ".npm": true, ".shale": true, ".claude": true, ".cursor": true}
+
+// holdsManifest reports a build file at or below dir (a bounded look).
+func holdsManifest(dir string) bool {
+	found := false
+	visited := 0
+	var look func(d string, depth int)
+	look = func(d string, depth int) {
+		if found || depth > 6 || visited > 5000 {
+			return
+		}
+		entries, err := os.ReadDir(d)
+		if err != nil {
+			return
+		}
+		visited += len(entries)
+		for _, name := range manifestNames {
+			if _, err := os.Stat(filepath.Join(d, name)); err == nil {
+				found = true
+				return
+			}
+		}
+		if hasMoreManifest(d) || len(pylockFiles(d)) > 0 {
+			found = true
+			return
+		}
+		for _, e := range entries {
+			if e.IsDir() && e.Name() != "node_modules" && !strings.HasPrefix(e.Name(), ".") {
+				look(filepath.Join(d, e.Name()), depth+1)
+			}
+		}
+	}
+	look(dir, 0)
+	return found
+}
+
+func walkManifestDirs(root string, bounded bool) ([]string, []SkippedDir) {
 	const maxDepth, maxDirs, maxVisited = 4, 200, 20000
 	var out []string
+	var skipped []SkippedDir
+	skip := func(dir, reason string) {
+		if !bounded {
+			if rel, err := filepath.Rel(root, dir); err == nil {
+				skipped = append(skipped, SkippedDir{Dir: filepath.ToSlash(rel), Reason: reason})
+			}
+		}
+	}
 	visited := 0
 	var walk func(dir string, depth int)
 	walk = func(dir string, depth int) {
@@ -303,6 +379,9 @@ func manifestDirs(root string, bounded bool) []string {
 					found = true
 					break
 				}
+			}
+			if !found && len(pylockFiles(dir)) > 0 {
+				found = true // PEP 751: pylock.toml, pylock.<name>.toml
 			}
 			if !found {
 				// A C# project's file is named after the project.
@@ -324,7 +403,15 @@ func manifestDirs(root string, bounded bool) []string {
 				continue
 			}
 			switch name := e.Name(); {
-			case strings.HasPrefix(name, "."), name == "node_modules", name == "vendor", name == "target",
+			case !bounded && name == ".github":
+				// GitHub Actions and workflow tooling: projects of the
+				// repository (an action's package.json).
+			case strings.HasPrefix(name, "."):
+				if !toolDotDirs[name] {
+					skip(filepath.Join(dir, name), "a dot-directory")
+				}
+				continue
+			case name == "node_modules", name == "vendor", name == "target",
 				name == "build", name == "dist", name == "out", name == "testdata", name == "__pycache__":
 				continue
 			case !bounded && (strings.HasSuffix(name, ".xcodeproj") || strings.HasSuffix(name, ".xcworkspace")):
@@ -335,6 +422,7 @@ func manifestDirs(root string, bounded bool) []string {
 				// A bill of materials leaves test fixtures' manifests out;
 				// the index keeps them (a unit there still attributes its
 				// files' references).
+				skip(filepath.Join(dir, name), "test fixtures")
 				continue
 			}
 			walk(filepath.Join(dir, e.Name()), depth+1)
@@ -342,5 +430,6 @@ func manifestDirs(root string, bounded bool) []string {
 	}
 	walk(root, 0)
 	sort.Strings(out)
-	return out
+	sort.Slice(skipped, func(i, j int) bool { return skipped[i].Dir < skipped[j].Dir })
+	return out, skipped
 }

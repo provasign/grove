@@ -100,6 +100,16 @@ func ResolvedDependencies(root string) []ResolvedDependency {
 // (a go.work above the repository is a developer's workspace, not part of
 // it) and not the versions the index was built with: what a bill of
 // materials for the repository lists. It runs no package manager.
+// SkippedDir is a directory a bill of materials leaves out that holds build
+// files (test fixtures, a dot-directory).
+type SkippedDir = manifest.SkippedDir
+
+// SkippedBuildDirs lists the directories RepositoryDependencies does not
+// read that hold build files.
+func SkippedBuildDirs(root string) []SkippedDir {
+	return manifest.SkippedManifestDirs(filepath.Clean(root))
+}
+
 func RepositoryDependencies(root string) []ResolvedDependency {
 	return manifest.ScanResolvedRepository(filepath.Clean(root))
 }

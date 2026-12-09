@@ -53,7 +53,11 @@ func UnlockedManifests(root string) []Unlocked {
 			scope = ""
 		}
 		if npmDeclares(dir) && !byScope[scope]["npm"] && !npmWorkspaceLocked(root, dir) {
-			add(dir, "package.json", "no package-lock.json, pnpm-lock.yaml or yarn.lock covers it")
+			if _, ok := lockAbove(root, dir, "bun.lockb"); ok {
+				add(dir, "package.json", "only bun.lockb covers it: Bun's binary lockfile is not read (Bun 1.2 and later write bun.lock, which is)")
+			} else {
+				add(dir, "package.json", "no package-lock.json, pnpm-lock.yaml, yarn.lock or bun.lock covers it")
+			}
 		}
 		if data, err := os.ReadFile(filepath.Join(dir, "Cargo.toml")); err == nil &&
 			(cargoDepsTable.Match(data) || cargoDepsDot.Match(data)) {
@@ -91,20 +95,23 @@ func UnlockedManifests(root string) []Unlocked {
 			projects, _ := filepath.Glob(filepath.Join(dir, "*.csproj"))
 			sort.Strings(projects)
 			for _, p := range projects {
+				if _, _, restored := nugetAssetsFor(root, p); restored {
+					continue
+				}
 				if data, err := os.ReadFile(p); err == nil && strings.Contains(string(data), "PackageReference") {
-					add(dir, filepath.Base(p), "no packages.lock.json: the packages its references bring in are not listed")
+					add(dir, filepath.Base(p), "no packages.lock.json and no restore output (obj/project.assets.json): the packages its references bring in are not listed")
 				}
 			}
 		}
-		pyLocked := false
-		for _, l := range []string{"poetry.lock", "uv.lock", "Pipfile.lock"} {
+		pyLocked := len(pylockFiles(dir)) > 0
+		for _, l := range []string{"poetry.lock", "uv.lock", "Pipfile.lock", "pylock.toml"} {
 			if _, ok := lockAbove(root, dir, l); ok {
 				pyLocked = true
 			}
 		}
 		if !pyLocked {
 			if data, err := os.ReadFile(filepath.Join(dir, "pyproject.toml")); err == nil && pyProjectDeps.Match(data) {
-				add(dir, "pyproject.toml", "no poetry.lock, uv.lock or Pipfile.lock")
+				add(dir, "pyproject.toml", "no poetry.lock, uv.lock, Pipfile.lock or pylock.toml")
 			}
 			if data, err := os.ReadFile(filepath.Join(dir, "Pipfile")); err == nil && pipfilePkgs.Match(data) {
 				add(dir, "Pipfile", "no Pipfile.lock")
@@ -136,10 +143,64 @@ func npmDeclares(dir string) bool {
 	return false
 }
 
+// npmWorkspacePackages is the workspace packages dir's package.json
+// declares ("workspaces": [globs] or {"packages": [globs]}): name ->
+// directory relative to dir.
+func npmWorkspacePackages(dir string) map[string]string {
+	data, err := os.ReadFile(filepath.Join(dir, "package.json"))
+	if err != nil {
+		return nil
+	}
+	var pkg struct {
+		Workspaces json.RawMessage `json:"workspaces"`
+	}
+	if json.Unmarshal(data, &pkg) != nil || len(pkg.Workspaces) == 0 {
+		return nil
+	}
+	var globs []string
+	if json.Unmarshal(pkg.Workspaces, &globs) != nil {
+		var obj struct {
+			Packages []string `json:"packages"`
+		}
+		if json.Unmarshal(pkg.Workspaces, &obj) != nil {
+			return nil
+		}
+		globs = obj.Packages
+	}
+	out := map[string]string{}
+	for _, g := range globs {
+		if strings.HasPrefix(g, "!") {
+			continue
+		}
+		matches, _ := filepath.Glob(filepath.Join(dir, filepath.FromSlash(strings.TrimSuffix(g, "/"))))
+		for _, m := range matches {
+			b, err := os.ReadFile(filepath.Join(m, "package.json"))
+			if err != nil {
+				continue
+			}
+			var w struct {
+				Name string `json:"name"`
+			}
+			if json.Unmarshal(b, &w) == nil && w.Name != "" {
+				if rel, err := filepath.Rel(dir, m); err == nil {
+					out[w.Name] = filepath.ToSlash(rel)
+				}
+			}
+		}
+	}
+	return out
+}
+
 // npmWorkspaceLocked: a package-lock.json above dir records dir as one of
-// its workspace packages (its packages are listed under that lock's unit).
+// its workspace packages (its packages are listed under that lock's unit),
+// or dir is a workspace of a project above it with a lockfile and depends
+// only on sibling workspaces: nothing of its own is left to lock (Yarn 1
+// does not list workspaces in yarn.lock).
 func npmWorkspaceLocked(root, dir string) bool {
 	for d := filepath.Dir(dir); strings.HasPrefix(d, root); d = filepath.Dir(d) {
+		if npmOnlySiblings(d, dir) {
+			return true
+		}
 		if data, err := os.ReadFile(filepath.Join(d, "package-lock.json")); err == nil {
 			var lock struct {
 				Packages map[string]json.RawMessage `json:"packages"`
@@ -154,6 +215,56 @@ func npmWorkspaceLocked(root, dir string) bool {
 		}
 	}
 	return false
+}
+
+// npmOnlySiblings: d has a JavaScript lockfile and declares dir as one of
+// its workspaces, and every dependency dir declares is another of them.
+func npmOnlySiblings(d, dir string) bool {
+	locked := false
+	for _, f := range []string{"yarn.lock", "pnpm-lock.yaml", "bun.lock", "package-lock.json"} {
+		if _, err := os.Stat(filepath.Join(d, f)); err == nil {
+			locked = true
+			break
+		}
+	}
+	if !locked {
+		return false
+	}
+	ws := npmWorkspacePackages(d)
+	rel, err := filepath.Rel(d, dir)
+	if err != nil || len(ws) == 0 {
+		return false
+	}
+	member := false
+	for _, r := range ws {
+		if r == filepath.ToSlash(rel) {
+			member = true
+			break
+		}
+	}
+	if !member {
+		return false
+	}
+	data, err := os.ReadFile(filepath.Join(dir, "package.json"))
+	if err != nil {
+		return false
+	}
+	var pkg map[string]json.RawMessage
+	if json.Unmarshal(data, &pkg) != nil {
+		return false
+	}
+	for _, k := range []string{"dependencies", "devDependencies", "optionalDependencies"} {
+		var m map[string]json.RawMessage
+		if json.Unmarshal(pkg[k], &m) != nil {
+			continue
+		}
+		for name := range m {
+			if _, ok := ws[name]; !ok {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func composerRequires(dir string) bool {

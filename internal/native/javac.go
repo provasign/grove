@@ -214,6 +214,9 @@ func javacClasspathContexts(ctx context.Context, j *jdk, root, tmp string) (stri
 		// file, which carries no per-module classpaths.
 		log, runErr := runMavenBuildClasspath(ctx, j, root, offline, "")
 		contexts, printed := parseMavenClasspathLog(log, modules)
+		if runErr != nil && printed {
+			contexts = withSkippedModules(root, log, contexts, modules)
+		}
 		collected := false
 		if anyFailedContext(contexts) {
 			contexts, collected = mavenCollectFailed(ctx, j, root, offline, log, modules, contexts)
@@ -259,6 +262,60 @@ var (
 	pomParentBlock    = regexp.MustCompile(`(?s)<parent>.*?</parent>`)
 	pomModule         = regexp.MustCompile(`<module>\s*([^<]+?)\s*</module>`)
 )
+
+// mavenSkippedLine is a Reactor Summary line of a module Maven skipped:
+// "[INFO] Display Name ..... SKIPPED".
+var mavenSkippedLine = regexp.MustCompile(`^\[INFO\] (.+?) \.{2,}\s*SKIPPED\s*$`)
+
+var pomName = regexp.MustCompile(`(?s)<name>\s*([^<]*?)\s*</name>`)
+
+// withSkippedModules records, after a failed build, each reactor module
+// Maven skipped once an earlier module failed: the Reactor Summary lists it
+// as SKIPPED by its <name>. Recorded as failed, it is collected like one,
+// or stays a named failure; before, it was simply missing. A module the
+// log says nothing of and the summary does not name (one only an inactive
+// profile declares) is left alone.
+func withSkippedModules(root, log string, contexts []JavaClasspathContext, modules map[string]string) []JavaClasspathContext {
+	skipped := map[string]bool{}
+	for _, l := range strings.Split(log, "\n") {
+		if m := mavenSkippedLine.FindStringSubmatch(strings.TrimRight(l, "\r")); m != nil {
+			skipped[strings.TrimSpace(m[1])] = true
+		}
+	}
+	if len(skipped) == 0 {
+		return contexts
+	}
+	seen := map[string]bool{}
+	for _, c := range contexts {
+		seen[c.Dir] = true
+	}
+	var silent []string // artifactIds of modules the log printed nothing for
+	for a, d := range modules {
+		if !seen[d] {
+			silent = append(silent, a)
+		}
+	}
+	sort.Strings(silent)
+	var dirs []string
+	for _, a := range silent {
+		d := modules[a]
+		name := a
+		if b, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(d), "pom.xml")); err == nil {
+			if m := pomName.FindStringSubmatch(pomParentBlock.ReplaceAllString(string(b), "")); m != nil {
+				name = strings.ReplaceAll(m[1], "${project.artifactId}", a)
+			}
+		}
+		// By name; or every silent module, when the summary skipped as
+		// many as there are.
+		if skipped[name] || skipped[a] || len(silent) == len(skipped) {
+			dirs = append(dirs, d)
+		}
+	}
+	for _, d := range dirs {
+		contexts = append(contexts, JavaClasspathContext{Dir: d, Scope: "all", Failed: "skipped: Maven stopped after an earlier module failed"})
+	}
+	return contexts
+}
 
 func anyFailedContext(contexts []JavaClasspathContext) bool {
 	for _, c := range contexts {
@@ -328,8 +385,8 @@ type mavenCollected struct {
 // parseMavenCollectLog reads `mvn -B dependency:collect -DoutputScope=true`:
 // per module, its dependencies as coordinates with scope. modules maps an
 // artifactId to its repo-relative directory; repo is the local repository.
-// A module has an entry when its goal ran (Maven prints the goal's header
-// only once the module's dependencies collected), with no dependencies too.
+// A module has an entry when its goal ran and did not fail, with no
+// dependencies too.
 func parseMavenCollectLog(log, root string, modules map[string]string, repo string) map[string]mavenCollected {
 	lines := strings.Split(log, "\n")
 	reactor := map[string]bool{} // group:artifact of every reactor module
@@ -342,6 +399,17 @@ func parseMavenCollectLog(log, root string, modules map[string]string, repo stri
 	current, ok := "", false
 	for _, l := range lines {
 		line := strings.TrimRight(l, "\r")
+		if m := mavenFailedModule.FindStringSubmatch(line); m != nil {
+			// The goal began (its header printed) and then failed: the
+			// plugin itself could not resolve, say. Nothing was collected.
+			dir, known := modules[m[1]]
+			if !known {
+				dir = m[1]
+			}
+			delete(out, dir)
+			ok = false
+			continue
+		}
 		if m := mavenCollectHeader.FindStringSubmatch(line); m != nil {
 			current, ok = modules[m[1]]
 			if !ok {
@@ -878,8 +946,10 @@ func javacClasspathCachedContexts(ctx context.Context, j *jdk, root, tmp string)
 	// Format 2 adds per-context classpaths, 3 Maven's main and test
 	// contexts with their source roots, 4 Gradle's dependency edges, 5
 	// Maven optional dependencies in the main context, 6 Maven modules
-	// collected when they do not resolve; an older entry is gathered again.
-	const format = 6
+	// collected when they do not resolve, 7 Maven modules skipped after a
+	// failure recorded and collected, 8 a module whose collect goal failed
+	// stays failed; an older entry is gathered again.
+	const format = 8
 	var cached struct {
 		Key, Classpath, Note string
 		Format               int
@@ -887,6 +957,15 @@ func javacClasspathCachedContexts(ctx context.Context, j *jdk, root, tmp string)
 	}
 	if b, err := os.ReadFile(cachePath); err == nil && json.Unmarshal(b, &cached) == nil &&
 		key != "" && cached.Key == key && cached.Format == format && classpathEntriesExist(cached.Classpath) {
+		// The merged list keeps only the entries that existed when it was
+		// made; a module's own list keeps them all. A jar downloaded since
+		// (a later build, another module's resolution) joins it now.
+		if merged, grew := withContextEntries(cached.Classpath, cached.Contexts); grew {
+			cached.Classpath = merged
+			if b, err := json.Marshal(cached); err == nil {
+				_ = os.WriteFile(cachePath, b, 0o644)
+			}
+		}
 		return cached.Classpath, cached.Note, cached.Contexts
 	}
 	cp, note, contexts := javacClasspathContexts(ctx, j, root, tmp)
@@ -954,6 +1033,29 @@ type JavaClasspathUsed struct {
 	// classpath; empty when the build tool did not report them.
 	Contexts []JavaClasspathContext `json:"contexts,omitempty"`
 	At       string                 `json:"at"`
+	// AttributedFiles, CompileErrors: what javac attributed with this
+	// classpath and the errors it tolerated doing so; many errors per file
+	// mean types it could not resolve (missing modules or generated code).
+	AttributedFiles int `json:"attributedFiles,omitempty"`
+	CompileErrors   int `json:"compileErrors,omitempty"`
+}
+
+// recordJavacErrors adds javac's attributed-file and error counts to the
+// classpath record of the pass that just ran.
+func recordJavacErrors(root string, files, errors int) {
+	path := filepath.Join(root, ".grove", JavaClasspathUsedFile)
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	var rec JavaClasspathUsed
+	if json.Unmarshal(b, &rec) != nil {
+		return
+	}
+	rec.AttributedFiles, rec.CompileErrors = files, errors
+	if b, err := json.Marshal(rec); err == nil {
+		_ = os.WriteFile(path, b, 0o644)
+	}
 }
 
 func writeJavaClasspathUsed(root, cp, note, linkedSourcepath string, contexts []JavaClasspathContext) {
@@ -972,6 +1074,33 @@ func writeJavaClasspathUsed(root, cp, note, linkedSourcepath string, contexts []
 		_ = os.MkdirAll(filepath.Join(root, ".grove"), 0o755)
 		_ = os.WriteFile(filepath.Join(root, ".grove", JavaClasspathUsedFile), b, 0o644)
 	}
+}
+
+// withContextEntries adds to the merged classpath cp, in order, the
+// entries of the contexts' own classpaths that exist now and it lacks.
+func withContextEntries(cp string, contexts []JavaClasspathContext) (string, bool) {
+	sep := string(os.PathListSeparator)
+	seen := map[string]bool{}
+	var entries []string
+	for _, e := range strings.Split(cp, sep) {
+		if e != "" && !seen[e] {
+			seen[e] = true
+			entries = append(entries, e)
+		}
+	}
+	grew := false
+	for _, c := range contexts {
+		for _, e := range c.Classpath {
+			if e == "" || seen[e] {
+				continue
+			}
+			seen[e] = true
+			if _, err := os.Stat(e); err == nil {
+				entries, grew = append(entries, e), true
+			}
+		}
+	}
+	return strings.Join(entries, sep), grew
 }
 
 func classpathEntriesExist(cp string) bool {
@@ -1460,6 +1589,7 @@ func javacResolveScoped(ctx context.Context, req Request) ([]core.Edge, []string
 	if len(batches) > 1 {
 		batchNote = " in " + itoa(len(batches)) + " batches (source roots redefining the same classes)"
 	}
+	recordJavacErrors(req.Root, payload.Files, payload.Errors)
 	diags := []string{"javac attributed " + itoa(payload.Files) + " file(s)" + batchNote + " (" + itoa(payload.Errors) + " compile error(s) tolerated); " +
 		itoa(len(payload.Calls)) + " call and " + itoa(len(payload.Members)) + " field reference candidate(s)"}
 	if cpNote != "" {

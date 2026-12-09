@@ -90,8 +90,16 @@ func TestParseMavenCollectLog(t *testing.T) {
 		"[INFO]    other:a:jar:9:test",
 		"[INFO] ------------------------------------------------------------------------",
 		"[ERROR] Failed to execute goal on project c: Could not resolve dependencies",
+		// The goal's header printed, then the plugin failed: d collected nothing.
+		"[INFO] -----------------------------< mini.mm:d >------------------------------",
+		"[INFO] --- dependency:3.11.0:collect (default-cli) @ d ---",
+		"[WARNING] The POM for mini.mm:a:jar:sources:1.0 is missing, no dependency information available",
+		"[ERROR] Failed to execute goal org.apache.maven.plugins:maven-dependency-plugin:3.11.0:collect (default-cli) on project d: Execution default-cli failed",
 	}, "\n")
-	got := parseMavenCollectLog(log, root, map[string]string{"parent": "", "a": "a", "b": "b", "c": "c"}, "/m2")
+	got := parseMavenCollectLog(log, root, map[string]string{"parent": "", "a": "a", "b": "b", "c": "c", "d": "d"}, "/m2")
+	if _, ok := got["d"]; ok {
+		t.Errorf("d's goal failed: %+v", got["d"])
+	}
 	if _, ok := got["c"]; ok {
 		t.Errorf("c's goal did not run: %+v", got["c"])
 	}

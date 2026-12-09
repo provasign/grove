@@ -117,7 +117,11 @@ func (g *graphScan) goGraph(dir, scope string) {
 			// build does not select (a pruned module graph) is not an edge
 			// of this build.
 			if t, ok := selected[r.Mod.Path]; ok {
-				g.add(GraphEdge{Scope: scope, From: s.node, To: t.node, Source: source})
+				kind := ""
+				if r.Indirect {
+					kind = "indirect" // as that module's go.mod marks it
+				}
+				g.add(GraphEdge{Scope: scope, From: s.node, To: t.node, Kind: kind, Source: source})
 			}
 		}
 	}
@@ -314,6 +318,13 @@ func (g *graphScan) composerGraph(dir, scope string) {
 func (g *graphScan) nugetGraph(dir, scope string) {
 	data, err := os.ReadFile(filepath.Join(dir, "packages.lock.json"))
 	if err != nil {
+		projects, _ := filepath.Glob(filepath.Join(dir, "*.csproj"))
+		sort.Strings(projects)
+		for _, p := range projects {
+			if a, source, ok := nugetAssetsFor(g.root, p); ok {
+				g.nugetAssetsGraph(a, scope, source)
+			}
+		}
 		return
 	}
 	source := joinScope(scope, "packages.lock.json")
@@ -405,8 +416,19 @@ func (g *graphScan) pythonGraph(dir, scope string) {
 		g.poetryGraph(dir, scope)
 		return
 	}
-	// Pipfile.lock and requirements.txt record no edges: coverResolved
-	// reports their packages.
+	if _, err := os.Stat(filepath.Join(dir, "Pipfile.lock")); err == nil {
+		return // no edges; a pylock.toml beside it is not what is read
+	}
+	if len(pylockFiles(dir)) > 0 {
+		g.pylockGraph(dir, scope)
+		return
+	}
+	// pip-compile's requirements.txt names, under each pin, what needs it.
+	if g.requirementsViaGraph(dir, scope) {
+		return
+	}
+	// Pipfile.lock and a plain requirements.txt record no edges:
+	// coverResolved reports their packages.
 }
 
 type uvDep struct {

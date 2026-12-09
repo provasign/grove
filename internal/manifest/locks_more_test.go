@@ -137,6 +137,21 @@ func TestResolvedVcpkg(t *testing.T) {
 		"vcpkg boost-asio - declared direct | the version is the one vcpkg's registry had at baseline abc123, at least 1.84.0",
 		"vcpkg protobuf - declared direct dev | the version is the one vcpkg's registry had at baseline abc123",
 	})
+	// A vcpkg checkout at the baseline commit gives the registry's version;
+	// a version>= constraint still leaves it to vcpkg.
+	t.Setenv("VCPKG_ROOT", "")
+	write(t, filepath.Join(root, "vcpkg", ".git", "HEAD"), "ref: refs/heads/master\n")
+	write(t, filepath.Join(root, "vcpkg", ".git", "packed-refs"), "# pack-refs\nabc123 refs/heads/master\n")
+	write(t, filepath.Join(root, "vcpkg", "versions", "baseline.json"), `{"default":{"fmt":{"baseline":"11.0.2","port-version":0},"boost-asio":{"baseline":"1.85.0","port-version":0},"protobuf":{"baseline":"4.25.1","port-version":2}}}`)
+	checkLines(t, "vcpkg at baseline", resolvedLines(ScanResolvedRepository(root)), []string{
+		"vcpkg fmt 10.1.1 locked direct",
+		"vcpkg boost-asio - declared direct | the version is the one vcpkg's registry had at baseline abc123, at least 1.84.0",
+		"vcpkg protobuf 4.25.1#2 locked direct dev | the version vcpkg's registry has at baseline abc123",
+	})
+	write(t, filepath.Join(root, "vcpkg", ".git", "packed-refs"), "def456 refs/heads/master\n")
+	if rs := resolvedLines(ScanResolvedRepository(root)); rs[len(rs)-1] != "vcpkg protobuf - declared direct dev | the version is the one vcpkg's registry had at baseline abc123" {
+		t.Errorf("a checkout at another commit was read: %v", rs)
+	}
 }
 
 // A Package.swift, Podfile or Cartfile that names packages without its

@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -319,6 +320,16 @@ func conanRef(ref string) (name, version, userChannel string, ok bool) {
 	return name, version, userChannel, ok && name != "" && version != ""
 }
 
+// conanRevision is the recipe revision of "name/version#rrev%time".
+func conanRevision(ref string) string {
+	_, rev, ok := strings.Cut(strings.TrimSpace(ref), "#")
+	if !ok {
+		return ""
+	}
+	rev, _, _ = strings.Cut(rev, "%")
+	return rev
+}
+
 var reConanRequire = regexp.MustCompile(`(?:requires\s*\(|requires\s*=|tool_requires\s*\(|build_requires\s*\(|test_requires\s*\()\s*\(?\s*["']([^"']+)["']`)
 
 // conanDeclared reads what a conanfile requires: name -> the reference as
@@ -415,6 +426,9 @@ func resolvedConan(dir, scope string) []Resolved {
 		_, direct := declared[name]
 		r := Resolved{Scope: scope, Ecosystem: "conan", Name: name, Version: version, Evidence: EvidenceLocked,
 			Source: source, Direct: direct, Dev: dev}
+		if rrev := conanRevision(ref); rrev != "" {
+			r.Qualifiers = map[string]string{"rrev": rrev}
+		}
 		if uc != "" {
 			r.Note = "conan user/channel " + uc
 		}
@@ -518,6 +532,7 @@ func resolvedVcpkg(dir, scope string) []Resolved {
 		pinned[o.Name] = o.Version
 	}
 	source := joinScope(scope, "vcpkg.json")
+	atBaseline := vcpkgBaselineVersions(dir, scope, manifest.Baseline)
 	var out []Resolved
 	seen := map[string]bool{}
 	for _, raw := range manifest.Dependencies {
@@ -542,8 +557,16 @@ func resolvedVcpkg(dir, scope string) []Resolved {
 		case pinned[name] != "":
 			// An override is the exact version vcpkg builds.
 			r.Version, r.Evidence = pinned[name], EvidenceLocked
+		case manifest.Baseline != "" && atBaseline[name] != "" && obj.Minimum == "":
+			// The registry at the baseline commit, read from a vcpkg
+			// checkout at that commit: the version vcpkg builds.
+			r.Version, r.Evidence = atBaseline[name], EvidenceLocked
+			r.Qualifiers = map[string]string{"repository_revision": manifest.Baseline}
+			r.Note = "the version vcpkg's registry has at baseline " + manifest.Baseline
 		case manifest.Baseline != "":
 			r.Evidence = EvidenceDeclared
+			// The registry commit fixes the version; the purl names it.
+			r.Qualifiers = map[string]string{"repository_revision": manifest.Baseline}
 			r.Note = "the version is the one vcpkg's registry had at baseline " + manifest.Baseline
 			if obj.Minimum != "" {
 				r.Note += ", at least " + obj.Minimum
@@ -555,6 +578,83 @@ func resolvedVcpkg(dir, scope string) []Resolved {
 		out = append(out, r)
 	}
 	return out
+}
+
+// vcpkgBaselineVersions is each port's version in the vcpkg registry at
+// commit baseline, from a vcpkg checkout at exactly that commit
+// ($VCPKG_ROOT, or a vcpkg directory beside the manifest or at the
+// repository root); nil when there is none.
+func vcpkgBaselineVersions(dir, scope, baseline string) map[string]string {
+	if baseline == "" {
+		return nil
+	}
+	root := dir
+	for range strings.Split(filepath.ToSlash(scope), "/") {
+		if scope != "" {
+			root = filepath.Dir(root)
+		}
+	}
+	for _, vr := range []string{os.Getenv("VCPKG_ROOT"), filepath.Join(dir, "vcpkg"), filepath.Join(root, "vcpkg")} {
+		if vr == "" || gitHead(vr) != baseline {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(vr, "versions", "baseline.json"))
+		if err != nil {
+			continue
+		}
+		var b struct {
+			Default map[string]struct {
+				Baseline    string `json:"baseline"`
+				PortVersion int    `json:"port-version"`
+			} `json:"default"`
+		}
+		if json.Unmarshal(data, &b) != nil {
+			continue
+		}
+		out := map[string]string{}
+		for name, v := range b.Default {
+			out[name] = v.Baseline
+			if v.PortVersion > 0 {
+				out[name] += "#" + strconv.Itoa(v.PortVersion)
+			}
+		}
+		return out
+	}
+	return nil
+}
+
+// gitHead is the commit a checkout's HEAD names, read from its files (a
+// submodule's .git file points at its git directory); "" when unknown.
+func gitHead(dir string) string {
+	gitDir := filepath.Join(dir, ".git")
+	if data, err := os.ReadFile(gitDir); err == nil {
+		if p, ok := strings.CutPrefix(strings.TrimSpace(string(data)), "gitdir: "); ok {
+			if !filepath.IsAbs(p) {
+				p = filepath.Join(dir, p)
+			}
+			gitDir = p
+		}
+	}
+	data, err := os.ReadFile(filepath.Join(gitDir, "HEAD"))
+	if err != nil {
+		return ""
+	}
+	head := strings.TrimSpace(string(data))
+	ref, ok := strings.CutPrefix(head, "ref: ")
+	if !ok {
+		return head
+	}
+	if data, err := os.ReadFile(filepath.Join(gitDir, filepath.FromSlash(ref))); err == nil {
+		return strings.TrimSpace(string(data))
+	}
+	if data, err := os.ReadFile(filepath.Join(gitDir, "packed-refs")); err == nil {
+		for _, l := range strings.Split(string(data), "\n") {
+			if sha, name, ok := strings.Cut(strings.TrimSpace(l), " "); ok && name == ref {
+				return sha
+			}
+		}
+	}
+	return ""
 }
 
 func containsString(list []string, s string) bool {

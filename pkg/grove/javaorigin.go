@@ -78,8 +78,29 @@ func JavaClasspath(root string) (entries []JavaArtifact, used native.JavaClasspa
 	if err != nil || json.Unmarshal(b, &used) != nil {
 		return nil, used, false
 	}
+	seen := map[string]bool{}
 	for _, e := range used.Classpath {
+		seen[e] = true
 		entries = append(entries, javaArtifactOf(e))
+	}
+	// A module's own classpath can name a jar that is not on disk: Maven
+	// collected the module's dependencies (POMs only) after its build
+	// failed. The merged classpath, which javac reads, leaves such a jar
+	// out; the build still declares it.
+	for _, c := range used.Contexts {
+		for _, e := range c.Classpath {
+			if seen[e] || !strings.HasSuffix(e, ".jar") {
+				continue
+			}
+			seen[e] = true
+			if _, err := os.Stat(e); err == nil {
+				continue
+			}
+			if a := javaArtifactOf(e); a.Artifact != "" {
+				a.Note = "declared by the build; the jar is not downloaded"
+				entries = append(entries, a)
+			}
+		}
 	}
 	return entries, used, true
 }

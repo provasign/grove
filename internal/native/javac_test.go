@@ -111,12 +111,33 @@ func TestJavacClasspathCacheFollowsBuildFiles(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(cache), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	b, _ := json.Marshal(map[string]any{"Key": key, "Classpath": jar, "Format": 6})
+	b, _ := json.Marshal(map[string]any{"Key": key, "Classpath": jar, "Format": 8})
 	if err := os.WriteFile(cache, b, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if cp, _ := javacClasspathCached(context.Background(), j, root, t.TempDir()); cp != jar {
 		t.Fatalf("cache hit returned %q, want %q", cp, jar)
+	}
+	// A module's jar that was not on disk when the merged list was made
+	// joins it once it is, and the cache is rewritten.
+	late := filepath.Join(root, "late.jar")
+	b, _ = json.Marshal(map[string]any{"Key": key, "Classpath": jar, "Format": 8,
+		"Contexts": []map[string]any{{"dir": "m", "scope": "main", "classpath": []string{jar, late}}}})
+	if err := os.WriteFile(cache, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if cp, _ := javacClasspathCached(context.Background(), j, root, t.TempDir()); cp != jar {
+		t.Fatalf("a missing jar was added: %q", cp)
+	}
+	if err := os.WriteFile(late, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	want := jar + string(os.PathListSeparator) + late
+	if cp, _ := javacClasspathCached(context.Background(), j, root, t.TempDir()); cp != want {
+		t.Fatalf("after the jar arrived: %q, want %q", cp, want)
+	}
+	if b, _ := os.ReadFile(cache); !strings.Contains(string(b), "late.jar\",") {
+		t.Errorf("the cache was not rewritten: %s", b)
 	}
 	if err := os.WriteFile(pom, []byte("<project><dependencies/></project>"), 0o644); err != nil {
 		t.Fatal(err)
@@ -157,5 +178,60 @@ func TestMavenWithNoDependenciesIsResolved(t *testing.T) {
 	mvn("1")
 	if _, note := javacClasspath(context.Background(), j, root, t.TempDir()); !strings.Contains(note, "not resolvable") {
 		t.Fatalf("failing mvn: note %q", note)
+	}
+}
+
+// After a failed build, a module Maven skipped is recorded as failed (to be
+// collected, or named), matched by its <name> in the Reactor Summary; a
+// module only an inactive profile declares is not.
+func TestMavenSkippedModules(t *testing.T) {
+	root := t.TempDir()
+	for dir, pom := range map[string]string{
+		"api":     "<project><artifactId>jjwt-api</artifactId><name>JJWT :: API</name></project>",
+		"impl":    "<project><parent><artifactId>root</artifactId><name>Root</name></parent><artifactId>jjwt-impl</artifactId><name>JJWT :: Impl</name></project>",
+		"ext":     "<project><artifactId>jjwt-ext</artifactId><name>${project.artifactId}</name></project>",
+		"profile": "<project><artifactId>jjwt-bench</artifactId><name>JJWT :: Bench</name></project>",
+	} {
+		if err := os.MkdirAll(filepath.Join(root, dir), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, dir, "pom.xml"), []byte(pom), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	modules := map[string]string{"jjwt-api": "api", "jjwt-impl": "impl", "jjwt-ext": "ext", "jjwt-bench": "profile"}
+	log := `[INFO] Reactor Summary for JJWT 0.12.6:
+[INFO]
+[INFO] JJWT :: API ........................................ FAILURE [  1.2 s]
+[INFO] JJWT :: Impl ....................................... SKIPPED
+[INFO] jjwt-ext ........................................... SKIPPED
+`
+	contexts := []JavaClasspathContext{{Dir: "api", Scope: "all", Failed: "could not resolve"}}
+	var got []string
+	for _, c := range withSkippedModules(root, log, contexts, modules) {
+		got = append(got, c.Dir+" "+c.Failed)
+	}
+	want := []string{"api could not resolve", "ext skipped: Maven stopped after an earlier module failed",
+		"impl skipped: Maven stopped after an earlier module failed"}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Errorf("got:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+	if n := len(withSkippedModules(root, "[INFO] BUILD FAILURE\n", contexts, modules)); n != 1 {
+		t.Errorf("no summary: %d contexts, want the 1 given", n)
+	}
+}
+
+// javac's error count is added to the classpath record of the pass.
+func TestRecordJavacErrors(t *testing.T) {
+	root := t.TempDir()
+	writeJavaClasspathUsed(root, "/a.jar", "", "", nil)
+	recordJavacErrors(root, 3000, 70000)
+	b, err := os.ReadFile(filepath.Join(root, ".grove", JavaClasspathUsedFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rec JavaClasspathUsed
+	if json.Unmarshal(b, &rec) != nil || rec.AttributedFiles != 3000 || rec.CompileErrors != 70000 || len(rec.Classpath) != 1 {
+		t.Errorf("record: %+v", rec)
 	}
 }

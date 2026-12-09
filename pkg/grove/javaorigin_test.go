@@ -157,3 +157,36 @@ func TestJavaOriginPerContext(t *testing.T) {
 		t.Errorf("failed context = %+v %v", d, ok)
 	}
 }
+
+// A module's classpath can name a jar Maven collected but did not download;
+// it is listed, by its cache path, with a note. One that is on disk and in
+// the merged classpath is listed once.
+func TestJavaClasspathUndownloadedJar(t *testing.T) {
+	root := t.TempDir()
+	m2 := filepath.Join(t.TempDir(), ".m2", "repository")
+	have := filepath.Join(m2, "org", "x", "have", "1.0", "have-1.0.jar")
+	missing := filepath.Join(m2, "org", "bouncycastle", "bcprov-jdk18on", "1.84", "bcprov-jdk18on-1.84.jar")
+	if err := os.MkdirAll(filepath.Dir(have), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(have, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rec := native.JavaClasspathUsed{Classpath: []string{have}, Contexts: []native.JavaClasspathContext{
+		{Dir: "impl", Scope: "test", Classpath: []string{have, missing}},
+	}}
+	b, _ := json.Marshal(rec)
+	if err := os.MkdirAll(filepath.Join(root, ".grove"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, ".grove", native.JavaClasspathUsedFile), b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	entries, _, ok := JavaClasspath(root)
+	if !ok || len(entries) != 2 {
+		t.Fatalf("entries: %+v", entries)
+	}
+	if e := entries[1]; e.Artifact != "bcprov-jdk18on" || e.Version != "1.84" || e.Note == "" {
+		t.Errorf("undownloaded jar: %+v", e)
+	}
+}

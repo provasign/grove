@@ -50,6 +50,9 @@ type Resolved struct {
 	// Current: what the build files say now, when it differs from Version,
 	// the version the index was built against (ResolvedAsIndexed).
 	Current string `json:"current,omitempty"`
+	// Qualifiers: purl qualifiers the lockfile fixes (Conan's recipe
+	// revision rrev, vcpkg's registry baseline repository_revision).
+	Qualifiers map[string]string `json:"qualifiers,omitempty"`
 }
 
 // GoWorkspaceUsedFile records, under .grove, the go.work the last Go pass
@@ -140,6 +143,8 @@ func scanResolved(root string, followWork bool) []Resolved {
 			// package.json below it is its own unit.
 			if pn := resolvedPNPM(root, dir, scope); len(pn) > 0 {
 				out = append(out, pn...)
+			} else if bun := resolvedBun(root, dir, scope); len(bun) > 0 {
+				out = append(out, bun...)
 			} else {
 				out = append(out, resolvedYarn(root, dir, scope)...)
 			}

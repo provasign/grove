@@ -73,6 +73,8 @@ func ScanGraphRepository(root string) ([]GraphEdge, []GraphGap) {
 				if lockDir == dir {
 					g.pnpmGraph(dir, scope)
 				}
+			} else if lockDir, ok := lockAbove(root, dir, "bun.lock"); ok {
+				g.bunGraph(lockDir, dir, scope)
 			} else if lockDir, ok := lockAbove(root, dir, "yarn.lock"); ok {
 				g.yarnGraph(lockDir, dir, scope)
 			}
@@ -643,6 +645,13 @@ func (g *graphScan) yarnGraph(lockDir, dir, scope string) {
 		}
 		y = parseYarnLock(data)
 		y.resolutions = yarnResolutions(lockDir)
+		// Yarn 1 does not write workspaces into yarn.lock: the root
+		// package.json's workspace packages are linked by name.
+		for n, p := range npmWorkspacePackages(lockDir) {
+			if _, ok := y.workspaces[n]; !ok {
+				y.workspaces[n] = p
+			}
+		}
 		y.source = joinScope(lockScope, "yarn.lock")
 		g.yarn[lockDir] = y
 	}
@@ -666,6 +675,8 @@ func (g *graphScan) yarnGraph(lockDir, dir, scope string) {
 			to = unitNode("npm", joinUnit(scope, l))
 		} else if e := y.lookup(n, rng); e != nil {
 			to = y.node(e, lockScope)
+		} else if p, ok := y.workspaces[n]; ok {
+			to = unitNode("npm", joinUnit(lockScope, p)) // a sibling workspace (Yarn 1)
 		} else {
 			missing.add(n + "@" + rng)
 			continue
@@ -692,6 +703,10 @@ func (g *graphScan) yarnGraph(lockDir, dir, scope string) {
 		for n, rng := range e.deps {
 			t := y.lookup(n, rng)
 			if t == nil {
+				if p, ok := y.workspaces[n]; ok {
+					g.add(GraphEdge{Scope: lockScope, From: from, To: unitNode("npm", joinUnit(lockScope, p)), Source: y.source})
+					continue
+				}
 				if !e.optional[n] {
 					missing.add(e.name + " -> " + n + "@" + rng)
 				}

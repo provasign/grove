@@ -604,7 +604,8 @@ func resolvedComposer(dir, scope string) []Resolved {
 	return out
 }
 
-// resolvedPython reads, in order, poetry.lock, uv.lock, Pipfile.lock; with
+// resolvedPython reads, in order, poetry.lock, uv.lock, Pipfile.lock,
+// pylock.toml; with
 // none of them, requirements.txt pins ("name==1.2", declared, not locked).
 // An installed virtual environment in dir (.venv, venv) adds the import
 // names each distribution provides, and its own versions (observed) for
@@ -654,6 +655,11 @@ func resolvedPython(dir, scope string, asIndexed bool) []Resolved {
 				}
 			}
 		}
+	}
+	// pylock.toml after Pipfile.lock: pipenv writes both, and keeps the
+	// Pipfile.lock current; an older pylock.toml beside it is stale.
+	if len(out) == 0 {
+		out = append(out, resolvedPylock(dir, scope, direct)...)
 	}
 	if len(out) == 0 {
 		if data, err := os.ReadFile(filepath.Join(dir, "requirements.txt")); err == nil {
@@ -848,6 +854,7 @@ func PythonDistFor(deps []Resolved, scope, module string) (Resolved, bool) {
 
 // resolvedNuGet reads, for the C# projects in dir, packages.lock.json
 // (locked; every target framework, transitive included), else each
+// project's last restore (obj/project.assets.json, the same), else each
 // *.csproj's PackageReference items (declared), with versions from a
 // Directory.Packages.props above when the project uses central versions.
 func resolvedNuGet(root, dir, scope string) []Resolved {
@@ -924,6 +931,10 @@ func resolvedNuGetVersions(root, dir, scope string) []Resolved {
 		}
 	}
 	for _, proj := range projects {
+		if a, source, ok := nugetAssetsFor(root, proj); ok {
+			out = append(out, resolvedNuGetAssets(a, scope, source, seen)...)
+			continue
+		}
 		data, err := os.ReadFile(proj)
 		if err != nil {
 			continue
