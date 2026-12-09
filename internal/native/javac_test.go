@@ -3,6 +3,8 @@ package native
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -111,7 +113,7 @@ func TestJavacClasspathCacheFollowsBuildFiles(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(cache), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	b, _ := json.Marshal(map[string]any{"Key": key, "Classpath": jar, "Format": 8})
+	b, _ := json.Marshal(map[string]any{"Key": key, "Classpath": jar, "Format": 9})
 	if err := os.WriteFile(cache, b, 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -121,7 +123,7 @@ func TestJavacClasspathCacheFollowsBuildFiles(t *testing.T) {
 	// A module's jar that was not on disk when the merged list was made
 	// joins it once it is, and the cache is rewritten.
 	late := filepath.Join(root, "late.jar")
-	b, _ = json.Marshal(map[string]any{"Key": key, "Classpath": jar, "Format": 8,
+	b, _ = json.Marshal(map[string]any{"Key": key, "Classpath": jar, "Format": 9,
 		"Contexts": []map[string]any{{"dir": "m", "scope": "main", "classpath": []string{jar, late}}}})
 	if err := os.WriteFile(cache, b, 0o644); err != nil {
 		t.Fatal(err)
@@ -233,5 +235,34 @@ func TestRecordJavacErrors(t *testing.T) {
 	var rec JavaClasspathUsed
 	if json.Unmarshal(b, &rec) != nil || rec.AttributedFiles != 3000 || rec.CompileErrors != 70000 || len(rec.Classpath) != 1 {
 		t.Errorf("record: %+v", rec)
+	}
+}
+
+// Each Gradle project's output file is read in project-path order, whole,
+// whatever order the projects ran in.
+func TestReadGradleOut(t *testing.T) {
+	out := filepath.Join(t.TempDir(), "gradle-cp.txt")
+	if _, err := readGradleOut(out); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("no files: %v", err)
+	}
+	for name, text := range map[string]string{"~b": "#grove-context\t/r/b\tcompileClasspath\n/b.jar", "~": "#grove-context\t/r\tcompileClasspath\n/root.jar\n", "~a": "#grove-context\t/r/a\tcompileClasspath\n/a.jar\n"} {
+		if err := os.WriteFile(out+name, []byte(text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	b, err := readGradleOut(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, c := range parseGradleClasspath(string(b), "/r") {
+		got = append(got, c.Dir+"="+strings.Join(c.Classpath, ","))
+	}
+	if strings.Join(got, " ") != "=/root.jar a=/a.jar b=/b.jar" {
+		t.Errorf("contexts: %v", got)
+	}
+	removeGradleOut(out)
+	if len(gradleOutFiles(out)) != 0 {
+		t.Error("files left after remove")
 	}
 }

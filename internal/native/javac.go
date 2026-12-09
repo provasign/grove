@@ -662,7 +662,10 @@ func mavenModuleDirs(root string) map[string]string {
 }
 
 // gradleInitScript adds a task to every project that writes its resolved
-// test and main classpaths, one entry per line.
+// test and main classpaths, one entry per line, to a file of its own
+// (grove.cp.out + "~" + its path, ":" as "~"): a build that runs projects
+// in parallel (org.gradle.parallel) would otherwise interleave their lines
+// in one file, and entries would land under another project's marker.
 // Before each configuration's entries it writes a marker line naming the
 // project directory and the configuration; a configuration that fails to
 // resolve gets a failure marker with the reason.
@@ -671,7 +674,7 @@ const gradleInitScript = `allprojects {
         def configs = ["testCompileClasspath", "testRuntimeClasspath", "compileClasspath", "runtimeClasspath"]
             .collect { project.configurations.findByName(it) }
             .findAll { it != null && it.canBeResolved }
-        def out = new File(System.getProperty("grove.cp.out"))
+        def out = new File(System.getProperty("grove.cp.out") + project.path.replace(":", "~"))
         def dir = project.projectDir.absolutePath
         def projectDirs = [:]
         project.rootProject.allprojects.each { projectDirs[it.path] = it.projectDir.absolutePath }
@@ -890,16 +893,51 @@ func gradleClasspath(ctx context.Context, j *jdk, root, tmp string) (string, str
 	}
 	for _, jj := range jdks {
 		if cp, note, ok := gradleClasspathWith(ctx, jj, runner, root, script, out); ok {
-			b, _ := os.ReadFile(out)
+			b, _ := readGradleOut(out)
 			return cp, note, parseGradleClasspath(string(b), root)
 		}
 	}
 	return "", "Gradle classpath not resolvable; external types unresolved", nil
 }
 
+// gradleOutFiles: the init script's per-project files, sorted by project
+// path, so the merged classpath has the same order on every run.
+func gradleOutFiles(out string) []string {
+	files, _ := filepath.Glob(out + "~*")
+	sort.Strings(files)
+	return files
+}
+
+func removeGradleOut(out string) {
+	for _, f := range gradleOutFiles(out) {
+		_ = os.Remove(f)
+	}
+}
+
+// readGradleOut joins the per-project files; fs.ErrNotExist when there are
+// none (the init script creates a project's file on its first entry).
+func readGradleOut(out string) ([]byte, error) {
+	files := gradleOutFiles(out)
+	if len(files) == 0 {
+		return nil, fs.ErrNotExist
+	}
+	var b []byte
+	for _, f := range files {
+		d, err := os.ReadFile(f)
+		if err != nil {
+			return nil, err
+		}
+		if len(d) > 0 && d[len(d)-1] != '\n' {
+			d = append(d, '\n')
+		}
+		b = append(b, d...)
+	}
+	return b, nil
+}
+
 func gradleClasspathWith(ctx context.Context, j *jdk, runner, root, script, out string) (string, string, bool) {
 	for _, offline := range []bool{true, false} {
-		_ = os.Remove(out)
+		removeGradleOut(out)
 		args := []string{"-q", "--continue", "--no-configuration-cache", "-I", script, "-Dgrove.cp.out=" + out, "groveClasspath"}
 		if offline {
 			args = append([]string{"--offline"}, args...)
@@ -908,7 +946,7 @@ func gradleClasspathWith(ctx context.Context, j *jdk, runner, root, script, out 
 		cmd.Dir = root
 		cmd.Env = j.env()
 		runErr := cmd.Run()
-		b, err := os.ReadFile(out)
+		b, err := readGradleOut(out)
 		if err != nil {
 			if runErr == nil && errors.Is(err, fs.ErrNotExist) {
 				// The task ran and wrote no entry (the init script creates
@@ -948,8 +986,9 @@ func javacClasspathCachedContexts(ctx context.Context, j *jdk, root, tmp string)
 	// Maven optional dependencies in the main context, 6 Maven modules
 	// collected when they do not resolve, 7 Maven modules skipped after a
 	// failure recorded and collected, 8 a module whose collect goal failed
-	// stays failed; an older entry is gathered again.
-	const format = 8
+	// stays failed, 9 Gradle projects' entries no longer interleaved (one
+	// output file per project); an older entry is gathered again.
+	const format = 9
 	var cached struct {
 		Key, Classpath, Note string
 		Format               int
