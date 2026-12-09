@@ -2,7 +2,13 @@
 
 ## Unreleased
 
+## v0.67.0 - 2026-12-09
+
 **Fixes**
+- **A parallel Gradle build records every project's classpath.** The init script appended each project's classpath to one file; with `org.gradle.parallel=true` the projects' writes interleaved and some were lost, so the recorded classpaths changed from run to run (jadx). Each project now writes its own file. The classpath cache format is 9: a cached classpath is read again once.
+- **Maven modules that did not build are reported, not dropped.** A module the Reactor Summary lists as SKIPPED is recorded as failed and collected; a `dependency:collect` goal that fails after printing its header no longer counts as collected; jars a module's classpath names but that were never downloaded are listed from the classpath with a note. A cached classpath adds module entries the merged list lacks. The cache format is 8.
+- **Go requirement edges keep `go.mod`'s `// indirect` mark** for the repository's own modules, so an indirect requirement is not reported direct.
+- **A Yarn 1 workspace that depends only on its sibling workspaces is not unlocked**, and sibling workspaces are edges of the dependency graph. `.github` is read; other skipped directories that hold build files are listed (`SkippedDir`).
 - **ResolverVersion bumped (v65).** Go references outside function bodies, Java JDK field references, the CommonJS binding change, capability constant arguments and their origins, Python cryptography names read, the Gradle dependency edges and the Maven optional-dependency fix change what an index records for unchanged source; an index written before is rebuilt once. (v61 to v64 were never released: from v0.66.0 an index is rebuilt once either way.)
 - **A Gradle `includeBuild` that names its own directory, or two builds that include each other, no longer crashes the manifest scan.** The scan followed an included build without remembering where it had been and recursed until the stack overflowed. Each build is now read once.
 - **A Maven module whose dependencies do not all resolve still gets a classpath.** When `dependency:list` fails for a module (a sibling module not installed in the local repository), the module's versions are read from `dependency:collect`, which needs the POMs and not the jars. Before, the module had no classpath and its packages were missing. The classpath cache format is 6: a cached classpath is read again once.
@@ -18,6 +24,10 @@
 - **A `requirements.txt` with `-e .` no longer crashes the manifest scan.** Naming the project's own directory, or two projects installing each other with `-e`, recursed until the stack overflowed (since v0.64.0). The name of a `-e` project is now read from its `pyproject.toml` alone.
 - **Java: third-party `javax.*` and `com.sun.*` packages are recorded as external references.** Every `javax.`, `com.sun.`, `sun.`, `jdk.`, `org.w3c.dom` and `org.xml.sax` package was treated as the JDK's, so calls into `javax.inject`, `javax.servlet`, `javax.persistence` or `com.sun.jersey` jars were dropped and a linked repository never found those consumers. The javac resolver now reports whether the declaring type is in a named module (the JDK image); classpath jars and linked sources are in the unnamed module. Only `java.*` is still dropped by name.
 - **An existing index rebuilds once** on first open (resolver version change).
+
+**Additions**
+- **New lockfile readers**: `bun.lock`; PEP 751 `pylock.toml` (read after `Pipfile.lock`, which wins when both exist); pip-compile `# via` comments as edges; NuGet's restore output (`obj/project.assets.json`) for a project without `packages.lock.json`, with its edges, so such a project is no longer unlocked. vcpkg baseline versions from a local vcpkg checkout; Conan `rrev` and vcpkg `repository_revision` qualifiers.
+- **`JavaClasspathUsed` keeps javac's file and error counts** (`AttributedFiles`, `CompileErrors`), so a reader can say when many compile errors left code untyped.
 
 **Additions** (for dependency inventories; nothing an index answers changes)
 - **Capability calls record where a non-constant argument comes from.** Beside each compile-time constant, an argument's recorded value can be an origin (`ArgOrigin`, read with `ParseArgOrigin`): a parameter of the calling function, another reference in the same file (the call or name that made the value), or a byte array of a known length; a local assigned in several places records each (`ArgAlternatives`). A method call records the reference that made its receiver (`ExternalRef.RecvLine`, `RecvCol`). Recorded by the Go, Java (javac) and TypeScript passes, and for `golang.org/x/crypto` calls. **`Reader.FileSymbols`** and **`Reader.CallSitesInto`** let a reader follow a parameter to its callers.
