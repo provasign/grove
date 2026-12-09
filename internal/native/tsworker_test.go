@@ -187,7 +187,7 @@ func TestTSWorkerMemoryCapAndIdle(t *testing.T) {
 	if slices.Contains(second.Diagnostics, "resident worker") {
 		t.Fatalf("root over the cap still used the worker: %v", second.Diagnostics)
 	}
-	w := tsWorkerFor(root, root)
+	w := tsWorkerFor(root, root, "")
 	w.mu.Lock()
 	w.armIdleLocked() // no process: must not arm
 	armed := w.idle != nil

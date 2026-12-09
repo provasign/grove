@@ -169,6 +169,9 @@ type Result struct {
 	// files to analyze, and did not complete it: unavailable, failed, timed
 	// out, or produced no edges. The indexer schedules their retry.
 	Incomplete map[string]Incomplete
+	// Unavailable names the analyzers that could not run this run (their
+	// compiler or runtime missing), whatever their pass was due.
+	Unavailable []string
 }
 
 // Incomplete describes why an analyzer's full pass did not complete.
@@ -272,6 +275,7 @@ func AnalyzeChangedFiles(ctx context.Context, root string, symbols []core.Symbol
 			combined.Diagnostics = append(combined.Diagnostics,
 				analyzer.Name()+": skipped: "+avail.Reason+" (previous native edges carried forward)")
 			combined.SkippedLanguages = append(combined.SkippedLanguages, analyzer.Languages()...)
+			combined.Unavailable = append(combined.Unavailable, analyzer.Name())
 			if full {
 				combined.incomplete(analyzer.Name(), Incomplete{Unavailable: true, Reason: avail.Reason})
 			}

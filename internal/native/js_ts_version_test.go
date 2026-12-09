@@ -38,12 +38,23 @@ func TestJSTSAvailableByTypeScriptMajor(t *testing.T) {
 		t.Skip("node not installed")
 	}
 	t.Setenv("GROVE_UNTRUSTED", "")
+	t.Setenv("GROVE_TYPESCRIPT", filepath.Join(t.TempDir(), "none")) // no external compiler
 	if a := (jsTSAnalyzer{}).Available(context.Background(), fakeTypeScript(t, "5.9.3")); !a.Available {
 		t.Fatalf("typescript 5: %+v", a)
 	}
 	a := (jsTSAnalyzer{}).Available(context.Background(), fakeTypeScript(t, "7.0.2"))
 	if a.Available || !strings.Contains(a.Reason, "typescript 7.0.2 is the native (Go) compiler") || !strings.Contains(a.Reason, "typescript@5") {
 		t.Fatalf("typescript 7: %+v", a)
+	}
+	// A typescript 5 outside the repository serves a project whose own is
+	// version 7, and one that has none.
+	ext := filepath.Join(fakeTypeScript(t, "5.4.0"), "node_modules", "typescript")
+	t.Setenv("GROVE_TYPESCRIPT", ext)
+	if a := (jsTSAnalyzer{}).Available(context.Background(), fakeTypeScript(t, "7.0.2")); !a.Available {
+		t.Fatalf("typescript 7 with an external typescript 5: %+v", a)
+	}
+	if module, ok, _ := tsModuleFor(fakeTypeScript(t, "7.0.2")); !ok || module != ext {
+		t.Fatalf("module %q ok %v, want %q", module, ok, ext)
 	}
 }
 

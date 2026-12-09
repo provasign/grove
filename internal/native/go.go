@@ -203,6 +203,17 @@ func (goAnalyzer) Analyze(ctx context.Context, req Request) Result {
 				}
 			}
 		}
+		if e := goExperimentNeeded(stderr.String()); err != nil && e != "" && goExperiment(req.Root) == "" {
+			// The repository builds only with a Go experiment on.
+			setGoExperiment(req.Root, e)
+			retry := goCommand(ctx, req.Root, args...)
+			stderr.Reset()
+			retry.Stderr = &stderr
+			out, err = retry.Output()
+			if err != nil {
+				setGoExperiment(req.Root, "")
+			}
+		}
 		if err != nil {
 			diagnostic := "go list failed: " + err.Error()
 			if detail := strings.TrimSpace(stderr.String()); detail != "" {
@@ -295,6 +306,9 @@ func (goAnalyzer) Analyze(ctx context.Context, req Request) Result {
 		"resolved "+itoa(countEdgesOfType(typeUseEdges, core.EdgeUsesType))+" native lexical type-use edge(s)")
 	if note := goToolchainNote(req.Root); note != "" {
 		head = append(head, note)
+	}
+	if e := goExperiment(req.Root); e != "" {
+		head = append(head, "built with GOEXPERIMENT="+e+": the repository imports packages the toolchain ships behind it")
 	}
 	if n, first := goListLoadErrors(pkgs); n > 0 {
 		head = append(head, "go list: "+itoa(n)+" package(s) did not fully load ("+clip(first, 200)+"); they are type-checked partially")
@@ -424,7 +438,7 @@ func goAnalyzerEnv(root string) []string {
 	if ws, ok := goWorkspaceFor(root); ok {
 		gowork = "GOWORK=" + ws.file
 	}
-	env := scrubbedEnv("GOTOOLCHAIN=local", "GOFLAGS="+goModFlag(root), gowork)
+	env := withGoExperiment(scrubbedEnv("GOTOOLCHAIN=local", "GOFLAGS="+goModFlag(root), gowork), goExperiment(root))
 	if untrustedMode(root) {
 		// Cut network module fetches so a hostile go.mod cannot drive egress to
 		// attacker-named modules. In trusted mode the operator's GOPROXY (from
@@ -857,7 +871,20 @@ func goSemanticPackageEdges(root, pkgPath, dir string, files []string, symbolIdx
 		key, ok := goExternalRefKey(dir, fn, pkgDirsByImport, pkg)
 		return ok && strings.HasPrefix(key, goCryptoModule)
 	}
+	// The package's functions, for a value one of them returns
+	// (goArgFlow.returned).
+	funcDecls := map[*types.Func]*ast.FuncDecl{}
+	for _, file := range parsed {
+		for _, d := range file.Decls {
+			if fd, ok := d.(*ast.FuncDecl); ok && fd.Body != nil {
+				if obj, ok := info.Defs[fd.Name].(*types.Func); ok {
+					funcDecls[obj] = fd
+				}
+			}
+		}
+	}
 	outside := newGoArgFlow(nil, info, lines, cryptoFunc)
+	outside.decls, outside.fset = funcDecls, fset
 	refsOutsideBodies := func(ownerID string, parts []ast.Node) {
 		// The arguments of each call, by its called name's position.
 		callArgs := map[token.Pos][]ast.Expr{}
@@ -978,6 +1005,7 @@ func goSemanticPackageEdges(root, pkgPath, dir string, files []string, symbolIdx
 			}
 			refsOutsideBodies(caller.ID, header)
 			argFlow := newGoArgFlow(fn, info, lines, cryptoFunc)
+			argFlow.decls, argFlow.fset = funcDecls, fset
 			ast.Inspect(fn.Body, func(inner ast.Node) bool {
 				switch n := inner.(type) {
 				case *ast.CallExpr:
@@ -1005,11 +1033,11 @@ func goSemanticPackageEdges(root, pkgPath, dir string, files []string, symbolIdx
 					if key, ok := goExternalRefKey(dir, goCalledFunc(n.Fun, info), pkgDirsByImport, pkg); ok {
 						extRefs.add(caller.ID, key, line, col)
 						if strings.HasPrefix(key, goCryptoModule) {
-							capArgs.add(caller.ID, core.CapabilityArgKey(key, argFlow.args(n.Args)), line, col)
+							capArgs.add(caller.ID, core.CapabilityArgKey(key, argFlow.callArgs(n)), line, col)
 						}
 					} else if key, ok := goCapabilityRefKey(goCalledFunc(n.Fun, info)); ok {
 						capRefs.add(caller.ID, key, line, col)
-						capArgs.add(caller.ID, core.CapabilityArgKey(key, argFlow.args(n.Args)), line, col)
+						capArgs.add(caller.ID, core.CapabilityArgKey(key, argFlow.callArgs(n)), line, col)
 					}
 					for _, key := range flow.callKeys(n.Fun, info, dir, pkgDirsByImport, pkg) {
 						fieldCalls.add(caller.ID, key, line, col)

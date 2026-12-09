@@ -1206,11 +1206,38 @@ func (s *Store) SymbolKeysForFile(ctx context.Context, filePath string) ([]core.
 const (
 	sqlDeleteNativeFromFile   = `DELETE FROM edges3 WHERE from_id IN (SELECT id FROM edge_nodes WHERE name >= ? AND name < ?) AND +source = 'native'`
 	sqlDeleteNativeFromFileID = `DELETE FROM edges3 WHERE from_id = (SELECT id FROM edge_nodes WHERE name = ?) AND +source = 'native'`
-	sqlNativeEdgesInto        = `SELECT f.name, t.name, e.edge_type, e.confidence, e.source, COALESCE(e.reason, ''), COALESCE(e.lines, '')
+	sqlNativeEdgesFrom        = `SELECT f.name, t.name, e.edge_type, e.confidence, e.source, COALESCE(e.reason, ''), COALESCE(e.lines, '')
+		FROM edge_nodes f JOIN edges3 e ON e.from_id = f.id JOIN edge_nodes t ON t.id = e.to_id
+		WHERE ((f.name >= ? AND f.name < ?) OR f.name = ?) AND +e.source = 'native'`
+	sqlNativeEdgesInto = `SELECT f.name, t.name, e.edge_type, e.confidence, e.source, COALESCE(e.reason, ''), COALESCE(e.lines, '')
 		FROM edge_nodes t JOIN edges3 e ON e.to_id = t.id JOIN edge_nodes f ON f.id = e.from_id
 		WHERE t.name >= ? AND t.name < ? AND +e.source = 'native'
 		  AND NOT (f.name >= ? AND f.name < ?)`
 )
+
+// NativeEdgesFrom returns the stored compiler (native) edges leaving one
+// file: from its symbols, or from the file itself. Replacing the file
+// deletes them; a forced re-index of an unchanged file reads them first so
+// they can be carried when its analyzer does not run.
+func (s *Store) NativeEdgesFrom(ctx context.Context, filePath string) ([]core.Edge, error) {
+	lo, hi := filePath+"::", filePath+":;"
+	rows, err := s.db.QueryContext(ctx, sqlNativeEdgesFrom, lo, hi, "file:"+filePath)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []core.Edge
+	for rows.Next() {
+		var e core.Edge
+		var typ, source, reason string
+		if err := rows.Scan(&e.From, &e.To, &typ, &e.Confidence, &source, &reason, &e.Lines); err != nil {
+			return nil, err
+		}
+		e.Type, e.Source, e.Reason = core.EdgeType(typ), core.EvidenceSource(source), core.EdgeReason(reason)
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
 
 // NativeEdgesInto returns the stored compiler (native) edges pointing into
 // one file from other files. Replacing the file deletes them; the indexer

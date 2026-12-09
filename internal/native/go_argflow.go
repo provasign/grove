@@ -29,6 +29,18 @@ type goArgFlow struct {
 	// x += y, x++, a range variable) or its address taken: its value at a
 	// use is not known.
 	opaque map[types.Object]bool
+	// results: a local given one result of a call of several results
+	// (keyLen, h := params(alg)): the call and the result's index.
+	results map[types.Object]goResult
+	// decls, fset: the package's functions, for a value a function of the
+	// same file returns.
+	decls map[*types.Func]*ast.FuncDecl
+	fset  *token.FileSet
+}
+
+type goResult struct {
+	call *ast.CallExpr
+	i    int
 }
 
 // goCryptoModule is the module whose calls are recorded with their
@@ -40,7 +52,7 @@ const goCryptoModule = "go:golang.org/x/crypto/"
 // initializer), where only an argument's own expression is read.
 func newGoArgFlow(fn *ast.FuncDecl, info *types.Info, lines func(token.Pos) (int, int), crypto func(*types.Func) bool) *goArgFlow {
 	f := &goArgFlow{info: info, lines: lines, crypto: crypto, params: map[types.Object]int{},
-		vals: map[types.Object][]ast.Expr{}, opaque: map[types.Object]bool{}}
+		vals: map[types.Object][]ast.Expr{}, opaque: map[types.Object]bool{}, results: map[types.Object]goResult{}}
 	if fn == nil || fn.Body == nil {
 		return f
 	}
@@ -86,8 +98,22 @@ func newGoArgFlow(fn *ast.FuncDecl, info *types.Info, lines func(token.Pos) (int
 				if x.Tok == token.DEFINE || x.Tok == token.ASSIGN {
 					if len(x.Rhs) == len(x.Lhs) {
 						value = x.Rhs[i]
-					} else if _, call := x.Rhs[0].(*ast.CallExpr); call && i == 0 && len(x.Rhs) == 1 {
-						value = x.Rhs[0] // block, err := aes.NewCipher(key): the first result
+					} else if call, ok := x.Rhs[0].(*ast.CallExpr); ok && len(x.Rhs) == 1 {
+						if i == 0 {
+							value = x.Rhs[0] // block, err := aes.NewCipher(key): the first result
+						} else if obj := object(id); obj != nil && id.Name != "_" {
+							// keyLen, h := params(alg): h is the second result.
+							if _, seen := f.results[obj]; seen || len(f.vals[obj]) > 0 {
+								f.opaque[obj] = true
+							}
+							f.results[obj] = goResult{call, i}
+							continue
+						}
+					}
+				}
+				if obj := object(id); obj != nil {
+					if _, ok := f.results[obj]; ok {
+						f.opaque[obj] = true // assigned again
 					}
 				}
 				assign(id, value)
@@ -127,6 +153,29 @@ func (f *goArgFlow) args(args []ast.Expr) []string {
 	out := make([]string, len(args))
 	for i, a := range args {
 		out[i] = f.value(a, 0)
+	}
+	return out
+}
+
+// callArgs is a call's arguments and, for a method called on a value a
+// recorded cryptography call made (key := ecdsa.GenerateKey(...);
+// key.Public()), that call's position as core.ArgReceiver, as the Java
+// resolver records it.
+func (f *goArgFlow) callArgs(call *ast.CallExpr) []string {
+	out := f.args(call.Args)
+	sel, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok {
+		return out
+	}
+	if s, ok := f.info.Selections[sel]; !ok || s.Kind() != types.MethodVal {
+		return out
+	}
+	v := f.value(sel.X, 0)
+	if strings.Contains(v, core.ArgAlternatives) {
+		return out
+	}
+	if kind, line, col, ok := core.ParseArgOrigin(v); ok && kind == 's' {
+		out = append(out, core.ArgReceiver(line, col))
 	}
 	return out
 }
@@ -174,6 +223,12 @@ func (f *goArgFlow) value(e ast.Expr, depth int) string {
 		if f.opaque[obj] {
 			break
 		}
+		if r, ok := f.results[obj]; ok {
+			if r.call.End() <= x.Pos() {
+				return f.returned(r.call, r.i, depth+1)
+			}
+			break
+		}
 		vals := f.vals[obj]
 		if i, ok := f.params[obj]; ok {
 			if len(vals) == 0 {
@@ -212,7 +267,7 @@ func (f *goArgFlow) value(e ast.Expr, depth int) string {
 			if f.cryptoValue(fn) {
 				return f.site(goCalledName(x.Fun))
 			}
-			return ""
+			return f.returned(x, 0, depth+1)
 		}
 		// make([]byte, n)
 		if id, ok := x.Fun.(*ast.Ident); ok && id.Name == "make" && len(x.Args) >= 2 {
@@ -250,6 +305,53 @@ func (f *goArgFlow) value(e ast.Expr, depth int) string {
 		return core.ArgBytes(n)
 	}
 	return ""
+}
+
+// returned is the value result i of a call of a function in the same file
+// has: each of its return statements' value (a cryptography call or
+// value, a constant), joined as alternatives when they differ
+// (return 16, sha256.New / return 32, sha512.New). Not known when one is
+// not known or names the function's own parameter.
+func (f *goArgFlow) returned(call *ast.CallExpr, i, depth int) string {
+	if f.decls == nil || f.fset == nil || depth > 8 {
+		return ""
+	}
+	callee := goCalledFunc(call.Fun, f.info)
+	decl := f.decls[callee]
+	if decl == nil || f.fset.File(decl.Pos()) != f.fset.File(call.Pos()) {
+		return ""
+	}
+	inner := newGoArgFlow(decl, f.info, f.lines, f.crypto)
+	inner.decls, inner.fset = f.decls, f.fset
+	var alts []string
+	ok := true
+	ast.Inspect(decl.Body, func(n ast.Node) bool {
+		if !ok {
+			return false
+		}
+		switch r := n.(type) {
+		case *ast.FuncLit:
+			return false
+		case *ast.ReturnStmt:
+			if i >= len(r.Results) {
+				ok = false
+				return false
+			}
+			v := inner.value(r.Results[i], depth)
+			if kind, _, _, isOrigin := core.ParseArgOrigin(v); v == "" || strings.Contains(v, core.ArgAlternatives) || (isOrigin && kind != 's' && kind != 'n') {
+				ok = false
+				return false
+			}
+			if !slices.Contains(alts, v) {
+				alts = append(alts, v)
+			}
+		}
+		return true
+	})
+	if !ok || len(alts) == 0 || len(alts) > 4 {
+		return ""
+	}
+	return strings.Join(alts, core.ArgAlternatives)
 }
 
 func goConstInt(info *types.Info, e ast.Expr) (int, bool) {

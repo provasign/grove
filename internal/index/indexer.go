@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -659,6 +660,12 @@ func (i *Indexer) indexWithOptions(ctx context.Context, root string, opts Option
 	var replacedSymbols []core.SymbolRecord // pre-edit symbols of changed files
 	fileSetChanged := false                 // this run adds or removes files
 	var incomingNative []core.Edge          // stored compiler edges into them, deleted on replace
+	// unchangedNative: the stored compiler edges leaving files a forced run
+	// re-extracts with their content unchanged. Replacing the file deletes
+	// them; they are still true, and are carried when the file's analyzer
+	// does not run (a compiler missing on this machine).
+	var unchangedNative []core.Edge
+	contentChanged := map[string]bool{} // languages with a file whose content changed
 	for idx, task := range tasks {
 		if err := ctx.Err(); err != nil {
 			return nil, result, err
@@ -686,6 +693,13 @@ func (i *Indexer) indexWithOptions(ctx context.Context, root string, opts Option
 			if in, err := i.store.NativeEdgesInto(ctx, task.relPath); err == nil {
 				incomingNative = append(incomingNative, in...)
 			}
+		}
+		if meta, stored := fileMeta[task.relPath]; stored && meta.BlobSHA == task.blobSHA {
+			if out, err := i.store.NativeEdgesFrom(ctx, task.relPath); err == nil {
+				unchangedNative = append(unchangedNative, out...)
+			}
+		} else {
+			contentChanged[language] = true
 		}
 		if err := i.store.UpsertFile(ctx, task.relPath, task.blobSHA, language, task.size, task.mtime, outcomes[idx].symbols); err != nil {
 			return nil, result, err
@@ -885,6 +899,13 @@ func (i *Indexer) indexWithOptions(ctx context.Context, root string, opts Option
 			_ = i.store.SetMeta(ctx, core.MetaNativeComplete, string(raw))
 		}
 	}
+	// An analyzer that did not run while files in its languages changed:
+	// its stored facts no longer cover them, so its pass is not complete.
+	if stale := staleCompleted(completed, nativeResult.Unavailable, contentChanged); len(stale) > 0 {
+		if err := i.invalidateNativeComplete(ctx, stale); err != nil {
+			return nil, result, err
+		}
+	}
 	result.Native = append(result.Native, firstIndexWording(storedExtractor == "", nativeResult.Diagnostics)...)
 	if err := i.recordNativeAttempts(ctx, retryState, nativeResult); err != nil {
 		return nil, result, err
@@ -944,6 +965,7 @@ func (i *Indexer) indexWithOptions(ctx context.Context, root string, opts Option
 		// pointing into it from unchanged files. Restore those and follow
 		// each declaration that still exists to its new ID.
 		stored = append(stored, incomingNative...)
+		stored = append(stored, unchangedNative...)
 		remapEdgeEndpoints(stored, symbolRemap(replacedSymbols, symbols))
 		if len(nativeResult.SkippedLanguages) > 0 {
 			nativeResult.Edges = append(nativeResult.Edges,
@@ -1603,5 +1625,25 @@ func sortedKeys(m map[string]bool) []string {
 		out = append(out, k)
 	}
 	sort.Strings(out)
+	return out
+}
+
+// staleCompleted is the completed analyzers that could not run this run
+// (their compiler missing) although a file of one of their languages
+// changed content: the stored facts do not cover that file. An analyzer
+// that ran and produced nothing keeps its verdict.
+func staleCompleted(completed map[string]bool, unavailable []string, changed map[string]bool) []string {
+	var out []string
+	for _, a := range native.PriorityAnalyzers() {
+		if !completed[a.Name()] || !slices.Contains(unavailable, a.Name()) {
+			continue
+		}
+		for _, l := range a.Languages() {
+			if changed[l] {
+				out = append(out, a.Name())
+				break
+			}
+		}
+	}
 	return out
 }

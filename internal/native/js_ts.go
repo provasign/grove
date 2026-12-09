@@ -119,28 +119,11 @@ func (jsTSAnalyzer) Available(_ context.Context, root string) Availability {
 	}
 	// Trusted (default): resolve typescript from the repo like a normal dev
 	// tool. Untrusted: resolve from a neutral cwd so a repo-resident typescript
-	// is never on the module path.
-	cwd := root
-	if untrustedMode(root) {
-		cwd = neutralNodeCWD()
-	}
-	cmd := exec.Command("node", "-e", "process.stdout.write(require.resolve('typescript'))")
-	cmd.Dir = cwd
-	cmd.Env = scrubbedEnv()
-	resolved, err := cmd.Output()
-	if err == nil {
-		if v := typescriptVersion(string(resolved)); tsMajor(v) >= 7 {
-			return Availability{Reason: fmt.Sprintf(tsNativeCompilerReason, v)}
-		}
-	}
-	if err != nil {
-		if untrustedMode(root) {
-			return Availability{Reason: tsUntrustedSkipReason}
-		}
-		if plainJavaScriptProject(root) {
-			return Availability{Reason: tsPlainJSReason}
-		}
-		return Availability{Reason: "typescript not resolvable in the project"}
+	// is never on the module path. Either way a typescript outside the
+	// repository serves a project whose own is missing or native
+	// (tsmodule.go).
+	if _, ok, reason := tsModuleFor(root); !ok {
+		return Availability{Reason: reason}
 	}
 	return Availability{Available: true}
 }
@@ -148,7 +131,9 @@ func (jsTSAnalyzer) Available(_ context.Context, root string) Availability {
 // tsNativeCompilerReason: TypeScript 7 is the Go port; its package has no
 // JavaScript compiler API, and loading it crashed the analyzer with a raw
 // stack trace (BUG-06).
-const tsNativeCompilerReason = "typescript %s is the native (Go) compiler and has no JavaScript compiler API; install typescript@5 as a dev dependency for compiler-backed analysis"
+func tsNativeCompilerReason(v string) string {
+	return fmt.Sprintf("typescript %s is the native (Go) compiler and has no JavaScript compiler API; install typescript@5 as a dev dependency, or globally (npm install -g typescript@5), or name one with GROVE_TYPESCRIPT, for compiler-backed analysis", v)
+}
 
 // typescriptVersion reads the version from the package.json of the
 // typescript package that holds the resolved entry file, or "".
@@ -213,7 +198,7 @@ func tsBootstrapFailure(root string, err error, output string) string {
 // plain JavaScript that never depended on typescript (express). Tree-sitter
 // is the whole analysis there, so callers must not report it as degraded or
 // tell the user to install dependencies that would not bring typescript.
-const tsPlainJSReason = "not applicable: the project does not use the TypeScript compiler (no typescript dependency, no tsconfig.json or jsconfig.json); tree-sitter analysis only"
+const tsPlainJSReason = "not applicable: the project does not use the TypeScript compiler (no typescript dependency, no tsconfig.json or jsconfig.json); tree-sitter analysis only. A typescript@5 installed globally (npm install -g typescript@5) or named by GROVE_TYPESCRIPT adds compiler-backed analysis of its JavaScript"
 
 // plainJavaScriptProject reports whether no package.json in the repo names
 // typescript and no tsconfig.json/jsconfig.json exists outside node_modules.
@@ -267,11 +252,12 @@ func (jsTSAnalyzer) Analyze(ctx context.Context, req Request) Result {
 	if untrustedMode(req.Root) {
 		dir = neutralNodeCWD()
 	}
+	tsModule, _, _ := tsModuleFor(req.Root)
 	var out []byte
 	var workerNote, stdoutText, stderrText string
 	if req.Resident && tsWorkerEnabled() && !tsWorkerOverCap(req.Root) {
 		request, _ := jsonMarshal(map[string]any{"root": req.Root, "files": req.Files, "changed": tsChangedFiles(req), "fileSetChanged": req.FileSetChanged})
-		w := tsWorkerFor(req.Root, dir)
+		w := tsWorkerFor(req.Root, dir, tsModule)
 		line, werr := w.call(ctx, request)
 		switch {
 		case werr != nil && ctx.Err() != nil:
@@ -302,7 +288,7 @@ func (jsTSAnalyzer) Analyze(ctx context.Context, req Request) Result {
 		}
 		cmd := exec.CommandContext(ctx, "node", "-e", tsScriptLoader)
 		cmd.Dir = dir
-		env := []string{scriptEnv, "GROVE_FILES=" + string(filesJSON), "GROVE_ROOT=" + req.Root}
+		env := []string{scriptEnv, "GROVE_FILES=" + string(filesJSON), "GROVE_ROOT=" + req.Root, "GROVE_TS_MODULE=" + tsModule, "GROVE_TS_TYPES=" + tsExternalTypes(tsModule)}
 		if changed := tsChangedFiles(req); changed != nil {
 			if b, err := jsonMarshal(changed); err == nil {
 				env = append(env, "GROVE_CHANGED="+string(b))
@@ -607,7 +593,7 @@ func inferredNote(n int) string {
 // tsScript is the TypeScript analysis, run once per index (environment
 // input) or as a resident worker (GROVE_TS_WORKER=1, one JSON request per
 // stdin line, one marked JSON payload per stdout line).
-const tsScript = `const ts = require('typescript');
+const tsScript = `const ts = require(process.env.GROVE_TS_MODULE || 'typescript');
 const path = require('path');
 const fs = require('fs');
 // STATE survives across analyze() calls in a resident worker (GROVE_TS_WORKER):
@@ -1268,7 +1254,8 @@ function visit(checker, options, host, sf, node, stack) {
   }
   if (fromName && ts.isCallExpression(node)) {
     const expr = ts.isPropertyAccessExpression(node.expression) ? node.expression.name : node.expression;
-    const sym = checker.getSymbolAtLocation(expr);
+    let sym = checker.getSymbolAtLocation(expr);
+    if (!sym && ts.isPropertyAccessExpression(node.expression)) sym = laterRequiredMember(checker, node.expression);
     const ext = externalName(checker, sym);
     const target = ext ? undefined : declInfo(checker, sym);
     if (ext && (ts.isIdentifier(expr) || ts.isPrivateIdentifier(expr))) {
@@ -1336,8 +1323,10 @@ function visit(checker, options, host, sf, node, stack) {
   if (fromName && ts.isIdentifier(node) && isValueReference(node)) {
     // A value another package exports, read through an imported binding
     // (a constant, an object, a function passed rather than called).
-    // Calls and types are recorded above.
-    const sym = checker.getSymbolAtLocation(node);
+    // Calls and types are recorded above. In { randomUUID } the name is
+    // the object's property: the value read is the binding of that name.
+    const sym = ts.isShorthandPropertyAssignment(node.parent) && node.parent.name === node
+      ? checker.getShorthandAssignmentValueSymbol(node.parent) : checker.getSymbolAtLocation(node);
     const ext = sym && externalName(checker, sym);
     const extPkg = ext ? externalPackage(checker, sym) : undefined;
     if (extPkg) {
@@ -1417,6 +1406,48 @@ function visit(checker, options, host, sf, node, stack) {
   }
   const next = stack.concat(node);
   ts.forEachChild(node, child => visit(checker, options, host, sf, child, next));
+}
+// laterRequiredMember resolves x.f where x is declared without a module
+// and given one later: var _crypto = null; ... _crypto = require('crypto').
+// The checker types such a variable as any in JavaScript, so x.f has no
+// symbol. Every assignment of x must require the same module.
+const laterRequired = new Map();
+function laterRequiredMember(checker, access) {
+  const obj = access.expression;
+  if (!ts.isIdentifier(obj)) return undefined;
+  const vsym = checker.getSymbolAtLocation(obj);
+  if (!vsym || !vsym.valueDeclaration || !ts.isVariableDeclaration(vsym.valueDeclaration)) return undefined;
+  const decl = vsym.valueDeclaration;
+  if (decl.initializer && decl.initializer.kind !== ts.SyntaxKind.NullKeyword &&
+      !(ts.isIdentifier(decl.initializer) && decl.initializer.text === 'undefined')) return undefined;
+  let mod = laterRequired.get(vsym);
+  if (mod === undefined) {
+    mod = null;
+    let spec = undefined, ok = true;
+    const walk = n => {
+      if (!ok) return;
+      if (ts.isBinaryExpression(n) && n.operatorToken.kind === ts.SyntaxKind.EqualsToken && ts.isIdentifier(n.left) &&
+          checker.getSymbolAtLocation(n.left) === vsym) {
+        const r = n.right;
+        if (ts.isCallExpression(r) && ts.isIdentifier(r.expression) && r.expression.text === 'require' &&
+            r.arguments.length === 1 && ts.isStringLiteralLike(r.arguments[0]) &&
+            (spec === undefined || spec.text === r.arguments[0].text)) {
+          spec = r.arguments[0];
+        } else {
+          ok = false;
+        }
+      }
+      ts.forEachChild(n, walk);
+    };
+    walk(decl.getSourceFile());
+    if (ok && spec) {
+      const m = checker.getSymbolAtLocation(spec);
+      if (m) mod = m;
+    }
+    laterRequired.set(vsym, mod);
+  }
+  if (!mod) return undefined;
+  return checker.tryGetMemberInModuleExports(access.name.text, mod);
 }
 // isValueReference: an identifier read as a value, not a declaration,
 // an import or export specifier, a callee (calls are recorded on their
@@ -1589,11 +1620,24 @@ if (uncovered.length > 0) {
   }
   for (const [key, files] of groups) {
     const base = key ? configByPath.get(key) : undefined;
-    const options = Object.assign({}, base ? base.parsed.options : {
+    // Plain JavaScript with no config resolves as Node does (node10): under
+    // Bundler a destructured require('crypto') in a .js file binds to the
+    // local declaration, not to @types/node, so no call reached its module.
+    const plainJS = !base && files.every(f => /\.[cm]?jsx?$/.test(f));
+    const options = Object.assign({}, base ? base.parsed.options : plainJS ? {
+      target: ts.ScriptTarget.ESNext, module: ts.ModuleKind.CommonJS,
+      moduleResolution: ts.ModuleResolutionKind.Node10 || ts.ModuleResolutionKind.NodeJs,
+      esModuleInterop: true, jsx: ts.JsxEmit.Preserve,
+    } : {
       target: ts.ScriptTarget.ESNext, module: ts.ModuleKind.ESNext,
       moduleResolution: ts.ModuleResolutionKind.Bundler || ts.ModuleResolutionKind.NodeJs,
       esModuleInterop: true, jsx: ts.JsxEmit.Preserve,
     }, {allowJs: true, noEmit: true, skipLibCheck: true});
+    // Node's types from beside an external typescript, when the project
+    // installed none of its own.
+    if (plainJS && process.env.GROVE_TS_TYPES && !fs.existsSync(path.join(rootAbs, 'node_modules', '@types', 'node'))) {
+      options.typeRoots = [path.join(rootAbs, 'node_modules', '@types'), process.env.GROVE_TS_TYPES];
+    }
     const project = {cfg: key || path.join(rootAbs, 'tsconfig.json'),
       parsed: {options, fileNames: files, projectReferences: base ? base.parsed.projectReferences : undefined}};
     const host = projectHost(project);
@@ -1675,7 +1719,8 @@ func WarmTSWorker(ctx context.Context, root string, files []string) {
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
-	_, _ = tsWorkerFor(root, dir).call(ctx, request)
+	module, _, _ := tsModuleFor(root)
+	_, _ = tsWorkerFor(root, dir, module).call(ctx, request)
 }
 
 // jsIdentifierName reports a plain JS identifier: the only external names a

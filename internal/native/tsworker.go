@@ -74,15 +74,15 @@ func residentWorkerFor(key, root, marker string, start func() *exec.Cmd) *reside
 
 // tsWorkerFor returns the TypeScript worker for a root, keyed by the node
 // working directory too (untrusted mode runs node from a neutral directory).
-func tsWorkerFor(root, dir string) *residentWorker {
-	return residentWorkerFor("ts\x00"+root+"\x00"+dir, root, tsPayloadSentinel, func() *exec.Cmd {
+func tsWorkerFor(root, dir, module string) *residentWorker {
+	return residentWorkerFor("ts\x00"+root+"\x00"+dir+"\x00"+module, root, tsPayloadSentinel, func() *exec.Cmd {
 		scriptEnv, err := tsScriptEnv()
 		if err != nil {
 			scriptEnv = "GROVE_TS_SCRIPT=" // the loader fails and the caller runs one-shot
 		}
 		cmd := exec.Command("node", "-e", tsScriptLoader)
 		cmd.Dir = dir
-		cmd.Env = appendEnv(scriptEnv, "GROVE_TS_WORKER=1")
+		cmd.Env = appendEnv(scriptEnv, "GROVE_TS_WORKER=1", "GROVE_TS_MODULE="+module, "GROVE_TS_TYPES="+tsExternalTypes(module))
 		return cmd
 	})
 }

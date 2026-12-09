@@ -63,7 +63,9 @@ var securityExtensions = map[string]bool{
 // selection; JS/TS nested function declarations are local symbols.
 // 2026-11-26.1: a plaintext document's span ends at its last line; the
 // final newline no longer counts as an extra line.
-const ExtractorVersion = "2026-11-26.1"
+// 2026-12-09.1: a Python class body's attribute reads are the class's
+// (a class-level table naming hashlib.sha384 or algorithms.AES).
+const ExtractorVersion = "2026-12-09.1"
 
 // DetectLanguage returns the Grove language tag for a file path.
 // Returns "" for unsupported or security-excluded files.
