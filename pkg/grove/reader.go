@@ -71,11 +71,25 @@ type ExternalRef struct {
 	// the target, when it is not the copy Node's resolution loads from
 	// File (a package re-exported through another). DependencyOfRef uses it.
 	Declared string `json:"declared,omitempty"`
-	// Args: for a capability call (CapabilityRefs), each argument's
-	// compile-time constant value, "" for one that is not a constant; nil
-	// when none is.
+	// Args: for a capability call (CapabilityRefs) or a call into a
+	// cryptography module, each argument's compile-time constant value, or
+	// where its value comes from (ParseArgOrigin), or several of those
+	// joined by ArgAlternatives; "" for one that is none; nil when none is.
 	Args []string `json:"args,omitempty"`
+	// RecvLine, RecvCol: for a method call, the reference in the same file
+	// that made its receiver (kg.init(256): KeyGenerator.getInstance), 0
+	// when the calling function's code does not fix it.
+	RecvLine int `json:"recvLine,omitempty"`
+	RecvCol  int `json:"recvCol,omitempty"`
 }
+
+// ArgOrigin, ArgAlternatives, ParseArgOrigin: see core.ArgOrigin.
+const (
+	ArgOrigin       = core.ArgOrigin
+	ArgAlternatives = core.ArgAlternatives
+)
+
+func ParseArgOrigin(s string) (kind byte, a, b int, ok bool) { return core.ParseArgOrigin(s) }
 
 // withDeclaringCopies fills ExternalRef.Declared from the declaring-copy
 // records (few: only re-exported targets have one).
@@ -206,7 +220,11 @@ func (r *Reader) AllExternalRefs(ctx context.Context) ([]ExternalRef, error) {
 	if err != nil {
 		return nil, err
 	}
-	return r.withDeclaringCopies(ctx, parseExternalRefs(records, nil))
+	refs, err := r.withDeclaringCopies(ctx, parseExternalRefs(records, nil))
+	if err != nil {
+		return nil, err
+	}
+	return r.withArgs(ctx, refs)
 }
 
 // CapabilityRefs returns every call the index records into the
@@ -219,7 +237,11 @@ func (r *Reader) CapabilityRefs(ctx context.Context) ([]ExternalRef, error) {
 	if err != nil {
 		return nil, err
 	}
-	refs := parseExternalRefs(records, nil)
+	return r.withArgs(ctx, parseExternalRefs(records, nil))
+}
+
+// withArgs fills each reference's recorded arguments and receiver.
+func (r *Reader) withArgs(ctx context.Context, refs []ExternalRef) ([]ExternalRef, error) {
 	argRecords, err := r.st.AllCapabilityArgRecords(ctx)
 	if err != nil || len(argRecords) == 0 {
 		return refs, err
@@ -236,9 +258,72 @@ func (r *Reader) CapabilityRefs(ctx context.Context) ([]ExternalRef, error) {
 	}
 	for i := range refs {
 		x := &refs[i]
-		x.Args = args[site{x.File, x.From, x.Key, x.Line, x.Col}]
+		values := args[site{x.File, x.From, x.Key, x.Line, x.Col}]
+		if n := len(values); n > 0 {
+			if kind, line, col, ok := core.ParseArgOrigin(values[n-1]); ok && kind == 'r' {
+				x.RecvLine, x.RecvCol, values = line, col, values[:n-1]
+			}
+		}
+		if len(values) > 0 {
+			x.Args = values
+		}
 	}
 	return refs, nil
+}
+
+// FileSymbols returns the indexed symbols of the given repository-relative
+// files.
+func (r *Reader) FileSymbols(ctx context.Context, files []string) ([]Symbol, error) {
+	return r.st.SymbolsForFiles(ctx, files)
+}
+
+// CallSite is one call a compiler resolved to a symbol of this repository.
+type CallSite struct {
+	From string `json:"from"` // the calling symbol's ID
+	To   string `json:"to"`   // the called symbol's ID
+	File string `json:"file"` // the calling file, repository-relative
+	Line int    `json:"line"`
+	Col  int    `json:"col"` // 1-based character column of the called name
+}
+
+// CallSitesInto returns the positioned calls compilers resolved to the
+// symbols with the given IDs, by file, line and column. A call resolved
+// through an interface's method set, dynamic dispatch or a function-valued
+// field is left out: which target runs is not fixed at the site.
+func (r *Reader) CallSitesInto(ctx context.Context, ids []string) ([]CallSite, error) {
+	edges, err := r.st.NativeCallsInto(ctx, ids)
+	if err != nil {
+		return nil, err
+	}
+	var out []CallSite
+	for _, e := range edges {
+		if e.Reason != "" || e.Lines == "" {
+			continue
+		}
+		file, _ := splitSymbolID(e.From)
+		for _, item := range strings.Split(e.Lines, ",") {
+			lineStr, colStr, _ := strings.Cut(item, ":")
+			line, _ := strconv.Atoi(lineStr)
+			col, _ := strconv.Atoi(colStr)
+			if line > 0 && col > 0 {
+				out = append(out, CallSite{From: e.From, To: e.To, File: file, Line: line, Col: col})
+			}
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		a, b := out[i], out[j]
+		if a.File != b.File {
+			return a.File < b.File
+		}
+		if a.Line != b.Line {
+			return a.Line < b.Line
+		}
+		if a.Col != b.Col {
+			return a.Col < b.Col
+		}
+		return a.To < b.To
+	})
+	return out, nil
 }
 
 // FileImports returns, per indexed file, the modules and packages it

@@ -149,7 +149,10 @@ func scanResolved(root string, followWork bool) []Resolved {
 		}
 		out = append(out, resolvedComposer(dir, scope)...)
 		out = append(out, resolvedNuGet(root, dir, scope)...)
-		out = append(out, resolvedPython(dir, scope)...)
+		out = append(out, resolvedPython(dir, scope, followWork)...)
+		if !followWork {
+			out = append(out, resolvedMore(dir, scope)...)
+		}
 	}
 	sort.SliceStable(out, func(i, j int) bool {
 		a, b := out[i], out[j]

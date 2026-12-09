@@ -52,12 +52,15 @@ func unitNode(eco, scope string) GraphNode {
 // build unit RepositoryDependencies lists, from the same files: npm, pnpm
 // and yarn locks, Cargo.lock, composer.lock, packages.lock.json,
 // poetry.lock and uv.lock, and for Go the go.mod of each required module
-// in the module cache. It runs nothing. A file whose edges cannot all be
-// read is a gap.
+// in the module cache, and Podfile.lock. It runs nothing. A file whose
+// edges cannot all be read is a gap: Package.resolved, Cartfile.resolved,
+// a Conan 2 lockfile and vcpkg.json list packages without saying which
+// needs which.
 func ScanGraphRepository(root string) ([]GraphEdge, []GraphGap) {
 	root = filepath.Clean(root)
 	g := &graphScan{root: root, seen: map[string]bool{}, yarn: map[string]*yarnLock{}}
-	for _, dir := range append([]string{root}, manifestDirs(root, false)...) {
+	g.dirs = append([]string{root}, manifestDirs(root, false)...)
+	for _, dir := range g.dirs {
 		scope := filepath.ToSlash(relOr(root, dir))
 		if scope == "." {
 			scope = ""
@@ -80,6 +83,8 @@ func ScanGraphRepository(root string) ([]GraphEdge, []GraphGap) {
 		g.composerGraph(dir, scope)
 		g.nugetGraph(dir, scope)
 		g.pythonGraph(dir, scope)
+		g.conanGraph(dir, scope)
+		g.podGraph(dir, scope)
 	}
 	g.coverResolved()
 	sort.SliceStable(g.edges, func(i, j int) bool {
@@ -98,10 +103,34 @@ func ScanGraphRepository(root string) ([]GraphEdge, []GraphGap) {
 
 type graphScan struct {
 	root  string
+	dirs  []string // root, then every directory with a manifest
 	edges []GraphEdge
 	gaps  []GraphGap
 	seen  map[string]bool
 	yarn  map[string]*yarnLock
+	// csproj maps a lowercased C# project name to its unit directory, built
+	// once: looking each project reference up by walking the repository
+	// again took minutes on a solution with a few hundred references.
+	csproj map[string]string
+}
+
+// csprojDir is the unit directory holding <name>.csproj; the first in dirs
+// order when two projects share a name.
+func (g *graphScan) csprojDir(name string) (string, bool) {
+	if g.csproj == nil {
+		g.csproj = map[string]string{}
+		for _, d := range g.dirs {
+			m, _ := filepath.Glob(filepath.Join(d, "*.csproj"))
+			for _, f := range m {
+				k := strings.ToLower(strings.TrimSuffix(filepath.Base(f), ".csproj"))
+				if _, ok := g.csproj[k]; !ok {
+					g.csproj[k] = filepath.ToSlash(relOr(g.root, d))
+				}
+			}
+		}
+	}
+	d, ok := g.csproj[strings.ToLower(name)]
+	return d, ok
 }
 
 func nodeKey(n GraphNode) string {
@@ -317,7 +346,7 @@ func (g *graphScan) npmV1Graph(dir, scope, source string, deps map[string]npmV1E
 // ---- pnpm (pnpm-lock.yaml) ----
 
 func (g *graphScan) pnpmGraph(dir, scope string) {
-	data, err := os.ReadFile(filepath.Join(dir, "pnpm-lock.yaml"))
+	data, err := readPNPMLock(filepath.Join(dir, "pnpm-lock.yaml"))
 	if err != nil {
 		return
 	}

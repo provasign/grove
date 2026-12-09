@@ -202,6 +202,21 @@ func TestScanNestedPackagesGradleAndRequirements(t *testing.T) {
 	}
 }
 
+// includeBuild(".") and two builds that include each other may not recurse.
+func TestGradleIncludeBuildSelfAndCycle(t *testing.T) {
+	parent := t.TempDir()
+	a, b := filepath.Join(parent, "a"), filepath.Join(parent, "b")
+	write(t, filepath.Join(a, "settings.gradle"), "rootProject.name = 'alpha'\nincludeBuild('.')\nincludeBuild('../b')\n")
+	write(t, filepath.Join(a, "build.gradle"), "group = 'org.x'\nversion = '1.0'\ndependencies { implementation 'org.x:beta:2.0' }\n")
+	write(t, filepath.Join(b, "settings.gradle"), "rootProject.name = 'beta'\nincludeBuild('../a')\n")
+	write(t, filepath.Join(b, "build.gradle"), "group = 'org.x'\nversion = '2.0'\n")
+	r := Scan(a)
+	q := find(r.Requires, "org.x:beta")
+	if q == nil || q.LocalPath != b {
+		t.Fatalf("beta is the included build at %s: %+v", b, q)
+	}
+}
+
 // "-e ." names the project itself; "-e ../b" from b back to a is a cycle.
 // Neither may recurse.
 func TestRequirementsEditableSelfAndCycle(t *testing.T) {

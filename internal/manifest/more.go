@@ -151,7 +151,13 @@ var (
 // includeBuild (a composite build: another build's directory used in place
 // of its published artifact). Gradle files are programs; anything computed
 // is not seen.
-func scanGradle(root string, r *Result) {
+func scanGradle(root string, r *Result) { scanGradleBuild(root, r, true) }
+
+// scanGradleBuild reads one Gradle build. An included build is read for what
+// it declares only (includes false): following its own includeBuild lines
+// recursed without end on includeBuild(".") and on two builds that include
+// each other.
+func scanGradleBuild(root string, r *Result, includes bool) {
 	var build, manifest string
 	for _, name := range []string{"build.gradle.kts", "build.gradle"} {
 		if data, err := os.ReadFile(filepath.Join(root, name)); err == nil {
@@ -186,6 +192,9 @@ func scanGradle(root string, r *Result) {
 		r.Requires = append(r.Requires, Require{Manifest: manifest, Ecosystem: "maven", Name: m[1] + ":" + m[2], Version: m[3],
 			Evidence: strings.TrimSpace(manifest + " dependency " + m[1] + ":" + m[2] + " " + m[3])})
 	}
+	if !includes {
+		return
+	}
 	// A composite build names a directory; what it provides is declared there.
 	for _, m := range gradleInclude.FindAllStringSubmatch(settings, -1) {
 		dir := m[1]
@@ -194,7 +203,7 @@ func scanGradle(root string, r *Result) {
 		}
 		dir = filepath.Clean(dir)
 		var other Result
-		scanGradle(dir, &other)
+		scanGradleBuild(dir, &other, false)
 		scanMaven(dir, &other)
 		for _, p := range other.Packages {
 			found := false

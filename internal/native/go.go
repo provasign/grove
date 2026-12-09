@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"go/ast"
 	"go/build"
-	"go/constant"
 	"go/parser"
 	"go/token"
 	"go/types"
@@ -849,6 +848,16 @@ func goSemanticPackageEdges(root, pkgPath, dir string, files []string, symbolIdx
 	// receiver, parameters and results) on the symbol declaring it: other
 	// modules' functions, types, values and fields, and capability APIs
 	// ([chacha20poly1305.NonceSize]byte, var h = sha256.New()).
+	// cryptoFunc: a function whose calls are recorded with their
+	// arguments: the capability allowlist, and golang.org/x/crypto.
+	cryptoFunc := func(fn *types.Func) bool {
+		if _, ok := goCapabilityRefKey(fn); ok {
+			return true
+		}
+		key, ok := goExternalRefKey(dir, fn, pkgDirsByImport, pkg)
+		return ok && strings.HasPrefix(key, goCryptoModule)
+	}
+	outside := newGoArgFlow(nil, info, lines, cryptoFunc)
 	refsOutsideBodies := func(ownerID string, parts []ast.Node) {
 		// The arguments of each call, by its called name's position.
 		callArgs := map[token.Pos][]ast.Expr{}
@@ -863,10 +872,13 @@ func goSemanticPackageEdges(root, pkgPath, dir string, files []string, symbolIdx
 					if fnObj, ok := obj.(*types.Func); ok {
 						if key, ok := goExternalRefKey(dir, fnObj, pkgDirsByImport, pkg); ok {
 							extRefs.add(ownerID, key, l, c)
+							if args, ok := callArgs[n.Pos()]; ok && strings.HasPrefix(key, goCryptoModule) {
+								capArgs.add(ownerID, core.CapabilityArgKey(key, outside.args(args)), l, c)
+							}
 						} else if key, ok := goCapabilityRefKey(fnObj); ok {
 							capRefs.add(ownerID, key, l, c)
 							if args, ok := callArgs[n.Pos()]; ok {
-								capArgs.add(ownerID, core.CapabilityArgKey(key, goConstArgs(args, info)), l, c)
+								capArgs.add(ownerID, core.CapabilityArgKey(key, outside.args(args)), l, c)
 							}
 						}
 						return true
@@ -965,6 +977,7 @@ func goSemanticPackageEdges(root, pkgPath, dir string, files []string, symbolIdx
 				header = append(header, fn.Type)
 			}
 			refsOutsideBodies(caller.ID, header)
+			argFlow := newGoArgFlow(fn, info, lines, cryptoFunc)
 			ast.Inspect(fn.Body, func(inner ast.Node) bool {
 				switch n := inner.(type) {
 				case *ast.CallExpr:
@@ -991,9 +1004,12 @@ func goSemanticPackageEdges(root, pkgPath, dir string, files []string, symbolIdx
 					}
 					if key, ok := goExternalRefKey(dir, goCalledFunc(n.Fun, info), pkgDirsByImport, pkg); ok {
 						extRefs.add(caller.ID, key, line, col)
+						if strings.HasPrefix(key, goCryptoModule) {
+							capArgs.add(caller.ID, core.CapabilityArgKey(key, argFlow.args(n.Args)), line, col)
+						}
 					} else if key, ok := goCapabilityRefKey(goCalledFunc(n.Fun, info)); ok {
 						capRefs.add(caller.ID, key, line, col)
-						capArgs.add(caller.ID, core.CapabilityArgKey(key, goConstArgs(n.Args, info)), line, col)
+						capArgs.add(caller.ID, core.CapabilityArgKey(key, argFlow.args(n.Args)), line, col)
 					}
 					for _, key := range flow.callKeys(n.Fun, info, dir, pkgDirsByImport, pkg) {
 						fieldCalls.add(caller.ID, key, line, col)
@@ -2536,23 +2552,6 @@ func goFileImports(root string, files []string) []string {
 			if p, err := strconv.Unquote(imp.Path.Value); err == nil {
 				out = append(out, p)
 			}
-		}
-	}
-	return out
-}
-
-// goConstArgs is each argument's compile-time constant (a string's value, a
-// number's exact text), "" for one that is not a constant.
-func goConstArgs(args []ast.Expr, info *types.Info) []string {
-	out := make([]string, len(args))
-	for i, a := range args {
-		v := info.Types[a].Value
-		switch {
-		case v == nil:
-		case v.Kind() == constant.String:
-			out[i] = constant.StringVal(v)
-		default:
-			out[i] = v.ExactString()
 		}
 	}
 	return out

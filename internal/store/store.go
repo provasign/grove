@@ -1236,6 +1236,42 @@ func (s *Store) NativeEdgesInto(ctx context.Context, filePath string) ([]core.Ed
 	return out, rows.Err()
 }
 
+// NativeCallsInto returns the compiler (native) call edges whose target is
+// one of ids. It joins the endpoint names in SQL: a few targets are read,
+// not the whole dictionary.
+func (s *Store) NativeCallsInto(ctx context.Context, ids []string) ([]core.Edge, error) {
+	var out []core.Edge
+	const chunk = 500
+	for start := 0; start < len(ids); start += chunk {
+		part := ids[start:min(start+chunk, len(ids))]
+		args := make([]any, len(part))
+		for i, id := range part {
+			args[i] = id
+		}
+		ph := strings.TrimSuffix(strings.Repeat("?,", len(part)), ",")
+		rows, err := s.db.QueryContext(ctx, `SELECT f.name, t.name, e.confidence, COALESCE(e.reason, ''), COALESCE(e.lines, '')
+			FROM edge_nodes t JOIN edges3 e ON e.to_id = t.id JOIN edge_nodes f ON f.id = e.from_id
+			WHERE t.name IN (`+ph+`) AND e.edge_type = 'calls' AND +e.source = 'native'`, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			e := core.Edge{Type: core.EdgeCalls, Source: core.EvidenceSourceNative}
+			var reason string
+			if err := rows.Scan(&e.From, &e.To, &e.Confidence, &reason, &e.Lines); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			e.Reason = core.EdgeReason(reason)
+			out = append(out, e)
+		}
+		if err := rows.Close(); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
 func (s *Store) AllSymbols(ctx context.Context) ([]core.SymbolRecord, error) {
 	// Count BEFORE opening the row cursor: the pool is capped at one
 	// connection (SetMaxOpenConns(1)), so a query issued while rows are open

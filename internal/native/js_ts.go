@@ -1026,6 +1026,57 @@ function constArg(checker, arg) {
   }
   return '';
 }
+// assignedIn: the symbols a function's code assigns after their
+// declaration (x = ..., x += ..., x++, [x] = ...): their value at a use is
+// not the declaration's.
+const assignedSyms = new WeakMap();
+function assignedIn(checker, fn) {
+  let out = assignedSyms.get(fn);
+  if (out) return out;
+  out = new Set();
+  const target = n => {
+    if (ts.isIdentifier(n)) { const s = checker.getSymbolAtLocation(n); if (s) out.add(s); return; }
+    if (ts.isShorthandPropertyAssignment(n)) { const s = checker.getShorthandAssignmentValueSymbol(n); if (s) out.add(s); return; }
+    if (ts.isPropertyAccessExpression(n) || ts.isElementAccessExpression(n)) return;
+    ts.forEachChild(n, target);
+  };
+  const walk = n => {
+    if (ts.isBinaryExpression(n) && n.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && n.operatorToken.kind <= ts.SyntaxKind.LastAssignment) target(n.left);
+    else if ((ts.isPrefixUnaryExpression(n) || ts.isPostfixUnaryExpression(n)) &&
+             (n.operator === ts.SyntaxKind.PlusPlusToken || n.operator === ts.SyntaxKind.MinusMinusToken)) target(n.operand);
+    else if ((ts.isForInStatement(n) || ts.isForOfStatement(n)) && !ts.isVariableDeclarationList(n.initializer)) target(n.initializer);
+    ts.forEachChild(n, walk);
+  };
+  walk(fn);
+  assignedSyms.set(fn, out);
+  return out;
+}
+// argValue: an argument's constant (constArg), else where the enclosing
+// function's own code takes it from, in grove's origin form
+// (core.ArgOrigin): "\u0001p:<i>" for the function's parameter i, never
+// assigned in its body. A variable of the function declared with an
+// initializer and never assigned again has its initializer's value.
+function argValue(checker, arg, fn, depth) {
+  const c = constArg(checker, arg);
+  depth = depth || 0;
+  if (c !== '' || !fn || depth > 8) return c;
+  let e = arg;
+  while (ts.isParenthesizedExpression(e) || ts.isAsExpression(e) || ts.isNonNullExpression(e)) e = e.expression;
+  if (!ts.isIdentifier(e)) return '';
+  const sym = checker.getSymbolAtLocation(e);
+  const d = sym && sym.valueDeclaration;
+  if (!d || assignedIn(checker, fn).has(sym)) return '';
+  if (ts.isParameter(d) && d.parent === fn && ts.isIdentifier(d.name) && !d.dotDotDotToken) {
+    const first = fn.parameters[0];
+    const self = first && ts.isIdentifier(first.name) && first.name.text === 'this' ? 1 : 0;
+    const i = fn.parameters.indexOf(d) - self;
+    return i < 0 ? '' : '\u0001p:' + i;
+  }
+  if (ts.isVariableDeclaration(d) && d.initializer && ts.isIdentifier(d.name) && d.pos >= fn.pos && d.end <= fn.end) {
+    return argValue(checker, d.initializer, fn, depth + 1);
+  }
+  return '';
+}
 // webCryptoSymbol: the global crypto, or a member of WebCrypto's Crypto,
 // SubtleCrypto, CryptoKey or CryptoKeyPair.
 function webCryptoSymbol(sym) {
@@ -1095,7 +1146,13 @@ function currentName(sf, stack) {
 	  for (let j = i - 1; j >= 0; j--) { if (isCallableNode(stack[j])) { nested = true; break; } }
 	  if (!nested) name = n.name.text;
 	}
-    if (name) return {name, line: sf.getLineAndCharacterOfPosition(n.getStart(sf)).line + 1};
+    if (name) {
+      // fn: the function the name declares, whose parameters an argument
+      // can come from (argValue).
+      const fn = ts.isFunctionLike(n) ? n
+        : (n.initializer && (ts.isArrowFunction(n.initializer) || ts.isFunctionExpression(n.initializer))) ? n.initializer : undefined;
+      return {name, line: sf.getLineAndCharacterOfPosition(n.getStart(sf)).line + 1, fn};
+    }
   }
   // No named declaration encloses this node: module code, or an anonymous
   // callback at module level (describe/it bodies in tests). Grove indexes
@@ -1202,7 +1259,7 @@ function visit(checker, options, host, sf, node, stack) {
     if (extPkg) {
       const at = sf.getLineAndCharacterOfPosition(expr.getStart(sf));
       const use = {from: rel(sf.fileName), fromName, fromLine, ext, extPkg, line: at.line + 1, col: at.character + 1};
-      if (extPkg.startsWith('node:') && node.arguments) use.args = node.arguments.map(a => constArg(checker, a));
+      if (extPkg.startsWith('node:') && node.arguments) use.args = node.arguments.map(a => argValue(checker, a, enclosing.fn));
       const extDir = declaringCopy(checker, sym, sf.fileName, extPkg);
       if (extDir) use.extDir = extDir;
       const key = JSON.stringify(use);
@@ -1226,7 +1283,7 @@ function visit(checker, options, host, sf, node, stack) {
         if (extDir) call.extDir = extDir;
         const owner = externalOwner(checker, sym);
         if (owner) call.extOwner = owner;
-        if (extPkg.startsWith('node:')) call.args = node.arguments.map(a => constArg(checker, a));
+        if (extPkg.startsWith('node:')) call.args = node.arguments.map(a => argValue(checker, a, enclosing.fn));
       }
       const key = JSON.stringify(call);
       if (!callKeys.has(key)) { callKeys.add(key); calls.push(call); }

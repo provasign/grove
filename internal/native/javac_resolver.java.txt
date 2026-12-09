@@ -450,23 +450,177 @@ public class GroveJavacResolver {
         // constArgs: for a call or construction of a platform (java.*,
         // javax.*) method, each argument's compile-time constant as javac
         // folds it (a literal, a constant field, an operator over those),
-        // "" for one that is not; nothing when none is. Grove keeps them for
+        // or where the method's own code takes it from (origin); "" for
+        // one that is neither; nothing when none is. Grove keeps them for
         // capability calls: Cipher.getInstance("AES/GCM/NoPadding").
+        // recv: for a method of the cryptography packages called on a
+        // value an earlier platform call made (kg.init(256), kg from
+        // KeyGenerator.getInstance("AES")), that call's position.
         String constArgs(Tree leaf, Element target) {
             List<? extends ExpressionTree> args = leaf instanceof MethodInvocationTree ? ((MethodInvocationTree) leaf).getArguments()
                 : leaf instanceof NewClassTree ? ((NewClassTree) leaf).getArguments() : null;
-            if (args == null || args.isEmpty()) return "";
+            if (args == null) return "";
             String[] pt = pkgType(target.getEnclosingElement());
             if (pt == null || !(pt[0].startsWith("java.") || pt[0].startsWith("javax."))) return "";
             StringBuilder b = new StringBuilder();
             boolean any = false;
             for (ExpressionTree a : args) {
-                Object c = constValue(new TreePath(getCurrentPath(), a));
-                String text = c == null ? "" : String.valueOf(c);
-                any |= c != null;
+                String text = valueOf(new TreePath(getCurrentPath(), a), 0);
+                any |= !text.isEmpty();
                 b.append(b.length() == 0 ? "" : ",").append(q(text));
             }
-            return any ? ",\"args\":[" + b + "]" : "";
+            String recv = "";
+            if (leaf instanceof MethodInvocationTree && (pt[0].startsWith("java.security") || pt[0].startsWith("javax.crypto") || pt[0].startsWith("javax.net.ssl"))) {
+                ExpressionTree sel = ((MethodInvocationTree) leaf).getMethodSelect();
+                if (sel instanceof MemberSelectTree) {
+                    String o = valueOf(new TreePath(new TreePath(getCurrentPath(), sel), ((MemberSelectTree) sel).getExpression()), 0);
+                    if (o.startsWith("\u0001s:") && o.indexOf('\u0002') < 0) recv = ",\"recv\":" + q(o.substring(3));
+                }
+            }
+            return (any ? ",\"args\":[" + b + "]" : "") + recv;
+        }
+        // The start of the name a call's site is recorded at (emitFrom):
+        // a method's name, or a construction's `new`.
+        long sitePos(Tree leaf) {
+            long pos = trees.getSourcePositions().getStartPosition(cu, leaf);
+            if (leaf instanceof MethodInvocationTree) {
+                Tree sel = ((MethodInvocationTree) leaf).getMethodSelect();
+                String name = sel instanceof MemberSelectTree ? ((MemberSelectTree) sel).getIdentifier().toString()
+                    : sel instanceof IdentifierTree ? ((IdentifierTree) sel).getName().toString() : null;
+                long end = trees.getSourcePositions().getEndPosition(cu, sel);
+                if (name != null && end >= name.length()) pos = end - name.length();
+            }
+            return pos;
+        }
+        // The class member (a method, a field's declaration, an initializer
+        // block) holding the current node.
+        TreePath memberPath() {
+            for (TreePath p = getCurrentPath(); p != null; p = p.getParentPath()) {
+                if (p.getLeaf() instanceof MethodTree) return p;
+                TreePath pp = p.getParentPath();
+                if (pp != null && pp.getLeaf() instanceof ClassTree) return p;
+            }
+            return null;
+        }
+        // What a member's code assigns to its parameters and locals after
+        // their declaration: values, each assigned expression (x = ...);
+        // opaque, the ones given a value this does not read (x += ...,
+        // x++).
+        static class Assigns {
+            final Map<Element, List<TreePath>> values = new HashMap<>();
+            final Set<Element> opaque = new HashSet<>();
+        }
+        final Map<Tree, Assigns> assignedIn = new HashMap<>();
+        Assigns assigned(TreePath member) {
+            Assigns got = assignedIn.get(member.getLeaf());
+            if (got != null) return got;
+            final Assigns out = new Assigns();
+            new TreePathScanner<Void, Void>() {
+                Element target(ExpressionTree x) {
+                    while (x instanceof ParenthesizedTree) x = ((ParenthesizedTree) x).getExpression();
+                    if (!(x instanceof IdentifierTree)) return null;
+                    return trees.getElement(new TreePath(getCurrentPath(), x));
+                }
+                @Override public Void visitAssignment(AssignmentTree t, Void v) {
+                    Element e = target(t.getVariable());
+                    if (e != null) out.values.computeIfAbsent(e, k -> new ArrayList<>()).add(new TreePath(getCurrentPath(), t.getExpression()));
+                    return super.visitAssignment(t, v);
+                }
+                @Override public Void visitCompoundAssignment(CompoundAssignmentTree t, Void v) {
+                    Element e = target(t.getVariable());
+                    if (e != null) out.opaque.add(e);
+                    return super.visitCompoundAssignment(t, v);
+                }
+                @Override public Void visitUnary(UnaryTree t, Void v) {
+                    switch (t.getKind()) {
+                        case PREFIX_INCREMENT: case PREFIX_DECREMENT: case POSTFIX_INCREMENT: case POSTFIX_DECREMENT: {
+                            Element e = target(t.getExpression());
+                            if (e != null) out.opaque.add(e);
+                            break;
+                        }
+                        default:
+                    }
+                    return super.visitUnary(t, v);
+                }
+            }.scan(member, null);
+            assignedIn.put(member.getLeaf(), out);
+            return out;
+        }
+        // valueOf: an expression's compile-time constant, else where the
+        // enclosing method's own code takes its value from, in grove's
+        // origin form (core.ArgOrigin): "\u0001p:<i>" the method's
+        // parameter i, never assigned in its body; "\u0001s:<line>:<col>"
+        // the result of the platform call or construction recorded at that
+        // position; "\u0001n:<N>" a byte array of N bytes. "" when neither.
+        // A local has the value of its initializer or of its one
+        // assignment; one assigned in a few places, each before this use,
+        // has one of their values, joined by "\u0002"
+        // (core.ArgAlternatives).
+        String valueOf(TreePath p, int depth) {
+            if (depth > 8) return "";
+            Object c = constValue(p);
+            if (c != null) return String.valueOf(c);
+            Tree t = p.getLeaf();
+            switch (t.getKind()) {
+                case PARENTHESIZED: return valueOf(new TreePath(p, ((ParenthesizedTree) t).getExpression()), depth + 1);
+                case TYPE_CAST: return valueOf(new TreePath(p, ((TypeCastTree) t).getExpression()), depth + 1);
+                case IDENTIFIER: {
+                    Element e = trees.getElement(p);
+                    TreePath member = memberPath();
+                    if (e == null || member == null) return "";
+                    if (e.getKind() == ElementKind.PARAMETER) {
+                        if (!(member.getLeaf() instanceof MethodTree)) return "";
+                        Element m = trees.getElement(member);
+                        if (!(m instanceof ExecutableElement)) return "";
+                        int i = ((ExecutableElement) m).getParameters().indexOf(e);
+                        Assigns as = assigned(member);
+                        return i < 0 || as.opaque.contains(e) || as.values.containsKey(e) ? "" : "\u0001p:" + i;
+                    }
+                    if (e.getKind() == ElementKind.LOCAL_VARIABLE || e.getKind() == ElementKind.RESOURCE_VARIABLE) {
+                        TreePath dp = trees.getPath(e);
+                        if (dp == null || !(dp.getLeaf() instanceof VariableTree) || dp.getCompilationUnit() != cu) return "";
+                        Assigns as = assigned(member);
+                        if (as.opaque.contains(e)) return "";
+                        List<TreePath> all = new ArrayList<>();
+                        ExpressionTree init = ((VariableTree) dp.getLeaf()).getInitializer();
+                        if (init != null) all.add(new TreePath(dp, init));
+                        if (as.values.containsKey(e)) all.addAll(as.values.get(e));
+                        if (all.isEmpty() || all.size() > 4) return "";
+                        long use = trees.getSourcePositions().getStartPosition(cu, t);
+                        List<String> alts = new ArrayList<>();
+                        for (TreePath ap : all) {
+                            long end = trees.getSourcePositions().getEndPosition(cu, ap.getLeaf());
+                            if (end < 0 || use < 0 || end > use) return "";
+                            String one = valueOf(ap, depth + 1);
+                            if (one.isEmpty()) return "";
+                            if (!alts.contains(one)) alts.add(one);
+                        }
+                        return String.join("\u0002", alts);
+                    }
+                    return "";
+                }
+                case METHOD_INVOCATION: case NEW_CLASS: {
+                    Element m = trees.getElement(p);
+                    if (m == null) return "";
+                    String[] pt = pkgType(m.getEnclosingElement());
+                    if (pt == null || !(pt[0].startsWith("java.") || pt[0].startsWith("javax."))) return "";
+                    long pos = sitePos(t);
+                    if (pos < 0) return "";
+                    long ln = cu.getLineMap().getLineNumber(pos);
+                    return "\u0001s:" + ln + ":" + (pos - cu.getLineMap().getStartPosition(ln) + 1);
+                }
+                case NEW_ARRAY: {
+                    NewArrayTree na = (NewArrayTree) t;
+                    if (!(na.getType() instanceof PrimitiveTypeTree) || ((PrimitiveTypeTree) na.getType()).getPrimitiveTypeKind() != javax.lang.model.type.TypeKind.BYTE) return "";
+                    if (na.getDimensions().size() == 1 && na.getInitializers() == null) {
+                        Object n = constValue(new TreePath(p, na.getDimensions().get(0)));
+                        return n instanceof Integer && (Integer) n > 0 ? "\u0001n:" + n : "";
+                    }
+                    if (na.getDimensions().isEmpty() && na.getInitializers() != null && !na.getInitializers().isEmpty()) return "\u0001n:" + na.getInitializers().size();
+                    return "";
+                }
+                default: return "";
+            }
         }
         Object constValue(TreePath p) {
             Tree t = p.getLeaf();

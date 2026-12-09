@@ -310,6 +310,11 @@ func manifestDirs(root string, bounded bool) []string {
 					found = true
 				}
 			}
+			if !found && !bounded {
+				// Swift, Objective-C and C/C++ build files: units of the
+				// repository's view only (locks_more.go).
+				found = hasMoreManifest(dir)
+			}
 			if found {
 				out = append(out, dir)
 			}
@@ -321,6 +326,10 @@ func manifestDirs(root string, bounded bool) []string {
 			switch name := e.Name(); {
 			case strings.HasPrefix(name, "."), name == "node_modules", name == "vendor", name == "target",
 				name == "build", name == "dist", name == "out", name == "testdata", name == "__pycache__":
+				continue
+			case !bounded && (strings.HasSuffix(name, ".xcodeproj") || strings.HasSuffix(name, ".xcworkspace")):
+				// Xcode's bundles: the Package.resolved inside one belongs
+				// to the directory holding the project (xcodeResolved).
 				continue
 			case !bounded && (strings.EqualFold(name, "fixtures") || name == "__fixtures__"):
 				// A bill of materials leaves test fixtures' manifests out;

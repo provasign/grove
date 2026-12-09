@@ -114,6 +114,42 @@ func yamlLines(data []byte) []yamlLine {
 	return out
 }
 
+// readPNPMLock reads the project's document of pnpm-lock.yaml. pnpm 10.21+
+// writes a second YAML document first, the "env lockfile": the package
+// manager itself (packageManagerDependencies: pnpm and its sixteen platform
+// binaries) and config dependencies. Those install the tool, they are not
+// packages of the project, and a bill of materials listed them.
+func readPNPMLock(path string) ([]byte, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var docs [][]byte
+	start := 0
+	for i := 0; i < len(data); {
+		end := bytes.IndexByte(data[i:], '\n')
+		line := data[i:]
+		next := len(data)
+		if end >= 0 {
+			line, next = data[i:i+end], i+end+1
+		}
+		if s := strings.TrimRight(string(line), " \r"); s == "---" {
+			docs = append(docs, data[start:i])
+			start = next
+		}
+		i = next
+	}
+	docs = append(docs, data[start:])
+	var out []byte
+	for _, d := range docs {
+		if bytes.Contains(d, []byte("\n    packageManagerDependencies:")) {
+			continue
+		}
+		out = append(out, d...)
+	}
+	return out, nil
+}
+
 // pnpmVersion strips the peer-dependency suffix pnpm appends to a version
 // ("1.0.0(react@18.2.0)" in v6+, "1.0.0_react@18.2.0" in v5).
 func pnpmVersion(v string) string {
@@ -152,7 +188,7 @@ func resolvedPNPM(root, dir, scope string) []Resolved {
 	if !ok {
 		return nil
 	}
-	data, err := os.ReadFile(filepath.Join(lockDir, "pnpm-lock.yaml"))
+	data, err := readPNPMLock(filepath.Join(lockDir, "pnpm-lock.yaml"))
 	if err != nil {
 		return nil
 	}
@@ -573,7 +609,12 @@ func resolvedComposer(dir, scope string) []Resolved {
 // An installed virtual environment in dir (.venv, venv) adds the import
 // names each distribution provides, and its own versions (observed) for
 // distributions no lockfile lists.
-func resolvedPython(dir, scope string) []Resolved {
+//
+// asIndexed false is the repository's own view (a bill of materials): where
+// a lockfile lists the unit's distributions, one that is installed but not
+// locked (pip itself, which every virtual environment is seeded with) is
+// not a dependency of the project and is left out.
+func resolvedPython(dir, scope string, asIndexed bool) []Resolved {
 	direct := directNames(dir)["pypi"]
 	var out []Resolved
 	add := func(name, version, file string, ev string, dev bool) {
@@ -635,13 +676,17 @@ func resolvedPython(dir, scope string) []Resolved {
 			}
 		}
 	}
-	return mergeInstalledPython(dir, scope, out)
+	locked := false
+	for _, r := range out {
+		locked = locked || r.Evidence == EvidenceLocked
+	}
+	return mergeInstalledPython(dir, scope, out, asIndexed || !locked)
 }
 
 // mergeInstalledPython adds what a virtual environment in dir installed:
 // each distribution's import names (top_level.txt, else RECORD), on the
-// lockfile's entry when there is one, else as an observed entry.
-func mergeInstalledPython(dir, scope string, out []Resolved) []Resolved {
+// lockfile's entry when there is one, else (unlisted) as an observed entry.
+func mergeInstalledPython(dir, scope string, out []Resolved, unlisted bool) []Resolved {
 	var infos []string
 	for _, venv := range []string{".venv", "venv"} {
 		m, _ := filepath.Glob(filepath.Join(dir, venv, "lib", "python*", "site-packages", "*.dist-info"))
@@ -671,6 +716,9 @@ func mergeInstalledPython(dir, scope string, out []Resolved) []Resolved {
 			if out[i].Version != version && out[i].Version != "" {
 				out[i].Note = strings.TrimPrefix(out[i].Note+"; installed "+version+" in "+path.Dir(path.Dir(rel)), "; ")
 			}
+			continue
+		}
+		if !unlisted {
 			continue
 		}
 		byName[n] = len(out)

@@ -62,6 +62,74 @@ func TestParseMavenScopesOptional(t *testing.T) {
 	}
 }
 
+// A module that depends on a sibling nobody installed does not resolve;
+// dependency:collect lists its dependencies from POMs alone. Each becomes
+// the file the local repository keeps for it; the sibling is its output
+// directory when built, and nothing otherwise (its sources are compiled).
+func TestParseMavenCollectLog(t *testing.T) {
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "a", "target", "classes"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	log := strings.Join([]string{
+		"[INFO] ---------------------------< mini.mm:parent >---------------------------",
+		"[INFO] --- dependency:3.7.0:collect (default-cli) @ parent ---",
+		"[INFO] The following files have been resolved:",
+		"[INFO]    none",
+		"[INFO] -----------------------------< mini.mm:a >------------------------------",
+		"[INFO] -----------------------------< mini.mm:b >------------------------------",
+		"[INFO] -----------------------------< mini.mm:c >------------------------------",
+		"[INFO] --- dependency:3.7.0:collect (default-cli) @ b ---",
+		"[INFO] The following files have been resolved:",
+		"[INFO]    mini.mm:a:jar:1.0:compile",
+		"[INFO]    mini.mm:c:jar:1.0:compile",
+		"[INFO]    org.apache.commons:commons-text:jar:1.12.0:compile -- module org.apache.commons.text",
+		"[INFO]    org.x:native:jar:linux:2.0:runtime",
+		"[INFO]    org.x:bom:pom:1.0:compile",
+		"[INFO]    org.x:fixtures:test-jar:tests:3.0:test (optional)",
+		"[INFO]    other:a:jar:9:test",
+		"[INFO] ------------------------------------------------------------------------",
+		"[ERROR] Failed to execute goal on project c: Could not resolve dependencies",
+	}, "\n")
+	got := parseMavenCollectLog(log, root, map[string]string{"parent": "", "a": "a", "b": "b", "c": "c"}, "/m2")
+	if _, ok := got["c"]; ok {
+		t.Errorf("c's goal did not run: %+v", got["c"])
+	}
+	if p, ok := got[""]; !ok || len(p.entries) != 0 {
+		t.Errorf("the parent collected nothing: %+v %v", p, ok)
+	}
+	b := got["b"]
+	want := []string{
+		filepath.Join(root, "a", "target", "classes"), // built sibling; c is not built
+		filepath.FromSlash("/m2/org/apache/commons/commons-text/1.12.0/commons-text-1.12.0.jar"),
+		filepath.FromSlash("/m2/org/x/native/2.0/native-2.0-linux.jar"),
+		filepath.FromSlash("/m2/org/x/fixtures/3.0/fixtures-3.0-tests.jar"),
+		filepath.FromSlash("/m2/other/a/9/a-9.jar"), // same artifactId as a module, another group
+	}
+	if strings.Join(b.entries, ",") != strings.Join(want, ",") {
+		t.Errorf("b entries:\n got %v\nwant %v", b.entries, want)
+	}
+	ctxs := splitMavenScopes([]JavaClasspathContext{{Dir: "b", Scope: "all", Classpath: b.entries}}, map[string]map[string]string{"b": b.scopes})
+	if len(ctxs) != 2 || strings.Join(ctxs[0].Classpath, ",") != strings.Join(want[:2], ",") || len(ctxs[1].Classpath) != 5 {
+		t.Errorf("main has compile scope only, test everything: %+v", ctxs)
+	}
+}
+
+func TestMavenLocalRepository(t *testing.T) {
+	sep := string(filepath.Separator)
+	file := filepath.FromSlash("/home/u/repo/org/apache/commons/commons-text/1.12.0/commons-text-1.12.0.jar")
+	log := "[INFO]    org.apache.commons:commons-text:jar:1.12.0:compile:" + file + " -- module org.apache.commons.text\n"
+	if got := mavenLocalRepository(t.TempDir(), log); got != filepath.FromSlash("/home/u/repo") {
+		t.Errorf("from a listed file: %s (sep %s)", got, sep)
+	}
+	root := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(root, ".mvn"), 0o755)
+	_ = os.WriteFile(filepath.Join(root, ".mvn", "maven.config"), []byte("-T1C -Dmaven.repo.local=.repo\n"), 0o644)
+	if got := mavenLocalRepository(root, ""); got != filepath.Join(root, ".repo") {
+		t.Errorf("from .mvn/maven.config: %s", got)
+	}
+}
+
 func TestMavenModuleDirs(t *testing.T) {
 	root := t.TempDir()
 	for rel, pom := range map[string]string{

@@ -328,18 +328,6 @@ func (g *graphScan) nugetGraph(dir, scope string) {
 		g.gap(source, "not readable")
 		return
 	}
-	// Project references: the directory holding <name>.csproj.
-	projectDir := func(name string) (string, bool) {
-		for _, d := range append([]string{g.root}, manifestDirs(g.root, false)...) {
-			m, _ := filepath.Glob(filepath.Join(d, "*.csproj"))
-			for _, f := range m {
-				if strings.EqualFold(strings.TrimSuffix(filepath.Base(f), ".csproj"), name) {
-					return filepath.ToSlash(relOr(g.root, d)), true
-				}
-			}
-		}
-		return "", false
-	}
 	unit := unitNode("nuget", scope)
 	var missing missingSet
 	fws := make([]string, 0, len(lock.Dependencies))
@@ -360,7 +348,7 @@ func (g *graphScan) nugetGraph(dir, scope string) {
 			}
 			e := entries[key]
 			if e.Type == "Project" {
-				if d, ok := projectDir(key); ok {
+				if d, ok := g.csprojDir(key); ok {
 					return unitNode("nuget", d), true
 				}
 				return GraphNode{}, false

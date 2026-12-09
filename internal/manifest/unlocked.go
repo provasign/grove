@@ -21,6 +21,7 @@ var (
 	cargoDepsTable = regexp.MustCompile(`(?m)^\s*\[(?:target\.[^\]]*\.)?(?:dev-|build-)?dependencies(?:\.[^\]]*)?\]`)
 	cargoDepsDot   = regexp.MustCompile(`(?m)^\s*(?:dev-|build-)?dependencies\.[A-Za-z0-9_-]+\s*=`)
 	pyProjectDeps  = regexp.MustCompile(`(?m)^\s*(?:dependencies\s*=\s*\[\s*["']|\[tool\.poetry\.(?:dev-|group\.[^\]]+\.)?dependencies\])`)
+	podfilePods    = regexp.MustCompile(`(?m)^\s*pod\s+["']`)
 	pipfilePkgs    = regexp.MustCompile(`(?m)^\s*\[(?:dev-)?packages\]\s*\n\s*[A-Za-z0-9]`)
 )
 
@@ -30,7 +31,9 @@ var (
 // with no Cargo.lock at or above it; a composer.json requiring packages
 // without composer.lock; a C# project without packages.lock.json (its
 // direct packages are listed, the ones they bring in are not); a Python
-// project with no poetry, uv or Pipfile lock, or only requirements.txt.
+// project with no poetry, uv or Pipfile lock, or only requirements.txt; a
+// Package.swift, Podfile, Cartfile or conanfile that names packages
+// without its lockfile.
 func UnlockedManifests(root string) []Unlocked {
 	root = filepath.Clean(root)
 	byScope := map[string]map[string]bool{} // scope -> ecosystems resolved
@@ -62,6 +65,27 @@ func UnlockedManifests(root string) []Unlocked {
 			if _, err := os.Stat(filepath.Join(dir, "composer.lock")); err != nil {
 				add(dir, "composer.json", "no composer.lock")
 			}
+		}
+		missing := func(name string) bool {
+			_, err := os.Stat(filepath.Join(dir, name))
+			return err != nil
+		}
+		if data, err := os.ReadFile(filepath.Join(dir, "Podfile")); err == nil && podfilePods.Match(data) && missing("Podfile.lock") {
+			add(dir, "Podfile", "no Podfile.lock")
+		}
+		if data, err := os.ReadFile(filepath.Join(dir, "Cartfile")); err == nil && len(strings.TrimSpace(string(data))) > 0 && missing("Cartfile.resolved") {
+			add(dir, "Cartfile", "no Cartfile.resolved")
+		}
+		if data, err := os.ReadFile(filepath.Join(dir, "Package.swift")); err == nil && reSwiftPackageURL.Match(data) &&
+			missing("Package.resolved") && len(xcodeResolved(dir)) == 0 {
+			add(dir, "Package.swift", "no Package.resolved")
+		}
+		if refs, _ := conanDeclared(dir); len(refs) > 0 && missing("conan.lock") {
+			file := "conanfile.txt"
+			if missing(file) {
+				file = "conanfile.py"
+			}
+			add(dir, file, "no conan.lock")
 		}
 		if _, err := os.Stat(filepath.Join(dir, "packages.lock.json")); err != nil {
 			projects, _ := filepath.Glob(filepath.Join(dir, "*.csproj"))

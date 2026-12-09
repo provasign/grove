@@ -212,6 +212,15 @@ source = { registry = "https://pypi.org/simple" }
 	if a := findResolved(rs, "", "app", ""); a != nil {
 		t.Errorf("the project itself listed: %+v", a)
 	}
+	// The repository's own view: the lockfile is the project's set, so a
+	// distribution only installed (six here; pip in every environment) is not in it.
+	repo := ScanResolvedRepository(root)
+	if s := findResolved(repo, "", "six", ""); s != nil {
+		t.Errorf("installed but not locked, listed for the repository: %+v", s)
+	}
+	if y := findResolved(repo, "", "pyyaml", ""); y == nil || strings.Join(y.Provides, ",") != "yaml" {
+		t.Errorf("repository pyyaml = %+v", y)
+	}
 
 	req := t.TempDir()
 	write(t, filepath.Join(req, "requirements.txt"), "requests==2.31.0  # pinned\nflask>=2\n-e .\nDjango[argon2]==4.2.7 ; python_version>'3.8'\n")

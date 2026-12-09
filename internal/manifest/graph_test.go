@@ -85,6 +85,8 @@ func TestGraphNPMMissingIsGap(t *testing.T) {
 	}
 }
 
+// The first document is pnpm's env lockfile (the package manager itself):
+// not a package of the project, as pnpm list has it.
 func TestGraphPNPM(t *testing.T) {
 	root := t.TempDir()
 	write(t, filepath.Join(root, "package.json"), `{"dependencies":{"a":"^1"}}`)
@@ -146,11 +148,15 @@ snapshots:
 `)
 	edges, gaps := ScanGraphRepository(root)
 	noGaps(t, gaps)
+	for _, r := range ScanResolvedRepository(root) {
+		if r.Name == "pnpm" {
+			t.Errorf("the package manager is listed: %+v", r)
+		}
+	}
 	wantEdges(t, edges, "npm",
 		"unit:. -> a@1.0.0",
 		"unit:. -> unit:pkgs/w",
 		"unit:. -> real@1.2.0 [dev]",
-		"unit:. -> pnpm@10.0.0 [dev]", // the locked package manager
 		"a@1.0.0 -> p@2.0.0",
 		"a@1.0.0 -> o@1.0.0 [optional]",
 	)

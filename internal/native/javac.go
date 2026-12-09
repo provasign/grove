@@ -214,6 +214,10 @@ func javacClasspathContexts(ctx context.Context, j *jdk, root, tmp string) (stri
 		// file, which carries no per-module classpaths.
 		log, runErr := runMavenBuildClasspath(ctx, j, root, offline, "")
 		contexts, printed := parseMavenClasspathLog(log, modules)
+		collected := false
+		if anyFailedContext(contexts) {
+			contexts, collected = mavenCollectFailed(ctx, j, root, offline, log, modules, contexts)
+		}
 		contexts = withMavenSourceRoots(root, contexts)
 		var merged []string
 		for _, c := range contexts {
@@ -230,7 +234,7 @@ func javacClasspathContexts(ctx context.Context, j *jdk, root, tmp string) (stri
 			raw, printed = string(b), true
 		}
 		if cp := normalizeClasspath(raw); cp != "" {
-			if runErr != nil {
+			if runErr != nil && (anyFailedContext(contexts) || !collected) {
 				return cp, "Maven classpath resolved for some modules only; types from the rest are unresolved", contexts
 			}
 			return cp, "", contexts
@@ -255,6 +259,180 @@ var (
 	pomParentBlock    = regexp.MustCompile(`(?s)<parent>.*?</parent>`)
 	pomModule         = regexp.MustCompile(`<module>\s*([^<]+?)\s*</module>`)
 )
+
+func anyFailedContext(contexts []JavaClasspathContext) bool {
+	for _, c := range contexts {
+		if c.Failed != "" {
+			return true
+		}
+	}
+	return false
+}
+
+var (
+	mavenReactorHeader = regexp.MustCompile(`^\[INFO\] -+< ([^:\s]+):([^:\s>]+) >-+$`)
+	mavenCollectHeader = regexp.MustCompile(`^\[INFO\] --- (?:maven-)?dependency(?:-plugin)?:[^:]+:collect \([^)]*\) @ (\S+) ---`)
+	// group:artifact:type[:classifier]:version:scope, no file (nothing is resolved)
+	mavenCollectEntry = regexp.MustCompile(`^\[INFO\]\s+([^\s:]+):([^\s:]+):([^\s:]+)(?::([^\s:]+))?:([^\s:]+):(compile|provided|runtime|test|system)(?:\s.*)?$`)
+	// the same line of dependency:list, which ends in the artifact's file
+	mavenListCoords   = regexp.MustCompile(`^\[INFO\]\s+([^\s:]+):([^\s:]+):[^\s:]+(?::[^\s:]+)?:([^\s:]+):(?:compile|provided|runtime|test|system):(.+?)(?:\s+\(optional\))?(?:\s+--\s+module\s.*)?$`)
+	settingsLocalRepo = regexp.MustCompile(`<localRepository>\s*([^<\s][^<]*?)\s*</localRepository>`)
+)
+
+// mavenCollectFailed gives the modules whose classpath Maven could not
+// resolve a classpath from dependency:collect, which reads POMs only. The
+// usual failure is a module that depends on a sibling module nobody has
+// installed: resolving needs the sibling's jar, collecting needs only its
+// pom.xml, which the reactor has. The versions are Maven's own selection,
+// in classpath order; each file is where the local repository keeps that
+// artifact (it is not checked: a jar not downloaded is still a dependency).
+// A sibling module is its output directory when that exists; its sources
+// are on the source path either way.
+func mavenCollectFailed(ctx context.Context, j *jdk, root string, offline bool, firstLog string, modules map[string]string, contexts []JavaClasspathContext) ([]JavaClasspathContext, bool) {
+	args := []string{"-B", "-fae", "dependency:collect", "-DoutputScope=true"}
+	if offline {
+		args = append([]string{"-o"}, args...)
+	}
+	cmd := exec.CommandContext(ctx, "mvn", args...)
+	cmd.Dir = root
+	cmd.Env = j.env()
+	var log bytes.Buffer
+	cmd.Stdout = &log
+	_ = cmd.Run() // -fae: the modules that collected are in the log either way
+	got := parseMavenCollectLog(log.String(), root, modules, mavenLocalRepository(root, firstLog))
+	if len(got) == 0 {
+		return contexts, false
+	}
+	var out []JavaClasspathContext
+	done := map[string]bool{}
+	for _, c := range contexts {
+		g, ok := got[c.Dir]
+		if c.Failed == "" || !ok {
+			out = append(out, c)
+			continue
+		}
+		if !done[c.Dir] {
+			done[c.Dir] = true
+			out = append(out, splitMavenScopes([]JavaClasspathContext{{Dir: c.Dir, Scope: "all", Classpath: g.entries}},
+				map[string]map[string]string{c.Dir: g.scopes})...)
+		}
+	}
+	return out, len(done) > 0
+}
+
+type mavenCollected struct {
+	entries []string
+	scopes  map[string]string // entry -> scope
+}
+
+// parseMavenCollectLog reads `mvn -B dependency:collect -DoutputScope=true`:
+// per module, its dependencies as coordinates with scope. modules maps an
+// artifactId to its repo-relative directory; repo is the local repository.
+// A module has an entry when its goal ran (Maven prints the goal's header
+// only once the module's dependencies collected), with no dependencies too.
+func parseMavenCollectLog(log, root string, modules map[string]string, repo string) map[string]mavenCollected {
+	lines := strings.Split(log, "\n")
+	reactor := map[string]bool{} // group:artifact of every reactor module
+	for _, l := range lines {
+		if m := mavenReactorHeader.FindStringSubmatch(strings.TrimRight(l, "\r")); m != nil {
+			reactor[m[1]+":"+m[2]] = true
+		}
+	}
+	out := map[string]mavenCollected{}
+	current, ok := "", false
+	for _, l := range lines {
+		line := strings.TrimRight(l, "\r")
+		if m := mavenCollectHeader.FindStringSubmatch(line); m != nil {
+			current, ok = modules[m[1]]
+			if !ok {
+				current, ok = m[1], true
+			}
+			out[current] = mavenCollected{scopes: map[string]string{}}
+			continue
+		}
+		if !ok {
+			continue
+		}
+		m := mavenCollectEntry.FindStringSubmatch(line)
+		if m == nil {
+			if strings.HasPrefix(line, "[INFO] ---") || strings.HasPrefix(line, "[INFO] ===") || strings.HasPrefix(line, "[ERROR]") {
+				ok = false
+			}
+			continue
+		}
+		group, artifact, typ, classifier, version, scope := m[1], m[2], m[3], m[4], m[5], m[6]
+		var entry string
+		if dir, sib := modules[artifact]; sib && reactor[group+":"+artifact] {
+			sub := "classes"
+			if typ == "test-jar" || classifier == "tests" {
+				sub = "test-classes"
+			}
+			entry = filepath.Join(root, filepath.FromSlash(dir), "target", sub)
+			if st, err := os.Stat(entry); err != nil || !st.IsDir() {
+				continue // not built: its sources are on the source path
+			}
+		} else {
+			ext := typ
+			switch typ {
+			case "pom":
+				continue // no artifact on a classpath
+			case "jar", "bundle", "maven-plugin", "ejb", "eclipse-plugin", "hk2-jar", "orbit", "takari-jar":
+				ext = "jar"
+			case "test-jar":
+				ext = "jar"
+				if classifier == "" {
+					classifier = "tests"
+				}
+			}
+			name := artifact + "-" + version
+			if classifier != "" {
+				name += "-" + classifier
+			}
+			entry = filepath.Join(repo, filepath.FromSlash(strings.ReplaceAll(group, ".", "/")), artifact, version, name+"."+ext)
+		}
+		c := out[current]
+		if _, dup := c.scopes[entry]; !dup {
+			c.entries = append(c.entries, entry)
+			c.scopes[entry] = scope
+			out[current] = c
+		}
+	}
+	return out
+}
+
+// mavenLocalRepository is where Maven keeps downloaded artifacts: read off
+// an artifact file the first run listed (its path ends in the repository
+// layout of its coordinates), else -Dmaven.repo.local in .mvn/maven.config,
+// else settings.xml's localRepository, else ~/.m2/repository.
+func mavenLocalRepository(root, listLog string) string {
+	for _, l := range strings.Split(listLog, "\n") {
+		m := mavenListCoords.FindStringSubmatch(strings.TrimRight(l, "\r"))
+		if m == nil {
+			continue
+		}
+		layout := filepath.Join(filepath.FromSlash(strings.ReplaceAll(m[1], ".", "/")), m[2], m[3])
+		if dir := filepath.Dir(strings.TrimSpace(m[4])); strings.HasSuffix(dir, string(filepath.Separator)+layout) {
+			return strings.TrimSuffix(dir, string(filepath.Separator)+layout)
+		}
+	}
+	if b, err := os.ReadFile(filepath.Join(root, ".mvn", "maven.config")); err == nil {
+		for _, f := range strings.Fields(string(b)) {
+			if v, ok := strings.CutPrefix(f, "-Dmaven.repo.local="); ok && v != "" {
+				if !filepath.IsAbs(v) {
+					v = filepath.Join(root, v)
+				}
+				return v
+			}
+		}
+	}
+	home, _ := os.UserHomeDir()
+	if b, err := os.ReadFile(filepath.Join(home, ".m2", "settings.xml")); err == nil {
+		if m := settingsLocalRepo.FindStringSubmatch(string(b)); m != nil {
+			return strings.ReplaceAll(m[1], "${user.home}", home)
+		}
+	}
+	return filepath.Join(home, ".m2", "repository")
+}
 
 // runMavenBuildClasspath runs dependency:build-classpath over the reactor,
 // -fae so one unresolvable module does not hide the rest. With outFile set
@@ -698,9 +876,10 @@ func javacClasspathCachedContexts(ctx context.Context, j *jdk, root, tmp string)
 	key := buildFilesKey(root, j.home)
 	cachePath := filepath.Join(root, ".grove", "java-classpath.json")
 	// Format 2 adds per-context classpaths, 3 Maven's main and test
-	// contexts with their source roots, 4 Gradle's dependency edges; an
-	// older entry is gathered again.
-	const format = 5
+	// contexts with their source roots, 4 Gradle's dependency edges, 5
+	// Maven optional dependencies in the main context, 6 Maven modules
+	// collected when they do not resolve; an older entry is gathered again.
+	const format = 6
 	var cached struct {
 		Key, Classpath, Note string
 		Format               int
@@ -1177,7 +1356,7 @@ func javacResolveScoped(ctx context.Context, req Request) ([]core.Edge, []string
 					// A JDK call: kept only when it is a capability.
 					if key := "jvm:" + c.ExtPkg + "#" + c.ExtType + "." + c.Ext; core.CapabilityKey(key) {
 						capRefs.add(from.ID, key, c.Line, c.Col)
-						capArgs.add(from.ID, core.CapabilityArgKey(key, c.Args), c.Line, c.Col)
+						capArgs.add(from.ID, core.CapabilityArgKey(key, javacArgs(c)), c.Line, c.Col)
 					}
 				}
 			}
@@ -1453,6 +1632,18 @@ func compilerDeclaredSymbolsFor(req Request, language string, decls []compilerDe
 	return out
 }
 
+// javacArgs is a platform call's recorded arguments, followed by its
+// receiver's origin when the resolver found one.
+func javacArgs(c javacRef) []string {
+	line, col, ok := strings.Cut(c.Recv, ":")
+	l, errL := strconv.Atoi(line)
+	n, errC := strconv.Atoi(col)
+	if !ok || errL != nil || errC != nil || l <= 0 || n <= 0 {
+		return c.Args
+	}
+	return append(append([]string(nil), c.Args...), core.ArgReceiver(l, n))
+}
+
 type javacRef struct {
 	From     string `json:"from"`
 	FromName string `json:"fromName"`
@@ -1478,9 +1669,13 @@ type javacRef struct {
 	// type that is used (javacPayload.Exts).
 	ExtPkg  string `json:"extPkg"`
 	ExtType string `json:"extType"`
-	// Args: a platform call's compile-time constant arguments, "" for one
-	// that is not a constant (javac_resolver's constArgs).
+	// Args: a platform call's arguments, each its compile-time constant or
+	// its origin (core.ArgOrigin), "" for one that has neither
+	// (javac_resolver's constArgs).
 	Args []string `json:"args"`
+	// Recv: for a method of the cryptography packages, the "line:col" of
+	// the platform call that made its receiver.
+	Recv string `json:"recv"`
 	// ExtPlatform: the type is declared in a named module of the JDK image,
 	// not in the project, a linked source root or a classpath jar.
 	ExtPlatform bool `json:"extPlatform"`

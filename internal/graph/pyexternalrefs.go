@@ -16,7 +16,8 @@ import (
 // Python has no compiler pass, so this is import-scoped, not resolved: the
 // call names something the file imported, and what that name is at run time
 // is not checked. A method called on an instance (m.save()) names no import
-// and is not recorded.
+// and is not recorded. Names of the cryptography modules
+// (core.PythonCryptoModule) are recorded where they are read, too.
 //
 // The record depends on the symbol alone, never on which other files the
 // repository holds, so an incremental run that leaves the symbol untouched
@@ -26,13 +27,19 @@ import (
 // package, are the project's. An absolute import of the project's package
 // from a file outside it (tests/) is recorded too; nothing queries it.
 func pyExternalRefMarker(symbol *core.SymbolRecord) []core.Edge {
-	if len(symbol.CallSites) == 0 {
+	if len(symbol.CallSites) == 0 && len(symbol.AttrSites) == 0 {
 		return nil
 	}
 	bindings := map[string]string{} // local name -> "module" or "module#name"
+	// dotted: the modules bound through their top-level package's name by
+	// a plain "import a.b" (several such imports share the name a).
+	dotted := map[string][]string{}
 	for _, imp := range symbol.Imports {
 		if _, local, target, ok := core.ParsePythonImportBinding(imp); ok {
 			bindings[local] = target
+			if strings.HasPrefix(target, local+".") && !strings.Contains(target, "#") {
+				dotted[local] = append(dotted[local], target)
+			}
 		}
 	}
 	if len(bindings) == 0 {
@@ -41,8 +48,30 @@ func pyExternalRefMarker(symbol *core.SymbolRecord) []core.Edge {
 	own := pyOwnTopLevels(symbol.FilePath)
 	seen := map[string]bool{}
 	var marks, caps []string
-	for _, cs := range symbol.CallSites {
-		if cs.Line <= 0 {
+	// A name read without being called (hashlib.sha512 passed as a digest,
+	// AES.MODE_GCM, ssl.PROTOCOL_TLSv1_2) is recorded only for the
+	// cryptography modules: a bill of cryptography reads them. The parser
+	// gives such a read its line, not its column.
+	sites := append([]core.CallSite(nil), symbol.CallSites...)
+	reads := len(sites)
+	for _, as := range symbol.AttrSites {
+		if !as.Write {
+			sites = append(sites, as)
+		}
+	}
+	// A read that only starts a call's path on its line
+	// (mlkem.MLKEM768PrivateKey in mlkem.MLKEM768PrivateKey.generate()) is
+	// that call, not a second reference.
+	startsCall := func(read core.CallSite) bool {
+		for _, call := range sites[:reads] {
+			if call.Line == read.Line && strings.HasPrefix(call.Callee, read.Callee+".") {
+				return true
+			}
+		}
+		return false
+	}
+	for i, cs := range sites {
+		if cs.Line <= 0 || (i >= reads && startsCall(cs)) {
 			continue
 		}
 		head, rest, _ := strings.Cut(cs.Callee, ".")
@@ -50,8 +79,21 @@ func pyExternalRefMarker(symbol *core.SymbolRecord) []core.Edge {
 		if !ok {
 			continue
 		}
+		if mods := dotted[head]; len(mods) > 0 && !strings.Contains(target, "#") {
+			// "import a.b" and "import a.c" both bind a: the path is under
+			// the longest of them that spells its start, or under a itself
+			// when none does (a.d.go(), reached through the package).
+			target = head
+			for _, m := range mods {
+				if (cs.Callee == m || strings.HasPrefix(cs.Callee, m+".")) && len(m) > len(target) {
+					target = m
+				}
+			}
+		}
 		module, name, named := strings.Cut(target, "#")
 		switch {
+		case !named && cs.Callee == module:
+			continue // the module itself: the start of a longer path
 		case named && rest != "":
 			name += "." + rest // Model.create through `from m import Model`
 		case named:
@@ -69,6 +111,9 @@ func pyExternalRefMarker(symbol *core.SymbolRecord) []core.Edge {
 			continue
 		}
 		key := "py:" + module + "#" + name
+		if i >= reads && !core.PythonCryptoModule(module) {
+			continue
+		}
 		mark := key + "@" + strconv.Itoa(cs.Line)
 		if cs.Col > 0 {
 			mark += ":" + strconv.Itoa(cs.Col)
