@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+## v0.68.0 - 2026-12-10
+
+**Fixes**
+- **change-impact keeps an implementation's interface across packages in Go.** Parameter types are compared without their package qualifier (`[]*age.Stanza` and `[]*Stanza`), so a method in another package than its interface keeps it as a super. On age, `RSAIdentity.Unwrap` reached 6 sites (was 4).
+- **Calls through a project interface whose method comes from a library interface are recorded.** `type Master io.ReadWriter`, or an interface embedding `io.Reader`, has no member of its own; a call through it is now keyed by the library interface that declares the method and joins the project types that fulfil it. On gotty, `wsWrapper.Write` had no callers; it now has the 8 a VTA call graph finds.
+- **A package-level variable's initializer records the project functions it calls or takes as values**, closures included (cobra's `RunE`), and a function reading such a variable records the read. Before, a function called only from a command's `RunE` had no caller. Variables holding no project code record no reads.
+- **The unresolved-Gradle-classpath note carries Gradle's own error line.**
+- **ResolverVersion bumped (v73)**: an existing index rebuilds once.
+
+**Tests**
+- The Gradle fixtures use `file:///C:/...` repository URLs; Windows CI failed since the real Gradle tests landed. `eval/go.sum` has the `toml` entry the edge-accuracy jobs needed.
+
 ## v0.67.0 - 2026-12-09
 
 **Fixes**
