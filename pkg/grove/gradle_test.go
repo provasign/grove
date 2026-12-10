@@ -2,6 +2,7 @@ package grove
 
 import (
 	"context"
+	"net/url"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -29,7 +30,7 @@ func TestGradleContextsRealBuild(t *testing.T) {
 		"example/test/Assert.java": "package example.test;\n\npublic class Assert {\n  public static void check(boolean b) {}\n}\n",
 	})
 	root, _ := filepath.EvalSymlinks(t.TempDir())
-	repoURL := "file://" + filepath.ToSlash(repo)
+	repoURL := fileURL(repo)
 	build := func(deps string) string {
 		return "plugins { id 'java' }\nrepositories { maven { url = uri('" + repoURL + "') } }\ndependencies {\n" + deps + "}\n"
 	}
@@ -111,7 +112,7 @@ func TestKotlinOnlyBuildRecordsClasspath(t *testing.T) {
 		"settings.gradle": "rootProject.name = 'kt'\n",
 		// The java plugin gives the same compile classpaths the Kotlin
 		// plugin would, without a plugin download.
-		"build.gradle":                "plugins { id 'java' }\nrepositories { maven { url = uri('file://" + filepath.ToSlash(repo) + "') } }\ndependencies { implementation 'example.lib:codec:2.1' }\n",
+		"build.gradle":                "plugins { id 'java' }\nrepositories { maven { url = uri('" + fileURL(repo) + "') } }\ndependencies { implementation 'example.lib:codec:2.1' }\n",
 		"src/main/kotlin/app/Main.kt": "package app\n\nimport example.lib.Codec\n\nfun run(): Int {\n    return Codec.parse(\"x\")\n}\n",
 	})
 	indexRepo(t, root)
@@ -152,4 +153,11 @@ func TestRefEvidence(t *testing.T) {
 			t.Errorf("RefEvidence(%q, %q) = %q, want %q", c.key, c.file, got, c.want)
 		}
 	}
+}
+
+// fileURL is a file: URL for a local directory: file:///C:/x on Windows,
+// where "file://" + path made the drive letter the URL's host and the
+// build script failed to evaluate.
+func fileURL(dir string) string {
+	return (&url.URL{Scheme: "file", Path: "/" + strings.TrimPrefix(filepath.ToSlash(dir), "/")}).String()
 }

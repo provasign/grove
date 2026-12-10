@@ -129,6 +129,12 @@ func TestGoParamTokens(t *testing.T) {
 		{"ctx context.Context, fn func(ctx context.Context) error", []string{"Context", "func"}},
 		{"context.Context, DBTransactionFunc", []string{"Context", "DBTransactionFunc"}}, // unnamed interface spec
 		{"args ...interface{}", []string{"interface{}"}},                                 // variadic strips; token is stable on both sides
+		// A qualifier is dropped without losing the type's shape, so an
+		// implementation in another package matches the interface.
+		{"stanzas []*age.Stanza", []string{"[]*Stanza"}},
+		{"stanzas []*Stanza", []string{"[]*Stanza"}},
+		{"h map[string]http.Header", []string{"map[string]Header"}},
+		{"s *age.Stanza", []string{"Stanza"}},
 	}
 	for _, tc := range cases {
 		got := goParamTokens(tc.inner)
@@ -179,4 +185,60 @@ func typeScriptEncoderSymbols(withCaller bool) []core.SymbolRecord {
 		})
 	}
 	return symbols
+}
+
+// An implementation in another package spells the interface's parameter
+// types with the package qualifier. It is the same contract: change-impact
+// from the implementation lists the interface method as a super, and from
+// the interface lists the implementation in the family (age: agessh's
+// RSAIdentity.Unwrap takes []*age.Stanza, age.Identity.Unwrap []*Stanza).
+func TestChangeImpactGoCrossPackageQualifiedParams(t *testing.T) {
+	g := New()
+	g.Replace([]core.SymbolRecord{
+		{ID: "age.go::Identity@1", FilePath: "age.go", Language: "go", Kind: core.KindInterface,
+			Name: "Identity", QualifiedName: "Identity",
+			RawText: "type Identity interface {\n\tUnwrap(stanzas []*Stanza) (fileKey []byte, err error)\n}"},
+		{ID: "age.go::Identity.Unwrap@1", FilePath: "age.go", Language: "go", Kind: core.KindMethod,
+			Name: "Unwrap", QualifiedName: "Identity.Unwrap", ParentSymbol: "Identity",
+			Signature: "Unwrap(stanzas []*Stanza) (fileKey []byte, err error)"},
+		{ID: "agessh/agessh.go::RSAIdentity@1", FilePath: "agessh/agessh.go", Language: "go", Kind: core.KindStruct,
+			Name: "RSAIdentity", QualifiedName: "RSAIdentity", RawText: "type RSAIdentity struct{}"},
+		{ID: "agessh/agessh.go::RSAIdentity.Unwrap@1", FilePath: "agessh/agessh.go", Language: "go", Kind: core.KindMethod,
+			Name: "Unwrap", QualifiedName: "RSAIdentity.Unwrap", ParentSymbol: "RSAIdentity",
+			Signature: "func (i *RSAIdentity) Unwrap(stanzas []*age.Stanza) ([]byte, error)",
+			RawText:   "func (i *RSAIdentity) Unwrap(stanzas []*age.Stanza) ([]byte, error) { return nil, nil }"},
+		{ID: "x25519.go::X25519Identity@1", FilePath: "x25519.go", Language: "go", Kind: core.KindStruct,
+			Name: "X25519Identity", QualifiedName: "X25519Identity", RawText: "type X25519Identity struct{}"},
+		{ID: "x25519.go::X25519Identity.Unwrap@1", FilePath: "x25519.go", Language: "go", Kind: core.KindMethod,
+			Name: "Unwrap", QualifiedName: "X25519Identity.Unwrap", ParentSymbol: "X25519Identity",
+			Signature: "func (i *X25519Identity) Unwrap(stanzas []*Stanza) ([]byte, error)",
+			RawText:   "func (i *X25519Identity) Unwrap(stanzas []*Stanza) ([]byte, error) { return nil, nil }"},
+	}, 6)
+
+	for _, impl := range []string{"RSAIdentity.Unwrap", "X25519Identity.Unwrap"} {
+		r, err := g.ChangeImpact(impl)
+		if err != nil {
+			t.Fatalf("ChangeImpact(%s): %v", impl, err)
+		}
+		found := false
+		for _, s := range r.Supers {
+			if s.QualifiedName == "Identity.Unwrap" {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("ChangeImpact(%s).Supers = %v, want Identity.Unwrap", impl, r.Supers)
+		}
+	}
+	r, err := g.ChangeImpact("Identity.Unwrap")
+	if err != nil {
+		t.Fatalf("ChangeImpact(Identity.Unwrap): %v", err)
+	}
+	got := map[string]bool{}
+	for _, m := range r.Family {
+		got[m.QualifiedName] = true
+	}
+	if !got["RSAIdentity.Unwrap"] || !got["X25519Identity.Unwrap"] {
+		t.Errorf("family = %v, want both implementations", got)
+	}
 }

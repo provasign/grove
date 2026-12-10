@@ -141,3 +141,88 @@ func TestJSIdentifierName(t *testing.T) {
 		}
 	}
 }
+
+// A project interface that takes its methods from a library interface
+// (`type Master io.ReadWriter`, or one embedding io.Reader) has no member
+// of its own to dispatch through: a call through it is keyed by the
+// library interface that declares the method, which joins it with the
+// project types fulfilling that contract (gotty's wsWrapper.Write was
+// unreachable from WebTTY.masterWrite).
+func TestGoExternalIfaceCallThroughProjectInterface(t *testing.T) {
+	root := t.TempDir()
+	src := "package m\n\nimport \"io\"\n\ntype Master io.ReadWriter\n\ntype Slave interface {\n\tio.Reader\n\tResize(int)\n}\n\n" +
+		"func Send(m Master) { m.Write(nil) }\n\nfunc Pull(s Slave) { s.Read(nil); s.Resize(1) }\n"
+	if err := os.WriteFile(filepath.Join(root, "m.go"), []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "go.mod"), []byte("module example.com/m\n\ngo 1.22\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sym := func(kind core.SymbolKind, name string, start, end int) core.SymbolRecord {
+		return core.SymbolRecord{ID: "m.go::" + name + "@b", FilePath: "m.go", BlobSHA: "b", Language: "go", Kind: kind,
+			Name: name, QualifiedName: name, Span: core.LineRange{Start: start, End: end}}
+	}
+	parsed := []core.SymbolRecord{
+		sym(core.KindType, "Master", 5, 5),
+		sym(core.KindInterface, "Slave", 7, 10),
+		sym(core.KindFunction, "Send", 12, 12),
+		sym(core.KindFunction, "Pull", 14, 14),
+	}
+	pkgs := []goListPackage{{Dir: root, ImportPath: "example.com/m", GoFiles: []string{"m.go"}}}
+	edges, _, _ := goSemanticEdges(context.Background(), root, []string{"m.go"}, parsed, pkgs, goDeps{})
+	got := map[string]bool{}
+	for _, e := range edges {
+		if e.Type == core.EdgeExternalIfaceCall {
+			got[e.From+" "+e.Lines] = true
+		}
+	}
+	for _, want := range []string{"m.go::Send@b io.Writer.Write@12:25", "m.go::Pull@b io.Reader.Read@14:24"} {
+		if !got[want] {
+			t.Errorf("missing %q in %v", want, got)
+		}
+	}
+	for k := range got {
+		if strings.Contains(k, "Resize") {
+			t.Errorf("a project interface's own method is resolved by dispatch, not keyed: %q", k)
+		}
+	}
+}
+
+// A package-level variable's initializer calls the project's functions,
+// closures included (cobra's RunE): the calls are recorded on the
+// variable, and a function reading the variable reaches it. A variable
+// holding no project code records no reads.
+func TestGoPackageInitializerCallsAndReads(t *testing.T) {
+	root := t.TempDir()
+	src := "package c\n\ntype Command struct{ Run func() error }\n\nfunc client() error { return nil }\n\n" +
+		"var stash = &Command{Run: func() error { return client() }}\n\nvar limit = 3\n\n" +
+		"func setup(add func(*Command)) { add(stash); _ = limit }\n"
+	if err := os.WriteFile(filepath.Join(root, "c.go"), []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sym := func(kind core.SymbolKind, name string, start, end int) core.SymbolRecord {
+		return core.SymbolRecord{ID: "c.go::" + name + "@b", FilePath: "c.go", BlobSHA: "b", Language: "go", Kind: kind,
+			Name: name, QualifiedName: name, Span: core.LineRange{Start: start, End: end}}
+	}
+	parsed := []core.SymbolRecord{
+		sym(core.KindStruct, "Command", 3, 3),
+		sym(core.KindFunction, "client", 5, 5),
+		sym(core.KindVariable, "stash", 7, 7),
+		sym(core.KindVariable, "limit", 9, 9),
+		sym(core.KindFunction, "setup", 11, 11),
+	}
+	pkgs := []goListPackage{{Dir: root, ImportPath: "example.com/c", GoFiles: []string{"c.go"}}}
+	edges, _, _ := goSemanticEdges(context.Background(), root, []string{"c.go"}, parsed, pkgs, goDeps{})
+	got := map[string]bool{}
+	for _, e := range edges {
+		got[string(e.Type)+" "+e.From+" "+e.To] = true
+	}
+	for _, want := range []string{"calls c.go::stash@b c.go::client@b", "reads c.go::setup@b c.go::stash@b"} {
+		if !got[want] {
+			t.Errorf("missing %q in %v", want, got)
+		}
+	}
+	if got["reads c.go::setup@b c.go::limit@b"] {
+		t.Errorf("a variable holding no project code records no reads")
+	}
+}
