@@ -855,7 +855,9 @@ func addGradleEdge(out *[]JavaClasspathContext, idx map[string]int, root, rest s
 		return
 	}
 	node := func(n string) string {
-		if d, ok := strings.CutPrefix(n, "p:"); ok && filepath.IsAbs(d) {
+		// Rooted without a volume ("/r/app") counts too: filepath.IsAbs
+		// is false for it on Windows.
+		if d, ok := strings.CutPrefix(n, "p:"); ok && (filepath.IsAbs(d) || strings.HasPrefix(d, "/")) {
 			if r, err := filepath.Rel(root, d); err == nil {
 				if r = filepath.ToSlash(r); r == "." {
 					r = ""
@@ -891,11 +893,20 @@ func gradleClasspath(ctx context.Context, j *jdk, root, tmp string) (string, str
 	if len(jdks) > 3 {
 		jdks = jdks[:3]
 	}
+	why := ""
 	for _, jj := range jdks {
-		if cp, note, ok := gradleClasspathWith(ctx, jj, runner, root, script, out); ok {
+		cp, note, ok := gradleClasspathWith(ctx, jj, runner, root, script, out)
+		if ok {
 			b, _ := readGradleOut(out)
 			return cp, note, parseGradleClasspath(string(b), root)
 		}
+		if note != "" {
+			why = note
+		}
+	}
+	if why != "" {
+		// Gradle's own last error line: what to fix.
+		return "", "Gradle classpath not resolvable (" + why + "); external types unresolved", nil
 	}
 	return "", "Gradle classpath not resolvable; external types unresolved", nil
 }
@@ -936,6 +947,7 @@ func readGradleOut(out string) ([]byte, error) {
 }
 
 func gradleClasspathWith(ctx context.Context, j *jdk, runner, root, script, out string) (string, string, bool) {
+	why := ""
 	for _, offline := range []bool{true, false} {
 		removeGradleOut(out)
 		args := []string{"-q", "--continue", "--no-configuration-cache", "-I", script, "-Dgrove.cp.out=" + out, "groveClasspath"}
@@ -945,7 +957,12 @@ func gradleClasspathWith(ctx context.Context, j *jdk, runner, root, script, out 
 		cmd := exec.CommandContext(ctx, runner, args...)
 		cmd.Dir = root
 		cmd.Env = j.env()
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
 		runErr := cmd.Run()
+		if runErr != nil {
+			why = gradleErrorLine(stderr.String(), runErr)
+		}
 		b, err := readGradleOut(out)
 		if err != nil {
 			if runErr == nil && errors.Is(err, fs.ErrNotExist) {
@@ -965,7 +982,41 @@ func gradleClasspathWith(ctx context.Context, j *jdk, runner, root, script, out 
 			return "", "", true
 		}
 	}
-	return "", "", false
+	return "", why, false
+}
+
+// gradleErrorLine is the first line of Gradle's failure report ("* What
+// went wrong:" is followed by it), else the last non-empty stderr line,
+// else the process error; at most 200 bytes.
+func gradleErrorLine(stderr string, runErr error) string {
+	lines := strings.Split(strings.ReplaceAll(stderr, "\r\n", "\n"), "\n")
+	pick := ""
+	for i, l := range lines {
+		if strings.HasPrefix(strings.TrimSpace(l), "* What went wrong:") {
+			for _, n := range lines[i+1:] {
+				if n = strings.TrimSpace(n); n != "" {
+					pick = n
+					break
+				}
+			}
+			break
+		}
+	}
+	if pick == "" {
+		for i := len(lines) - 1; i >= 0; i-- {
+			if l := strings.TrimSpace(lines[i]); l != "" {
+				pick = l
+				break
+			}
+		}
+	}
+	if pick == "" {
+		pick = runErr.Error()
+	}
+	if len(pick) > 200 {
+		pick = pick[:200]
+	}
+	return pick
 }
 
 // javacClasspathCached reuses the last resolved classpath while the build
