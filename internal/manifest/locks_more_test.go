@@ -236,3 +236,20 @@ COCOAPODS: 1.15.2
 		"FirebaseMessaging@12.1.0 -> GoogleUtilities@8.1.0", "mine@0.1.0 -> AFNetworking@2.7.0",
 	})
 }
+
+// A feature's dependencies are declared by the manifest too: listed, and
+// said to belong to the feature. The project naming itself is not one.
+func TestVcpkgFeatureDependencies(t *testing.T) {
+	root := t.TempDir()
+	write(t, filepath.Join(root, "vcpkg.json"), `{"name":"app","dependencies":["pegtl"],"features":{"tests":{"description":"t","dependencies":["gtest",{"name":"app","features":["schemagen"]}]},"schemagen":{"description":"s","dependencies":["boost-program-options","pegtl"]}}}`)
+	checkLines(t, "vcpkg features", resolvedLines(ScanResolvedRepository(root)), []string{
+		"vcpkg pegtl - declared direct | no version stated: the vcpkg checkout decides it",
+		"vcpkg boost-program-options - declared direct | needed by the feature schemagen (built when the feature is on); no version stated: the vcpkg checkout decides it",
+		"vcpkg gtest - declared direct | needed by the feature tests (built when the feature is on); no version stated: the vcpkg checkout decides it",
+	})
+	// The older array form.
+	write(t, filepath.Join(root, "vcpkg.json"), `{"name":"app","dependencies":[],"features":[{"name":"net","dependencies":["curl"]}]}`)
+	checkLines(t, "vcpkg feature array", resolvedLines(ScanResolvedRepository(root)), []string{
+		"vcpkg curl - declared direct | needed by the feature net (built when the feature is on); no version stated: the vcpkg checkout decides it",
+	})
+}

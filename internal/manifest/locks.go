@@ -162,9 +162,32 @@ func pnpmVersion(v string) string {
 	return v
 }
 
+// pnpmLocalRef splits a reference to a directory: "file:dir" (relative to
+// the lockfile) or "link:dir" (relative to the importer), bare or after
+// the package's own name ("real@file:dir": a key of the packages section,
+// or what an alias locks to). name is "" for a bare reference.
+func pnpmLocalRef(v string) (name, kind, dir string, ok bool) {
+	v = strings.TrimPrefix(v, "/")
+	if i := strings.IndexByte(v, '('); i > 0 {
+		v = v[:i] // a peer suffix
+	}
+	for _, k := range []string{"file:", "link:"} {
+		if d, found := strings.CutPrefix(v, k); found {
+			return "", k, d, true
+		}
+		if i := strings.Index(v, "@"+k); i > 0 {
+			return v[:i], k, v[i+1+len(k):], true
+		}
+	}
+	return "", "", "", false
+}
+
 // pnpmPackageKey splits a key of the packages section: "name@1.0.0",
 // "/name@1.0.0" (v6), "/name/1.0.0" (v5), scoped names included.
 func pnpmPackageKey(k string) (name, version string) {
+	if n, kind, dir, ok := pnpmLocalRef(k); ok && n != "" {
+		return n, kind + dir // a directory of the repository, not a version
+	}
 	k = strings.TrimPrefix(k, "/")
 	if i := strings.IndexByte(k, '('); i > 0 {
 		k = k[:i] // a peer suffix: "a@1.0.0(p@2.0.0)"
@@ -273,10 +296,18 @@ func resolvedPNPM(root, dir, scope string) []Resolved {
 			v := strings.TrimPrefix(d.version, "/")
 			r.Name, r.Version = v[:at], v[at+1:]
 		}
-		if v, ok := strings.CutPrefix(d.version, "link:"); ok {
-			r.Version, r.Local, r.Note = "", true, "linked to "+v
-		} else if strings.HasPrefix(d.version, "file:") {
-			r.Version, r.Local, r.Note = "", true, "installed from "+strings.TrimPrefix(d.version, "file:")
+		// A directory of the repository: "link:dir", "file:dir", or an
+		// alias to one ("real@file:dir"). It has no version.
+		if real, kind, p, ok := pnpmLocalRef(d.version); ok {
+			if real != "" {
+				r.Name = real
+			}
+			r.Version, r.Local = "", true
+			if kind == "link:" {
+				r.Note = "linked to " + p
+			} else {
+				r.Note = localDirNote(root, lockDir, p)
+			}
 		}
 		seen[r.Name+"@"+r.Version] = true
 		out = append(out, r)
@@ -294,6 +325,17 @@ func resolvedPNPM(root, dir, scope string) []Resolved {
 			continue
 		}
 		n, v := pnpmPackageKey(l.key)
+		if p, local := strings.CutPrefix(v, "file:"); local {
+			// A package installed from a directory of the repository:
+			// first-party code, listed once, without a version.
+			if n == "" || seen[n+"@"] {
+				continue
+			}
+			seen[n+"@"] = true
+			out = append(out, Resolved{Scope: scope, Ecosystem: "npm", Name: n, Evidence: EvidenceLocked, Source: source,
+				Local: true, Note: localDirNote(root, lockDir, p)})
+			continue
+		}
 		if n == "" || seen[n+"@"+v] {
 			continue
 		}
@@ -375,6 +417,10 @@ func resolvedYarn(root, dir, scope string) []Resolved {
 					all = append(all, e)
 				}
 				bySpec[n+"@"+r] = e
+				// berry: "foo@portal:./lib::locator=..." is found by its range.
+				if bare, _, ok := strings.Cut(r, "::"); ok {
+					bySpec[n+"@"+bare] = e
+				}
 			}
 			if e != nil {
 				cur = []*entry{e}
@@ -392,12 +438,21 @@ func resolvedYarn(root, dir, scope string) []Resolved {
 		}
 	}
 	ranges, dev := npmRanges(dir)
+	forced := yarnResolutions(lockDir)
 	var out []Resolved
 	directSeen := map[*entry]bool{}
 	for n, rng := range ranges {
 		e := bySpec[n+"@"+rng]
 		if e == nil {
 			e = bySpec[n+"@npm:"+rng]
+		}
+		if e == nil {
+			// The root package.json's "resolutions" forces another range.
+			if f, ok := forced[n]; ok && f != rng {
+				if e = bySpec[n+"@"+f]; e == nil {
+					e = bySpec[n+"@npm:"+f]
+				}
+			}
 		}
 		if e == nil {
 			continue
@@ -407,6 +462,12 @@ func resolvedYarn(root, dir, scope string) []Resolved {
 			Source: source, Path: "node_modules/" + n, Direct: true, Dev: dev[n], Note: e.note}
 		if strings.HasPrefix(rng, "workspace:") || strings.HasPrefix(rng, "file:") || strings.HasPrefix(rng, "link:") || strings.HasPrefix(rng, "portal:") {
 			r.Version, r.Local, r.Note = "", true, "a workspace or local package"
+			// A directory, relative to this unit: the graph names it so.
+			for _, k := range []string{"portal:", "link:"} {
+				if d, ok := strings.CutPrefix(rng, k); ok {
+					r.Note = "linked to " + d
+				}
+			}
 		}
 		out = append(out, r)
 	}

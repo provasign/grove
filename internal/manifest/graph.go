@@ -2,6 +2,7 @@ package manifest
 
 import (
 	"encoding/json"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -364,14 +365,15 @@ func (g *graphScan) pnpmGraph(dir, scope string) {
 		}
 	}
 	// target names a resolved version string as a node: "1.2.3(peer@1)",
-	// an alias "real@1.2.3", or "link:../x" (a workspace unit relative to
-	// the importer).
+	// an alias "real@1.2.3", "link:../x" (a workspace unit relative to
+	// the importer), or "file:x" (a directory relative to the lockfile),
+	// the last two also as an alias's target ("real@file:x").
 	target := func(importer, name, v string) GraphNode {
-		if l, ok := strings.CutPrefix(v, "link:"); ok {
-			return unitNode("npm", joinUnit(scope, path.Join(importer, l)))
-		}
-		if strings.HasPrefix(v, "file:") {
-			return unitNode("npm", joinUnit(scope, path.Join(importer, strings.TrimPrefix(v, "file:"))))
+		if _, kind, p, ok := pnpmLocalRef(v); ok {
+			if kind == "link:" {
+				return unitNode("npm", joinUnit(scope, path.Join(importer, p)))
+			}
+			return unitNode("npm", joinUnit(scope, p))
 		}
 		v = pnpmVersion(strings.TrimPrefix(v, "/"))
 		if at := strings.LastIndexByte(v, '@'); at > 0 && !strings.Contains(v, ":") {
@@ -460,6 +462,9 @@ func (g *graphScan) pnpmGraph(dir, scope string) {
 		case 2:
 			n, v := pnpmPackageKey(l.key)
 			from, group = GraphNode{Ecosystem: "npm", Name: n, Version: v}, ""
+			if p, local := strings.CutPrefix(v, "file:"); local {
+				from = unitNode("npm", joinUnit(scope, p)) // a directory of the repository
+			}
 		case 4:
 			group = l.key
 		case 6:
@@ -471,7 +476,7 @@ func (g *graphScan) pnpmGraph(dir, scope string) {
 			default:
 				continue
 			}
-			if from.Name == "" || l.value == "" {
+			if (from.Name == "" && from.Unit == "") || l.value == "" {
 				continue
 			}
 			g.add(GraphEdge{Scope: scope, From: from, To: target(".", l.key, l.value), Kind: kind, Source: source})
@@ -532,6 +537,15 @@ func parseYarnLock(data []byte) *yarnLock {
 					y.all = append(y.all, cur)
 				}
 				y.bySpec[n+"@"+r] = cur
+				// berry keys a directory dependency by its range and the
+				// package that asks for it ("foo@portal:./lib::locator=..."):
+				// the range alone finds it, and it is that directory.
+				if bare, locator, ok := strings.Cut(r, "::"); ok {
+					y.bySpec[n+"@"+bare] = cur
+					if d, local := yarnLocalDir(bare, locator); local && cur.workspace == "" {
+						cur.workspace = d
+					}
+				}
 			}
 			continue
 		}
@@ -595,6 +609,27 @@ func (y *yarnLock) lookup(name, rng string) *yarnEntry {
 		return y.lookup(name, r)
 	}
 	return nil
+}
+
+// yarnLocalDir is the directory a "portal:" or "link:" range names,
+// relative to the lockfile. The range is relative to the workspace that
+// asks for it, which the locator names
+// ("locator=member%40workspace%3Apackages%2Fmember").
+func yarnLocalDir(rng, locator string) (string, bool) {
+	for _, k := range []string{"portal:", "link:"} {
+		d, ok := strings.CutPrefix(rng, k)
+		if !ok {
+			continue
+		}
+		from := "."
+		if loc, err := url.QueryUnescape(strings.TrimPrefix(locator, "locator=")); err == nil {
+			if i := strings.Index(loc, "@workspace:"); i > 0 {
+				from = loc[i+len("@workspace:"):]
+			}
+		}
+		return path.Clean(path.Join(from, d)), true
+	}
+	return "", false
 }
 
 // yarnResolutions reads package.json "resolutions", keyed by the package

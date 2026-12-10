@@ -339,3 +339,166 @@ func TestComposerAndCargoLookups(t *testing.T) {
 		t.Errorf("syn = %+v %v", d, ok)
 	}
 }
+
+// A package pnpm installs from a directory of the repository ("file:dir",
+// relative to the lockfile) is first-party code: listed once, local, with
+// no version, also when it is an alias's target or only a transitive
+// dependency; its edges start and end at that directory.
+func TestPNPMDirectoryPackagesAreLocal(t *testing.T) {
+	root := t.TempDir()
+	write(t, filepath.Join(root, "package.json"), `{"name":"ws"}`)
+	write(t, filepath.Join(root, "play/app/package.json"), `{"name":"app","dependencies":{"dep-a":"file:../dep-a","stream":"file:../dep-b"}}`)
+	write(t, filepath.Join(root, "play/dep-a/package.json"), `{"name":"dep-a","dependencies":{"dep-c":"file:../dep-c","left-pad":"1.3.0"}}`)
+	write(t, filepath.Join(root, "play/dep-b/package.json"), `{"name":"@x/dep-b"}`)
+	write(t, filepath.Join(root, "play/dep-c/package.json"), `{"name":"dep-c"}`)
+	write(t, filepath.Join(root, "pnpm-lock.yaml"), `lockfileVersion: '9.0'
+
+importers:
+
+  .: {}
+
+  play/app:
+    dependencies:
+      dep-a:
+        specifier: file:../dep-a
+        version: file:play/dep-a
+      stream:
+        specifier: file:../dep-b
+        version: '@x/dep-b@file:play/dep-b'
+
+packages:
+
+  '@x/dep-b@file:play/dep-b':
+    resolution: {directory: play/dep-b, type: directory}
+
+  dep-a@file:play/dep-a:
+    resolution: {directory: play/dep-a, type: directory}
+
+  dep-c@file:play/dep-c:
+    resolution: {directory: play/dep-c, type: directory}
+
+  left-pad@1.3.0:
+    resolution: {integrity: sha512-x}
+
+snapshots:
+
+  '@x/dep-b@file:play/dep-b': {}
+
+  dep-a@file:play/dep-a:
+    dependencies:
+      dep-c: file:play/dep-c
+      left-pad: 1.3.0
+
+  dep-c@file:play/dep-c: {}
+
+  left-pad@1.3.0: {}
+`)
+	rs := ScanResolved(root)
+	for _, r := range rs {
+		if strings.Contains(r.Version, "file:") || strings.Contains(r.Name, "file:") {
+			t.Errorf("a directory is not a version: %+v", r)
+		}
+	}
+	for _, c := range []struct{ scope, name, dir string }{
+		{"play/app", "dep-a", "play/dep-a"},
+		{"play/app", "@x/dep-b", "play/dep-b"}, // the alias "stream" installs @x/dep-b
+		{"", "dep-c", "play/dep-c"},            // only a dependency of dep-a
+	} {
+		var got *Resolved
+		for i := range rs {
+			if rs[i].Scope == c.scope && rs[i].Name == c.name {
+				got = &rs[i]
+			}
+		}
+		if got == nil || !got.Local || got.Version != "" || got.Note != "the directory "+c.dir+" in this repository" {
+			t.Errorf("%s in %q = %+v", c.name, c.scope, got)
+		}
+	}
+	if findResolved(rs, "play/app", "stream", "node_modules/stream") != nil {
+		t.Errorf("the alias is not a package: %+v", rs)
+	}
+	edges, _ := ScanGraphRepository(root)
+	has := func(from, to GraphNode) bool {
+		for _, e := range edges {
+			if e.From.Unit == from.Unit && e.From.Name == from.Name && e.To.Unit == to.Unit && e.To.Name == to.Name && e.To.Version == to.Version {
+				return true
+			}
+		}
+		return false
+	}
+	unit := func(d string) GraphNode { return GraphNode{Ecosystem: "npm", Unit: d} }
+	for _, e := range [][2]GraphNode{
+		{unit("play/app"), unit("play/dep-a")},
+		{unit("play/app"), unit("play/dep-b")},
+		{unit("play/dep-a"), unit("play/dep-c")},
+		{unit("play/dep-a"), {Ecosystem: "npm", Name: "left-pad", Version: "1.3.0"}},
+	} {
+		if !has(e[0], e[1]) {
+			t.Errorf("edge %+v -> %+v missing in %+v", e[0], e[1], edges)
+		}
+	}
+	for _, e := range edges {
+		if strings.Contains(e.From.Version+e.To.Version+e.From.Name+e.To.Name, "file:") {
+			t.Errorf("an edge names a directory as a package: %+v", e)
+		}
+	}
+}
+
+// yarn berry: a dependency the root's "resolutions" forces to another
+// range, and a "portal:" directory keyed with its locator, are both in
+// the lockfile: the unit is locked, and the directory is a local package.
+func TestYarnResolutionsAndPortalAreLocked(t *testing.T) {
+	root := t.TempDir()
+	write(t, filepath.Join(root, "package.json"), `{"name":"ws","workspaces":["packages/*"],"resolutions":{"@types/node":"18.x"}}`)
+	write(t, filepath.Join(root, "packages/a/package.json"), `{"name":"a","devDependencies":{"@types/node":"*"}}`)
+	write(t, filepath.Join(root, "yarn.lock"), `__metadata:
+  version: 8
+
+"@types/node@npm:18.x":
+  version: 18.19.130
+  resolution: "@types/node@npm:18.19.130"
+  languageName: node
+  linkType: hard
+
+"a@workspace:packages/a":
+  version: 0.0.0-use.local
+  resolution: "a@workspace:packages/a"
+  dependencies:
+    "@types/node": "npm:*"
+  languageName: unknown
+  linkType: soft
+`)
+	write(t, filepath.Join(root, "e2e/pnp/package.json"), `{"dependencies":{"foo":"portal:./lib"}}`)
+	write(t, filepath.Join(root, "e2e/pnp/lib/package.json"), `{"name":"foo"}`)
+	write(t, filepath.Join(root, "e2e/pnp/yarn.lock"), `__metadata:
+  version: 8
+
+"foo@portal:./lib::locator=root-workspace-0b6124%40workspace%3A.":
+  version: 0.0.0-use.local
+  resolution: "foo@portal:./lib::locator=root-workspace-0b6124%40workspace%3A."
+  languageName: node
+  linkType: soft
+
+"root-workspace-0b6124@workspace:.":
+  version: 0.0.0-use.local
+  resolution: "root-workspace-0b6124@workspace:."
+  dependencies:
+    foo: "portal:./lib"
+  languageName: unknown
+  linkType: soft
+`)
+	rs := ScanResolvedRepository(root)
+	if n := findResolved(rs, "packages/a", "@types/node", "node_modules/@types/node"); n == nil || n.Version != "18.19.130" {
+		t.Errorf("the forced @types/node = %+v", n)
+	}
+	if f := findResolved(rs, "e2e/pnp", "foo", "node_modules/foo"); f == nil || !f.Local || f.Version != "" {
+		t.Errorf("the portal package = %+v", f)
+	}
+	for _, u := range UnlockedManifests(root) {
+		t.Errorf("reported as unlocked: %+v", u)
+	}
+	_, gaps := ScanGraphRepository(root)
+	for _, gp := range gaps {
+		t.Errorf("graph gap: %+v", gp)
+	}
+}

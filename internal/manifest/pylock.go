@@ -71,6 +71,61 @@ func resolvedPylock(dir, scope string, direct map[string]bool) []Resolved {
 	return out
 }
 
+// supersededPylocks names the PEP 751 lockfiles in dir that are not read
+// because another lockfile there is (resolvedPython's order), when they
+// pin something that lockfile does not: a bill of materials says so.
+func supersededPylocks(dir, scope string) []SkippedDir {
+	files := pylockFiles(dir)
+	if len(files) == 0 {
+		return nil
+	}
+	primary := ""
+	for _, f := range []string{"poetry.lock", "uv.lock", "Pipfile.lock"} {
+		if _, err := os.Stat(filepath.Join(dir, f)); err == nil {
+			primary = f
+			break
+		}
+	}
+	if primary == "" {
+		return nil
+	}
+	have := map[string]bool{}
+	for _, r := range resolvedPython(dir, scope, true) {
+		if r.Evidence == EvidenceLocked {
+			have[r.Name+"@"+r.Version] = true
+		}
+	}
+	if len(have) == 0 {
+		return nil // the other lockfile lists nothing: pylock.toml is what is read
+	}
+	var out []SkippedDir
+	for _, f := range files {
+		pkgs, err := readPylock(dir, f)
+		if err != nil {
+			continue
+		}
+		var differ []string
+		for _, p := range pkgs {
+			n := normalizePyName(p.Name)
+			if p.Directory == nil && n != "" && !have[n+"@"+p.Version] {
+				differ = append(differ, n+" "+p.Version)
+			}
+		}
+		if len(differ) == 0 {
+			continue
+		}
+		sort.Strings(differ)
+		more := ""
+		if len(differ) > 3 {
+			more = " and " + itoa(len(differ)-3) + " more"
+			differ = differ[:3]
+		}
+		out = append(out, SkippedDir{Dir: joinScope(scope, f),
+			Reason: primary + " is read in its place; it alone pins " + strings.Join(differ, ", ") + more})
+	}
+	return out
+}
+
 func (g *graphScan) pylockGraph(dir, scope string) {
 	for _, file := range pylockFiles(dir) {
 		source := joinScope(scope, file)
