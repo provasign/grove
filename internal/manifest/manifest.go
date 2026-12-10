@@ -298,12 +298,19 @@ type SkippedDir struct {
 // out that hold build files, so a bill of materials can name them.
 func SkippedManifestDirs(root string) []SkippedDir {
 	root = filepath.Clean(root)
-	_, skipped := walkManifestDirs(root, false)
+	dirs, skipped := walkManifestDirs(root, false)
 	var out []SkippedDir
 	for _, s := range skipped {
 		if holdsManifest(filepath.Join(root, filepath.FromSlash(s.Dir))) {
 			out = append(out, s)
 		}
+	}
+	for _, dir := range append([]string{root}, dirs...) {
+		scope := filepath.ToSlash(relOr(root, dir))
+		if scope == "." {
+			scope = ""
+		}
+		out = append(out, supersededPylocks(dir, scope)...)
 	}
 	return out
 }

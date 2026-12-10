@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+## v0.68.1 - 2026-12-10
+
+**Fixes** (from an independent check of the bill-of-materials readers on 22 repositories)
+- **A package pnpm installs from a directory of the repository is first-party code.** A `name@file:dir` key of `pnpm-lock.yaml`, and an alias to one (`stream: '@x/dep@file:dir'`), were listed as packages whose version was the directory, and their edges started at a directory joined to the importer twice. They are local packages with no version, named once, and their edges start and end at that directory. On vite: 133 wrong packages and 151 wrong units gone, no package lost.
+- **vcpkg feature dependencies are listed.** `features.<name>.dependencies` of `vcpkg.json` (object or array form) are declared by the manifest too; each says which feature needs it. The project naming itself to turn a feature on is not a package.
+- **A `pylock.toml` left unread beside another Python lockfile is named** (`SkippedManifestDirs`) when it pins something that lockfile does not, with the first versions it alone pins. Which file is read does not change.
+- **Yarn: a dependency the root's `resolutions` forces to another range, and a `portal:` or `link:` directory, are found in the lockfile.** A workspace whose only dependency was forced, and a project whose own `yarn.lock` holds only local directories, were reported as covered by no lockfile, and the directories as dependencies missing from it. The directory is a local package and an edge of the graph.
+
+No ResolverVersion change: these files are read when the bill of materials is written.
+
 ## v0.68.0 - 2026-12-10
 
 **Fixes**

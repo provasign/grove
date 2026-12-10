@@ -517,7 +517,9 @@ func resolvedVcpkg(dir, scope string) []Resolved {
 		return nil
 	}
 	var manifest struct {
+		Name         string            `json:"name"`
 		Dependencies []json.RawMessage `json:"dependencies"`
+		Features     json.RawMessage   `json:"features"`
 		Overrides    []struct {
 			Name    string `json:"name"`
 			Version string `json:"version"`
@@ -535,7 +537,9 @@ func resolvedVcpkg(dir, scope string) []Resolved {
 	atBaseline := vcpkgBaselineVersions(dir, scope, manifest.Baseline)
 	var out []Resolved
 	seen := map[string]bool{}
-	for _, raw := range manifest.Dependencies {
+	// add lists one entry of a "dependencies" array; feature is the
+	// feature that needs it ("" for the project's own dependencies).
+	add := func(raw json.RawMessage, feature string) {
 		var name string
 		var obj struct {
 			Name    string `json:"name"`
@@ -544,12 +548,13 @@ func resolvedVcpkg(dir, scope string) []Resolved {
 		}
 		if json.Unmarshal(raw, &name) != nil {
 			if json.Unmarshal(raw, &obj) != nil {
-				continue
+				return
 			}
 			name = obj.Name
 		}
-		if name == "" || seen[name] {
-			continue
+		// The project naming itself turns its own features on.
+		if name == "" || name == manifest.Name || seen[name] {
+			return
 		}
 		seen[name] = true
 		r := Resolved{Scope: scope, Ecosystem: "vcpkg", Name: name, Source: source, Direct: true, Dev: obj.Host}
@@ -575,8 +580,53 @@ func resolvedVcpkg(dir, scope string) []Resolved {
 			r.Evidence = EvidenceDeclared
 			r.Note = "no version stated: the vcpkg checkout decides it"
 		}
+		if feature != "" {
+			r.Note = "needed by the feature " + feature + " (built when the feature is on); " + r.Note
+		}
 		out = append(out, r)
 	}
+	for _, raw := range manifest.Dependencies {
+		add(raw, "")
+	}
+	// A feature's dependencies are built when the feature is on (a
+	// default feature, or one the build asks for): the manifest declares
+	// them all the same.
+	for _, f := range vcpkgFeatures(manifest.Features) {
+		for _, raw := range f.deps {
+			add(raw, f.name)
+		}
+	}
+	return out
+}
+
+type vcpkgFeature struct {
+	name string
+	deps []json.RawMessage
+}
+
+// vcpkgFeatures reads "features" in either form vcpkg takes: an object
+// keyed by feature name, or an array of objects with a "name".
+func vcpkgFeatures(raw json.RawMessage) []vcpkgFeature {
+	type body struct {
+		Name         string            `json:"name"`
+		Dependencies []json.RawMessage `json:"dependencies"`
+	}
+	var out []vcpkgFeature
+	var byName map[string]body
+	if json.Unmarshal(raw, &byName) == nil {
+		for n, b := range byName {
+			out = append(out, vcpkgFeature{n, b.Dependencies})
+		}
+	} else {
+		var list []body
+		if json.Unmarshal(raw, &list) != nil {
+			return nil
+		}
+		for _, b := range list {
+			out = append(out, vcpkgFeature{b.Name, b.Dependencies})
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].name < out[j].name })
 	return out
 }
 

@@ -138,4 +138,20 @@ version = "2022.9.24"
 	checkLines(t, "Pipfile.lock wins", resolvedLines(ScanResolvedRepository(root)), []string{
 		"pypi certifi 2026.10.23 locked",
 	})
+	// The file left unread is named, with what it alone pins.
+	var got []string
+	for _, s := range SkippedManifestDirs(root) {
+		got = append(got, s.Dir+": "+s.Reason)
+	}
+	checkLines(t, "not read", got, []string{"pylock.toml: Pipfile.lock is read in its place; it alone pins certifi 2022.9.24"})
+}
+
+// A pylock.toml that pins what the lockfile beside it pins is not named.
+func TestPylockAgreeingWithPipfileLockIsNotNamed(t *testing.T) {
+	root := t.TempDir()
+	write(t, filepath.Join(root, "Pipfile.lock"), `{"_meta": {}, "default": {"certifi": {"version": "==2026.10.23"}}, "develop": {}}`)
+	write(t, filepath.Join(root, "pylock.toml"), "lock-version = \"1.0\"\n\n[[packages]]\nname = \"certifi\"\nversion = \"2026.10.23\"\n")
+	if s := SkippedManifestDirs(root); len(s) != 0 {
+		t.Errorf("named: %+v", s)
+	}
 }
