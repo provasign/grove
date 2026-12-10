@@ -932,6 +932,73 @@ func goSemanticPackageEdges(root, pkgPath, dir string, files []string, symbolIdx
 		}
 	}
 
+	// projectRefsInInitializer records, on a package-level variable, the
+	// project's functions its initializer calls or takes as values,
+	// closures included (cobra's `var stashCmd = &cobra.Command{RunE:
+	// func(...) error { cc := initCharmClient() ... }}`): without them
+	// such a function had no caller at all, and whatever reaches the
+	// variable did not reach what its closures call.
+	projectRefsInInitializer := func(ownerID string, values []ast.Expr) bool {
+		recorded := false
+		called := map[token.Pos]bool{}
+		for _, v := range values {
+			ast.Inspect(v, func(inner ast.Node) bool {
+				switch n := inner.(type) {
+				case *ast.CallExpr:
+					called[goCalledName(n.Fun)] = true
+					if callee, ok := goResolveCall(dir, n.Fun, info, symbolIdx, pkgDirsByImport, pkg); ok && callee.ID != ownerID {
+						line, col := lines(goCalledName(n.Fun))
+						pe.add(core.Edge{From: ownerID, To: callee.ID, Type: core.EdgeCalls,
+							Confidence: 0.99, Source: core.EvidenceSourceNative}, line, col)
+						recorded = true
+					}
+				case *ast.Ident:
+					if fnObj, ok := info.Uses[n].(*types.Func); ok && !called[n.Pos()] {
+						if target, ok := goSymbolForFunc(dir, fnObj, symbolIdx, pkgDirsByImport, pkg); ok && target.ID != ownerID {
+							line, col := lines(n.Pos())
+							pe.add(core.Edge{From: ownerID, To: target.ID, Type: core.EdgeReads,
+								Confidence: 0.99, Source: core.EvidenceSourceNative}, line, col)
+							recorded = true
+						}
+					}
+				}
+				return true
+			})
+		}
+		return recorded
+	}
+	// codeVars: the package-level variables whose initializer holds
+	// project code, by their object. A function reading one reaches that
+	// code (rootCmd.AddCommand(stashCmd)), so the read is recorded; other
+	// variables' reads are not, which keeps the graph to what reachability
+	// needs.
+	codeVars := map[types.Object]string{}
+	for fi, file := range parsed {
+		relPath := files[fi]
+		for _, d := range file.Decls {
+			gd, ok := d.(*ast.GenDecl)
+			if !ok || gd.Tok != token.VAR {
+				continue
+			}
+			for _, sp := range gd.Specs {
+				vs, ok := sp.(*ast.ValueSpec)
+				if !ok || len(vs.Names) == 0 || len(vs.Values) == 0 {
+					continue
+				}
+				line, _ := lines(vs.Names[0].Pos())
+				owner, ok := symbolIdx.byFileValue[fmt.Sprintf("%s\x00%s\x00%d", relPath, vs.Names[0].Name, line)]
+				if !ok {
+					continue
+				}
+				if projectRefsInInitializer(owner.ID, vs.Values) && len(vs.Names) == 1 {
+					if obj := info.Defs[vs.Names[0]]; obj != nil {
+						codeVars[obj] = owner.ID
+					}
+				}
+			}
+		}
+	}
+
 	for fi, file := range parsed {
 		relPath := files[fi]
 		ast.Inspect(file, func(node ast.Node) bool {
@@ -1135,6 +1202,11 @@ func goSemanticPackageEdges(root, pkgPath, dir string, files []string, symbolIdx
 						}
 					}
 				case *ast.Ident:
+					if varID, ok := codeVars[info.Uses[n]]; ok && varID != caller.ID {
+						line, col := lines(n.Pos())
+						pe.add(core.Edge{From: caller.ID, To: varID, Type: core.EdgeReads,
+							Confidence: 0.99, Source: core.EvidenceSourceNative}, line, col)
+					}
 					if fnObj, ok := info.Uses[n].(*types.Func); ok && !called[n.Pos()] {
 						if target, ok := goSymbolForFunc(dir, fnObj, symbolIdx, pkgDirsByImport, pkg); ok && target.ID != caller.ID {
 							line, col := lines(n.Pos())
@@ -1238,10 +1310,37 @@ func goExternalIfaceCallKey(expr ast.Expr, info *types.Info, pkgDirsByImport map
 		return "", false
 	}
 	obj := named.Obj()
-	if obj == nil || obj.Pkg() == nil || len(pkgDirsByImport[obj.Pkg().Path()]) > 0 {
-		return "", false // error, or a project interface (resolved by dispatch)
+	if obj == nil || obj.Pkg() == nil {
+		return "", false // error
+	}
+	if len(pkgDirsByImport[obj.Pkg().Path()]) > 0 {
+		// A project interface: its own methods are resolved by dispatch.
+		// A method it takes from a library interface (`type Master
+		// io.ReadWriter`, `interface{ io.Reader; Close() }`) has no project
+		// member to dispatch through: key the call by the library
+		// interface that declares the method.
+		return goDeclaringIfaceKey(selection.Obj(), pkgDirsByImport)
 	}
 	return obj.Pkg().Path() + "." + obj.Name() + "." + selection.Obj().Name(), true
+}
+
+// goDeclaringIfaceKey keys an interface method by the library interface
+// that declares it ("io.Reader.Read"), or false when a project package
+// declares it.
+func goDeclaringIfaceKey(m types.Object, pkgDirsByImport map[string][]string) (string, bool) {
+	fn, ok := m.(*types.Func)
+	if !ok || fn.Pkg() == nil || len(pkgDirsByImport[fn.Pkg().Path()]) > 0 {
+		return "", false
+	}
+	recv := fn.Type().(*types.Signature).Recv()
+	if recv == nil {
+		return "", false
+	}
+	named, ok := recv.Type().(*types.Named)
+	if !ok || named.Obj() == nil || named.Obj().Pkg() == nil {
+		return "", false
+	}
+	return named.Obj().Pkg().Path() + "." + named.Obj().Name() + "." + fn.Name(), true
 }
 
 // goCompositeLitType is the named type a composite literal spells

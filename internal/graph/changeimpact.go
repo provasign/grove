@@ -1687,12 +1687,43 @@ func goParamTokens(inner string) []string {
 			out[i] = "func"
 			continue
 		}
-		out[i] = bareTypeToken(t)
+		out[i] = bareTypeToken(goUnqualified(t))
 		if out[i] == "" {
 			return nil
 		}
 	}
 	return out
+}
+
+// goUnqualified drops package qualifiers from a Go type expression, keeping
+// its shape: "[]*age.Stanza" -> "[]*Stanza", "map[string]http.Header" ->
+// "map[string]Header". An implementation in another package spells the
+// interface's parameter types with the qualifier; bareTypeToken alone cut
+// everything before the last dot, so "[]*age.Stanza" became "Stanza" and
+// never matched the interface's "[]*Stanza".
+func goUnqualified(t string) string {
+	var b strings.Builder
+	start := 0
+	for i := 0; i < len(t); i++ {
+		c := t[i]
+		if c == '.' {
+			// Drop the identifier just written before the dot.
+			j := i
+			for j > start && isGoIdentByte(t[j-1]) {
+				j--
+			}
+			if j < i {
+				b.WriteString(t[start:j])
+				start = i + 1
+			}
+		}
+	}
+	b.WriteString(t[start:])
+	return b.String()
+}
+
+func isGoIdentByte(c byte) bool {
+	return c == '_' || c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= 0x80
 }
 
 // parenthesizedAt returns the content and closing offset of the balanced
