@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+## v0.69.0 - 2026-12-11
+
+From a 41-project matrix (every supported ecosystem, with and without a lockfile, installed or not), checked against each package manager's own answer.
+
+**A dependency list no longer reads as whole when it is not**
+- **A Go module written for Go below 1.17, or one that is not tidy.** Such a `go.mod` names direct requirements only, or lacks modules its imports need; the list was reported as whole with 1 of 26 modules. The Go pass now asks the go command for the build list (`go list -m all`, read-only, no `go.work`) and records it (`.grove/go-modules.json`); dependency answers read it, and the module graph follows it. `vendor/modules.txt` is read the same way. When the go command cannot answer, or the module has neither, `UnlockedManifests` names the `go.mod` with the reason.
+- **A Maven or Gradle build below the root that the root's build does not include** (a `pom.xml` that is no module of the root pom; a build in a subdirectory of a repository with none at its root) is asked for its own classpath, at most 6 of them, and its contexts are recorded under its directory. Test fixtures (`src/test`, `src/it`, `resources`, `testdata`) are not builds. Java files there were typed without library types before.
+- **A build context the build tool could not resolve is in the classpath record's note.** Gradle configurations that failed were recorded per context with an empty note, so the classpath read as whole.
+- **No JDK**: the classpath record is written with the reason and the fix (`NoJDKNote`), not left absent, also when no build tool is installed either and the Java pass does not run.
+- **`packages.config`** (older C# projects) is read: every package at one version.
+
+**Read from what is on disk, each package marked with how it is known**
+- **JavaScript with no lockfile**: `node_modules/.package-lock.json` (npm 7+), `node_modules/.pnpm/lock.yaml`, or each installed package's own `package.json` resolved as Node resolves it (Yarn 1, older npm), with edges, direct and dev marks. `EvidenceObserved`, note `InstalledNote`. The package.json walk reads only a tree a package manager wrote (`.yarn-integrity`, `.yarn-state.yml`, `.modules.yaml`, or the `_resolved` and `_id` npm before 7 stamps): a `node_modules` directory kept in the repository as a test fixture is not an installed tree.
+- **`npm-shrinkwrap.json`** is a lockfile (it wins over `package-lock.json`, as in npm). A workspace member's own dependency is direct.
+- **Composer** `vendor/composer/installed.json` (with edges); **SwiftPM** `.build/workspace-state.json`, and the checkouts' own `Package.swift` give Swift's edges, also beside a `Package.resolved`; **CocoaPods** `Pods/Manifest.lock`; **Gradle** `gradle.lockfile`; a **virtual environment's** `Requires-Dist` gives Python's edges when there is no lockfile.
+- **pip-compile and `uv pip compile` output is a lockfile** (`EvidenceLocked`); its inputs name the direct packages.
+- **With only a build file, the packages it names are listed** (`Resolved.Asks`: the versions it accepts, as written; `Version` only when that is one exact version): `package.json`, `Cargo.toml`, `composer.json`, `pyproject.toml`, `requirements.txt`, `Package.swift`, `Podfile`, `pom.xml`, `build.gradle`. `UnlockedManifests` says, for each build file no lockfile pins, what is listed all the same: read as installed on this machine, or only the packages it names. Not listed: a package the repository itself builds (a module naming its sibling, an example naming the project), a Python requirement a lockfile in a directory above pins, a Maven artifact whose name is a property. Gradle dependencies written on one line (`dependencies { implementation 'g:a:1'; ... }`) are matched.
+
+**API**: `BuildDirs`, `RecordGoModules`, `GoModules`, `InstalledNote`; `Resolved.Asks`.
+
+**ResolverVersion bumped (v74)**: an existing index rebuilds once (the Java classpath of nested builds changes what javac resolves).
+
 ## v0.68.1 - 2026-12-10
 
 **Fixes** (from an independent check of the bill-of-materials readers on 22 repositories)

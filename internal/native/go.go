@@ -109,6 +109,88 @@ func ensureGOROOT() {
 	})
 }
 
+// recordGoModules asks the go command for the root module's build list
+// when go.mod does not hold it: a go.mod written for Go below 1.17 (direct
+// requirements only), or one the listing shows is not tidy (an import no
+// required module provides, a missing go.sum entry). The list is the
+// repository's own (no go.work), read-only, and recorded for dependency
+// answers; a failure is recorded with its reason. A vendored module list
+// (vendor/modules.txt) already is the whole list.
+func recordGoModules(ctx context.Context, root string, listed []byte) {
+	var rec manifest.GoModules
+	defer func() { manifest.WriteGoModules(root, rec) }()
+	if _, err := os.Stat(filepath.Join(root, "vendor", "modules.txt")); err == nil {
+		return
+	}
+	_, old := manifest.GoModDirectOnly(root)
+	untidy := goListUntidy(listed)
+	if !old && untidy == "" {
+		return
+	}
+	cmd := goCommand(ctx, root, "list", "-m", "-json", "all")
+	cmd.Env = append(withoutEnv(cmd.Env, "GOWORK"), "GOWORK=off")
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		reason := strings.Join(strings.Fields(strings.SplitN(strings.TrimSpace(stderr.String()), "\n", 2)[0]), " ")
+		if untidy != "" {
+			reason = untidy
+		}
+		rec.Problem = "go.mod does not list every module the build needs, and the go command could not list them: " + reason
+		return
+	}
+	dec := json.NewDecoder(bytesReader(out))
+	for {
+		var m struct {
+			Path, Version  string
+			Main, Indirect bool
+			Replace        *struct{ Path, Version string }
+		}
+		if err := dec.Decode(&m); err != nil {
+			break
+		}
+		if m.Main || m.Path == "" {
+			continue
+		}
+		u := manifest.GoModuleUsed{Path: m.Path, Version: m.Version, Indirect: m.Indirect}
+		if m.Replace != nil {
+			u.Version, u.Dir = m.Replace.Version, m.Replace.Version == ""
+		}
+		rec.Modules = append(rec.Modules, u)
+	}
+	if untidy != "" {
+		// The build list loaded, but an import still has no module.
+		rec.Problem = "go.mod is not tidy: " + untidy
+	}
+}
+
+// goListUntidy is the first load error of a listing that says go.mod or
+// go.sum lacks a module the code imports; "" when there is none.
+func goListUntidy(out []byte) string {
+	dec := json.NewDecoder(bytesReader(out))
+	for {
+		var pkg goListPackage
+		if err := dec.Decode(&pkg); err != nil {
+			return ""
+		}
+		msgs := []string{}
+		if pkg.Error != nil {
+			msgs = append(msgs, pkg.Error.Err)
+		}
+		for _, e := range pkg.DepsErrors {
+			msgs = append(msgs, e.Err)
+		}
+		for _, m := range msgs {
+			if strings.Contains(m, "missing go.sum entry") || strings.Contains(m, "no required module provides package") ||
+				strings.Contains(m, "updates to go.mod needed") {
+				first := strings.Join(strings.Fields(strings.SplitN(m, "\n", 2)[0]), " ")
+				return strings.TrimSuffix(first, "; to add:")
+			}
+		}
+	}
+}
+
 // goListHasLoadErrors reports whether `go list -e -json` output carries a
 // package with a load error of its own or in its dependencies.
 func goListHasLoadErrors(out []byte) bool {
@@ -230,6 +312,7 @@ func (goAnalyzer) Analyze(ctx context.Context, req Request) Result {
 	} else {
 		manifest.WriteGoWorkspaceUsed(req.Root, "")
 	}
+	recordGoModules(ctx, req.Root, out)
 	dec := json.NewDecoder(bytesReader(out))
 	var pkgs []goListPackage
 	for {

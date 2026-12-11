@@ -169,13 +169,17 @@ func TestUnlockedMoreEcosystems(t *testing.T) {
 		got = append(got, u.File+": "+u.Reason)
 	}
 	sort.Strings(got)
-	checkLines(t, "unlocked", got, []string{"ios/Package.swift: no Package.resolved", "mac/Cartfile: no Cartfile.resolved",
-		"svc/api/deep/Podfile: no Podfile.lock"})
+	checkLines(t, "unlocked", got, []string{
+		"ios/Package.swift: no Package.resolved: the 1 package it names is listed, the packages it brings in are not",
+		"mac/Cartfile: no Cartfile.resolved",
+		"svc/api/deep/Podfile: no Podfile.lock: the 1 package it names is listed, the packages it brings in are not"})
 	write(t, filepath.Join(root, "ios", "Package.resolved"), `{"pins":[{"identity":"swift-log","location":"https://github.com/apple/swift-log","state":{"revision":"a","version":"1.5.0"}}],"version":2}`)
 	if rs := ScanResolved(root); len(rs) != 0 {
 		t.Errorf("the index's view read Package.resolved: %v", rs)
 	}
-	if rs := ScanResolvedRepository(root); len(rs) != 1 {
+	// The lockfile's package, and the pod only the Podfile names.
+	rs := ScanResolvedRepository(root)
+	if len(rs) != 2 || rs[0].Evidence != EvidenceLocked || rs[1].Asks == "" || rs[1].Version != "" {
 		t.Errorf("the repository's view: %v", rs)
 	}
 }

@@ -87,6 +87,14 @@ func (g *graphScan) goGraph(dir, scope string) {
 		}
 		g.add(GraphEdge{Scope: scope, From: unit, To: selected[r.Mod.Path].node, Kind: kind, Source: source})
 	}
+	// Modules the build uses that go.mod does not list (vendored, or the
+	// recorded build list): reached through the modules that require them.
+	more, _, _ := goModulesBeyond(g.root, dir)
+	for p, v := range more {
+		if _, ok := selected[p]; !ok && p != f.Module.Mod.Path {
+			selected[p] = &sel{node: GraphNode{Ecosystem: "go", Name: p, Version: v}, modPath: p, version: v}
+		}
+	}
 	var missing []string
 	paths := make([]string, 0, len(selected))
 	for p := range selected {
@@ -239,11 +247,11 @@ func composerPlatform(name string) bool {
 }
 
 func (g *graphScan) composerGraph(dir, scope string) {
-	data, err := os.ReadFile(filepath.Join(dir, "composer.lock"))
-	if err != nil {
+	data, file, _, ok := composerLock(dir)
+	if !ok {
 		return
 	}
-	source := joinScope(scope, "composer.lock")
+	source := joinScope(scope, file)
 	type pkg struct {
 		Name    string            `json:"name"`
 		Version string            `json:"version"`
@@ -427,6 +435,8 @@ func (g *graphScan) pythonGraph(dir, scope string) {
 	if g.requirementsViaGraph(dir, scope) {
 		return
 	}
+	// No lockfile: what each installed distribution says it requires.
+	g.venvGraph(dir, scope)
 	// Pipfile.lock and a plain requirements.txt record no edges:
 	// coverResolved reports their packages.
 }

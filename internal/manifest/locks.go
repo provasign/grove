@@ -215,9 +215,15 @@ func resolvedPNPM(root, dir, scope string) []Resolved {
 	if err != nil {
 		return nil
 	}
-	importer := filepath.ToSlash(relOr(lockDir, dir))
 	source := filepath.ToSlash(filepath.Join(relOr(root, lockDir), "pnpm-lock.yaml"))
-	source = strings.TrimPrefix(source, "./")
+	return resolvedPNPMLock(data, root, lockDir, dir, scope, strings.TrimPrefix(source, "./"), EvidenceLocked)
+}
+
+// resolvedPNPMLock lists the packages of a pnpm lockfile's content: the
+// committed pnpm-lock.yaml, or the copy pnpm keeps of what it installed
+// (node_modules/.pnpm/lock.yaml).
+func resolvedPNPMLock(data []byte, root, lockDir, dir, scope, source, evidence string) []Resolved {
+	importer := filepath.ToSlash(relOr(lockDir, dir))
 	lines := yamlLines(data)
 	hasImporters := false
 	for _, l := range lines {
@@ -289,7 +295,7 @@ func resolvedPNPM(root, dir, scope string) []Resolved {
 	var out []Resolved
 	seen := map[string]bool{}
 	for n, d := range direct {
-		r := Resolved{Scope: scope, Ecosystem: "npm", Name: n, Version: d.version, Evidence: EvidenceLocked,
+		r := Resolved{Scope: scope, Ecosystem: "npm", Name: n, Version: d.version, Evidence: evidence,
 			Source: source, Path: "node_modules/" + n, Direct: true, Dev: d.dev}
 		// An alias ("x": "npm:real@1.0.0") locks as version "real@1.0.0".
 		if at := strings.LastIndexByte(strings.TrimPrefix(d.version, "/"), '@'); at > 0 && !strings.Contains(d.version, ":") {
@@ -332,7 +338,7 @@ func resolvedPNPM(root, dir, scope string) []Resolved {
 				continue
 			}
 			seen[n+"@"] = true
-			out = append(out, Resolved{Scope: scope, Ecosystem: "npm", Name: n, Evidence: EvidenceLocked, Source: source,
+			out = append(out, Resolved{Scope: scope, Ecosystem: "npm", Name: n, Evidence: evidence, Source: source,
 				Local: true, Note: localDirNote(root, lockDir, p)})
 			continue
 		}
@@ -340,7 +346,7 @@ func resolvedPNPM(root, dir, scope string) []Resolved {
 			continue
 		}
 		seen[n+"@"+v] = true
-		out = append(out, Resolved{Scope: scope, Ecosystem: "npm", Name: n, Version: v, Evidence: EvidenceLocked, Source: source,
+		out = append(out, Resolved{Scope: scope, Ecosystem: "npm", Name: n, Version: v, Evidence: evidence, Source: source,
 			Note: "in the lockfile; which copy a transitive import loads is not recorded"})
 	}
 	return out
@@ -623,8 +629,8 @@ func resolvedCargo(root, dir, scope string) []Resolved {
 
 // resolvedComposer reads composer.lock next to composer.json.
 func resolvedComposer(dir, scope string) []Resolved {
-	data, err := os.ReadFile(filepath.Join(dir, "composer.lock"))
-	if err != nil {
+	data, file, evidence, ok := composerLock(dir)
+	if !ok {
 		return nil
 	}
 	type composerPkg struct {
@@ -643,7 +649,11 @@ func resolvedComposer(dir, scope string) []Resolved {
 		return nil
 	}
 	direct := directNames(dir)["composer"]
-	source := joinScope(scope, "composer.lock")
+	source := joinScope(scope, file)
+	note := ""
+	if evidence == EvidenceObserved {
+		note = InstalledNote
+	}
 	var out []Resolved
 	for i, list := range [][]composerPkg{lock.Packages, lock.PackagesDev} {
 		for _, p := range list {
@@ -659,7 +669,7 @@ func resolvedComposer(dir, scope string) []Resolved {
 			}
 			sort.Strings(provides)
 			out = append(out, Resolved{Scope: scope, Ecosystem: "composer", Name: p.Name, Version: strings.TrimPrefix(p.Version, "v"),
-				Evidence: EvidenceLocked, Source: source, Direct: direct[p.Name], Dev: i == 1, Provides: provides})
+				Evidence: evidence, Source: source, Direct: direct[p.Name], Dev: i == 1, Provides: provides, Note: note})
 		}
 	}
 	return out
@@ -724,6 +734,15 @@ func resolvedPython(dir, scope string, asIndexed bool) []Resolved {
 	}
 	if len(out) == 0 {
 		if data, err := os.ReadFile(filepath.Join(dir, "requirements.txt")); err == nil {
+			// pip-compile and uv write every package the inputs bring in,
+			// each at one version: that file is a lockfile.
+			ev := EvidenceDeclared
+			if pipCompiled(data) {
+				ev = EvidenceLocked
+				if d := pipCompiledDirect(data); d != nil {
+					direct = d // the file lists every package; its inputs name the direct ones
+				}
+			}
 			for _, raw := range strings.Split(string(data), "\n") {
 				line := strings.TrimSpace(raw)
 				if i := strings.Index(line, " #"); i >= 0 {
@@ -739,7 +758,7 @@ func resolvedPython(dir, scope string, asIndexed bool) []Resolved {
 				if j := strings.IndexByte(n, '['); j >= 0 {
 					n = n[:j]
 				}
-				add(strings.TrimSpace(n), strings.TrimSpace(strings.Fields(v + " ")[0]), "requirements.txt", EvidenceDeclared, false)
+				add(strings.TrimSpace(n), strings.TrimSpace(strings.Fields(v + " ")[0]), "requirements.txt", ev, false)
 			}
 		}
 	}
@@ -978,6 +997,9 @@ func resolvedNuGetVersions(root, dir, scope string) []Resolved {
 			}
 			return out
 		}
+	}
+	if pc := resolvedPackagesConfig(dir, scope); len(pc) > 0 {
+		return pc
 	}
 	central := map[string]string{}
 	centralSource := ""

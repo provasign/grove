@@ -36,12 +36,57 @@ var (
 // without its lockfile.
 func UnlockedManifests(root string) []Unlocked {
 	root = filepath.Clean(root)
-	byScope := map[string]map[string]bool{} // scope -> ecosystems resolved
+	byScope := map[string]map[string]bool{} // scope -> ecosystems a lockfile resolves
+	type seen struct {
+		installed map[string]int // source -> packages read from an installed tree
+		named     int            // packages only the build file names
+	}
+	other := map[string]*seen{} // scope + "\x00" + ecosystem
 	for _, r := range scanResolved(root, false) {
+		if r.Evidence == EvidenceObserved || r.Asks != "" {
+			k := r.Scope + "\x00" + r.Ecosystem
+			if other[k] == nil {
+				other[k] = &seen{installed: map[string]int{}}
+			}
+			if r.Asks != "" {
+				other[k].named++
+			} else {
+				other[k].installed[installedSource(r)]++
+			}
+			continue
+		}
+		if r.Ecosystem == "npm" && r.Evidence != EvidenceLocked {
+			continue
+		}
 		if byScope[r.Scope] == nil {
 			byScope[r.Scope] = map[string]bool{}
 		}
 		byScope[r.Scope][r.Ecosystem] = true
+	}
+	// why adds, to the reason a build file is not pinned, what is listed
+	// for it all the same.
+	why := func(scope, eco, reason string) string {
+		o := other[scope+"\x00"+eco]
+		if o == nil {
+			return reason
+		}
+		if len(o.installed) > 0 {
+			srcs := make([]string, 0, len(o.installed))
+			n := 0
+			for s, c := range o.installed {
+				srcs = append(srcs, s)
+				n += c
+			}
+			sort.Strings(srcs)
+			return reason + ": its " + itoa(n) + " packages are read from " + strings.Join(srcs, ", ") + ", " + InstalledNote[:strings.Index(InstalledNote, ";")]
+		}
+		if o.named > 0 {
+			if o.named == 1 {
+				return reason + ": the 1 package it names is listed, the packages it brings in are not"
+			}
+			return reason + ": the " + itoa(o.named) + " packages it names are listed, the packages they bring in are not"
+		}
+		return reason
 	}
 	var out []Unlocked
 	add := func(dir, file, reason string) {
@@ -52,22 +97,22 @@ func UnlockedManifests(root string) []Unlocked {
 		if scope == "." {
 			scope = ""
 		}
-		if npmDeclares(dir) && !byScope[scope]["npm"] && !npmWorkspaceLocked(root, dir) {
+		if npmDeclares(dir) && !byScope[scope]["npm"] && !npmWorkspaceLocked(root, dir) && !npmInstalledCovers(root, dir) {
 			if _, ok := lockAbove(root, dir, "bun.lockb"); ok {
-				add(dir, "package.json", "only bun.lockb covers it: Bun's binary lockfile is not read (Bun 1.2 and later write bun.lock, which is)")
+				add(dir, "package.json", why(scope, "npm", "only bun.lockb covers it: Bun's binary lockfile is not read (Bun 1.2 and later write bun.lock, which is)"))
 			} else {
-				add(dir, "package.json", "no package-lock.json, pnpm-lock.yaml, yarn.lock or bun.lock covers it")
+				add(dir, "package.json", why(scope, "npm", "no package-lock.json, npm-shrinkwrap.json, pnpm-lock.yaml, yarn.lock or bun.lock covers it"))
 			}
 		}
 		if data, err := os.ReadFile(filepath.Join(dir, "Cargo.toml")); err == nil &&
 			(cargoDepsTable.Match(data) || cargoDepsDot.Match(data)) {
 			if _, ok := lockAbove(root, dir, "Cargo.lock"); !ok {
-				add(dir, "Cargo.toml", "no Cargo.lock")
+				add(dir, "Cargo.toml", why(scope, "cargo", "no Cargo.lock"))
 			}
 		}
 		if composerRequires(dir) {
 			if _, err := os.Stat(filepath.Join(dir, "composer.lock")); err != nil {
-				add(dir, "composer.json", "no composer.lock")
+				add(dir, "composer.json", why(scope, "composer", "no composer.lock"))
 			}
 		}
 		missing := func(name string) bool {
@@ -75,14 +120,14 @@ func UnlockedManifests(root string) []Unlocked {
 			return err != nil
 		}
 		if data, err := os.ReadFile(filepath.Join(dir, "Podfile")); err == nil && podfilePods.Match(data) && missing("Podfile.lock") {
-			add(dir, "Podfile", "no Podfile.lock")
+			add(dir, "Podfile", why(scope, "cocoapods", "no Podfile.lock"))
 		}
 		if data, err := os.ReadFile(filepath.Join(dir, "Cartfile")); err == nil && len(strings.TrimSpace(string(data))) > 0 && missing("Cartfile.resolved") {
 			add(dir, "Cartfile", "no Cartfile.resolved")
 		}
 		if data, err := os.ReadFile(filepath.Join(dir, "Package.swift")); err == nil && reSwiftPackageURL.Match(data) &&
 			missing("Package.resolved") && len(xcodeResolved(dir)) == 0 {
-			add(dir, "Package.swift", "no Package.resolved")
+			add(dir, "Package.swift", why(scope, "swift", "no Package.resolved"))
 		}
 		if refs, _ := conanDeclared(dir); len(refs) > 0 && missing("conan.lock") {
 			file := "conanfile.txt"
@@ -91,7 +136,7 @@ func UnlockedManifests(root string) []Unlocked {
 			}
 			add(dir, file, "no conan.lock")
 		}
-		if _, err := os.Stat(filepath.Join(dir, "packages.lock.json")); err != nil {
+		if _, err := os.Stat(filepath.Join(dir, "packages.lock.json")); err != nil && missing("packages.config") {
 			projects, _ := filepath.Glob(filepath.Join(dir, "*.csproj"))
 			sort.Strings(projects)
 			for _, p := range projects {
@@ -103,6 +148,9 @@ func UnlockedManifests(root string) []Unlocked {
 				}
 			}
 		}
+		if reason := goModNotWhole(dir); reason != "" {
+			add(dir, "go.mod", reason)
+		}
 		pyLocked := len(pylockFiles(dir)) > 0
 		for _, l := range []string{"poetry.lock", "uv.lock", "Pipfile.lock", "pylock.toml"} {
 			if _, ok := lockAbove(root, dir, l); ok {
@@ -111,13 +159,18 @@ func UnlockedManifests(root string) []Unlocked {
 		}
 		if !pyLocked {
 			if data, err := os.ReadFile(filepath.Join(dir, "pyproject.toml")); err == nil && pyProjectDeps.Match(data) {
-				add(dir, "pyproject.toml", "no poetry.lock, uv.lock, Pipfile.lock or pylock.toml")
+				add(dir, "pyproject.toml", why(scope, "pypi", "no poetry.lock, uv.lock, Pipfile.lock or pylock.toml"))
 			}
 			if data, err := os.ReadFile(filepath.Join(dir, "Pipfile")); err == nil && pipfilePkgs.Match(data) {
-				add(dir, "Pipfile", "no Pipfile.lock")
+				add(dir, "Pipfile", why(scope, "pypi", "no Pipfile.lock"))
 			}
-			if _, err := os.Stat(filepath.Join(dir, "requirements.txt")); err == nil {
-				add(dir, "requirements.txt", "not a lockfile: packages its entries bring in are listed only when it pins them too")
+			// pip-compile's and uv's output pins everything: a lockfile.
+			if data, err := os.ReadFile(filepath.Join(dir, "requirements.txt")); err == nil && !pipCompiled(data) {
+				reason := why(scope, "pypi", "not a lockfile")
+				if reason == "not a lockfile" {
+					reason += ": packages its entries bring in are listed only when it pins them too"
+				}
+				add(dir, "requirements.txt", reason)
 			}
 		}
 	}
@@ -201,7 +254,8 @@ func npmWorkspaceLocked(root, dir string) bool {
 		if npmOnlySiblings(d, dir) {
 			return true
 		}
-		if data, err := os.ReadFile(filepath.Join(d, "package-lock.json")); err == nil {
+		lockName, _ := npmLockName(d)
+		if data, err := os.ReadFile(filepath.Join(d, lockName)); err == nil && lockName != "" {
 			var lock struct {
 				Packages map[string]json.RawMessage `json:"packages"`
 			}
@@ -221,7 +275,7 @@ func npmWorkspaceLocked(root, dir string) bool {
 // its workspaces, and every dependency dir declares is another of them.
 func npmOnlySiblings(d, dir string) bool {
 	locked := false
-	for _, f := range []string{"yarn.lock", "pnpm-lock.yaml", "bun.lock", "package-lock.json"} {
+	for _, f := range []string{"yarn.lock", "pnpm-lock.yaml", "bun.lock", "package-lock.json", "npm-shrinkwrap.json"} {
 		if _, err := os.Stat(filepath.Join(d, f)); err == nil {
 			locked = true
 			break
@@ -288,4 +342,36 @@ func composerRequires(dir string) bool {
 		}
 	}
 	return false
+}
+
+// installedSource names where an installed package was read from: the
+// file, or for a virtual environment its directory.
+func installedSource(r Resolved) string {
+	if r.Ecosystem == "pypi" {
+		for _, lib := range []string{"/lib/", "/Lib/"} {
+			if i := strings.Index(r.Source, lib); i >= 0 {
+				return r.Source[:i]
+			}
+		}
+	}
+	return r.Source
+}
+
+// goModNotWhole says why the go.mod in dir does not hold every module the
+// build needs, when nothing else lists them: a go.mod written for Go
+// below 1.17 names direct requirements only, and one that is not tidy
+// lacks modules its imports need. "" when the list is whole: the vendored
+// modules, or the build list the Go pass recorded for the root module.
+func goModNotWhole(dir string) string {
+	v, old := GoModDirectOnly(dir)
+	if goVendored(dir) != nil {
+		return ""
+	}
+	if rec, ok := readGoModules(dir); ok {
+		return rec.Problem
+	}
+	if old {
+		return "written for go " + v + ", which lists direct requirements only: the modules they bring in are not listed (indexing the module itself records them)"
+	}
+	return ""
 }

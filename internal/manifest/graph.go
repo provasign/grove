@@ -67,7 +67,7 @@ func ScanGraphRepository(root string) ([]GraphEdge, []GraphGap) {
 			scope = ""
 		}
 		g.goGraph(dir, scope)
-		if _, err := os.Stat(filepath.Join(dir, "package-lock.json")); err == nil {
+		if _, ok := npmLockName(dir); ok {
 			g.npmGraph(dir, scope)
 		} else if _, err := os.Stat(filepath.Join(dir, "package.json")); err == nil {
 			if lockDir, ok := lockAbove(root, dir, "pnpm-lock.yaml"); ok {
@@ -78,6 +78,13 @@ func ScanGraphRepository(root string) ([]GraphEdge, []GraphGap) {
 				g.bunGraph(lockDir, dir, scope)
 			} else if lockDir, ok := lockAbove(root, dir, "yarn.lock"); ok {
 				g.yarnGraph(lockDir, dir, scope)
+			} else if data, source, ok := npmInstalled(dir); ok {
+				// No lockfile: the tree a package manager installed.
+				if strings.HasSuffix(source, ".yaml") {
+					g.pnpmLockGraph(data, dir, scope, joinScope(scope, source))
+				} else {
+					g.npmLockGraph(data, dir, scope, joinScope(scope, source))
+				}
 			}
 		}
 		if _, err := os.Stat(filepath.Join(dir, "Cargo.lock")); err == nil {
@@ -88,6 +95,7 @@ func ScanGraphRepository(root string) ([]GraphEdge, []GraphGap) {
 		g.pythonGraph(dir, scope)
 		g.conanGraph(dir, scope)
 		g.podGraph(dir, scope)
+		g.swiftCheckoutGraph(dir, scope)
 	}
 	g.coverResolved()
 	sort.SliceStable(g.edges, func(i, j int) bool {
@@ -193,32 +201,23 @@ type npmV1Entry struct {
 // at from (a lockfile path, "" the unit itself): from/node_modules/name,
 // then each directory above it that is not a node_modules directory.
 func npmResolve(pkgs map[string]npmLockEntry, from, name string) (string, bool) {
-	for d := from; ; {
-		if path.Base(d) != "node_modules" {
-			c := "node_modules/" + name
-			if d != "" && d != "." {
-				c = d + "/" + c
-			}
-			if _, ok := pkgs[c]; ok {
-				return c, true
-			}
-		}
-		if d == "" || d == "." {
-			return "", false
-		}
-		d = path.Dir(d)
-		if d == "." {
-			d = ""
-		}
-	}
+	return npmResolveKey(pkgs, from, name)
 }
 
 func (g *graphScan) npmGraph(dir, scope string) {
-	data, err := os.ReadFile(filepath.Join(dir, "package-lock.json"))
+	file, ok := npmLockName(dir)
+	if !ok {
+		return
+	}
+	data, err := os.ReadFile(filepath.Join(dir, file))
 	if err != nil {
 		return
 	}
-	source := joinScope(scope, "package-lock.json")
+	g.npmLockGraph(data, dir, scope, joinScope(scope, file))
+}
+
+// npmLockGraph reads the edges of an npm lockfile's content.
+func (g *graphScan) npmLockGraph(data []byte, dir, scope, source string) {
 	var lock struct {
 		Packages     map[string]npmLockEntry `json:"packages"`
 		Dependencies map[string]npmV1Entry   `json:"dependencies"`
@@ -353,7 +352,11 @@ func (g *graphScan) pnpmGraph(dir, scope string) {
 	if err != nil {
 		return
 	}
-	source := joinScope(scope, "pnpm-lock.yaml")
+	g.pnpmLockGraph(data, dir, scope, joinScope(scope, "pnpm-lock.yaml"))
+}
+
+// pnpmLockGraph reads the edges of a pnpm lockfile's content.
+func (g *graphScan) pnpmLockGraph(data []byte, dir, scope, source string) {
 	lines := yamlLines(data)
 	hasImporters, hasSnapshots := false, false
 	for _, l := range lines {
@@ -795,7 +798,8 @@ func (g *graphScan) coverResolved() {
 	declared := map[string]missingSet{} // source -> packages with edges below them unknown
 	unreached := map[string]missingSet{}
 	for _, r := range scanResolved(g.root, false) {
-		if r.Local {
+		// Java's graph is the recorded classpath's, read elsewhere.
+		if r.Local || r.Ecosystem == "maven" {
 			continue
 		}
 		n := GraphNode{Ecosystem: r.Ecosystem, Name: r.Name, Version: r.Version}
