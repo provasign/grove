@@ -962,7 +962,7 @@ func gradleClasspathWith(ctx context.Context, j *jdk, runner, root, script, out 
 	for _, offline := range []bool{true, false} {
 		removeGradleOut(out)
 		args := []string{"-q", "--continue", "--no-configuration-cache", "-I", script, "-Dgrove.cp.out=" + out, "groveClasspath"}
-		if cache := gradleProjectCacheDir(root, filepath.Dir(script)); cache != "" {
+		if cache := gradleProjectCacheDir(filepath.Dir(script)); cache != "" {
 			args = append([]string{"--project-cache-dir", cache}, args...)
 		}
 		if offline {
@@ -1002,14 +1002,11 @@ func gradleClasspathWith(ctx context.Context, j *jdk, runner, root, script, out 
 // gradleProjectCacheDir is where this run's Gradle project cache goes.
 // Gradle keeps one (.gradle) in the project it runs; beside the init
 // script instead, asking for the classpath writes nothing into the
-// repository. "" keeps Gradle's default: on Windows, when the temporary
-// directory is on another drive than the project, Gradle does not start
-// with its project cache there.
-func gradleProjectCacheDir(root, tmp string) string {
-	if abs, err := filepath.Abs(root); err == nil {
-		root = abs
-	}
-	if !strings.EqualFold(filepath.VolumeName(root), filepath.VolumeName(tmp)) {
+// repository. "" keeps Gradle's default: on Windows Gradle did not start
+// with its project cache in the temporary directory ("Cannot delete file:
+// ...\buildOutputCleanup.lock", GitHub's windows-latest, 2026-12-11).
+func gradleProjectCacheDir(tmp string) string {
+	if runtime.GOOS == "windows" {
 		return ""
 	}
 	return filepath.Join(tmp, "gradle-project-cache")

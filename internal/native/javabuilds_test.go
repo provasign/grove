@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -93,8 +94,8 @@ func TestRecordNoJDK(t *testing.T) {
 // Gradle's failure report names what went wrong and, under it, the causes;
 // the note carries the last one, which is the reason.
 func TestGradleErrorLineCause(t *testing.T) {
-	stderr := "FAILURE: Build failed with an exception.\n\n* What went wrong:\nGradle could not start your build.\n> Could not create service of type X.\n   > 'other' has different root\n\n* Try:\n> Run with --stacktrace option to get the stack trace.\n"
-	if got, want := gradleErrorLine(stderr, nil), "Gradle could not start your build: 'other' has different root"; got != want {
+	stderr := "FAILURE: Build failed with an exception.\n\n* What went wrong:\nGradle could not start your build.\n> Could not create service of type X.\n   > java.io.IOException: Cannot delete file: C:\\x.lock\n\n* Try:\n> Run with --stacktrace option to get the stack trace.\n"
+	if got, want := gradleErrorLine(stderr, nil), "Gradle could not start your build: java.io.IOException: Cannot delete file: C:\\x.lock"; got != want {
 		t.Errorf("got %q, want %q", got, want)
 	}
 	stderr = "* What went wrong:\nCould not resolve all files for configuration ':testCompileClasspath'.\n\n* Try:\n> Run with --info\n"
@@ -103,16 +104,14 @@ func TestGradleErrorLineCause(t *testing.T) {
 	}
 }
 
-// The Gradle project cache goes beside the init script, unless that is on
-// another drive than the project.
+// The Gradle project cache goes beside the init script, except on Windows.
 func TestGradleProjectCacheDir(t *testing.T) {
 	tmp := t.TempDir()
-	if got := gradleProjectCacheDir(t.TempDir(), tmp); got != filepath.Join(tmp, "gradle-project-cache") {
-		t.Errorf("same volume: %q", got)
+	want := filepath.Join(tmp, "gradle-project-cache")
+	if runtime.GOOS == "windows" {
+		want = ""
 	}
-	if filepath.VolumeName(`C:\x`) != "" { // Windows
-		if got := gradleProjectCacheDir(`Q:\repo`, `C:\tmp`); got != "" {
-			t.Errorf("another drive: %q", got)
-		}
+	if got := gradleProjectCacheDir(tmp); got != want {
+		t.Errorf("got %q, want %q", got, want)
 	}
 }
