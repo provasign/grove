@@ -923,6 +923,16 @@ func (i *Indexer) indexWithOptions(ctx context.Context, root string, opts Option
 			native.RecordJVMClasspath(ctx, root, nativeCfg.LinkedRoots)
 		}
 	}
+	if nativeCfg.Enabled && (scope == nil || scope["java"]) {
+		for k := range symbols {
+			if symbols[k].Language == "java" {
+				// With no JDK and no build tool the Java pass does not
+				// run: say why there is no classpath.
+				native.RecordNoJDK(root)
+				break
+			}
+		}
+	}
 	// The versions this index is built against: answers keep them until
 	// the next index, and show a lockfile changed since beside them.
 	manifest.WriteResolvedAtIndex(root)

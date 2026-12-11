@@ -35,6 +35,7 @@ func resolvedMore(dir, scope string) []Resolved {
 	out = append(out, resolvedPods(dir, scope)...)
 	out = append(out, resolvedConan(dir, scope)...)
 	out = append(out, resolvedVcpkg(dir, scope)...)
+	out = append(out, resolvedGradleLock(dir, scope)...)
 	return out
 }
 
@@ -79,7 +80,7 @@ func resolvedSwift(dir, scope string) []Resolved {
 		files = append([]string{filepath.Join(dir, "Package.resolved")}, files...)
 	}
 	if len(files) == 0 {
-		return nil
+		return resolvedSwiftState(dir, scope)
 	}
 	direct := map[string]bool{}
 	if data, err := os.ReadFile(filepath.Join(dir, "Package.swift")); err == nil {
@@ -272,24 +273,40 @@ func readPodLock(path string) (*podLock, bool) {
 
 func resolvedPods(dir, scope string) []Resolved {
 	out := resolvedCarthage(dir, scope)
-	lock, ok := readPodLock(filepath.Join(dir, "Podfile.lock"))
+	lock, file, evidence, ok := podLockOf(dir)
 	if !ok {
 		return out
 	}
+	note := ""
+	if evidence == EvidenceObserved {
+		note = InstalledNote
+	}
 	for _, name := range lock.order {
-		out = append(out, Resolved{Scope: scope, Ecosystem: "cocoapods", Name: name, Version: lock.version[name], Evidence: EvidenceLocked,
-			Source: joinScope(scope, "Podfile.lock"), Direct: lock.direct[name], Local: lock.local[name]})
+		out = append(out, Resolved{Scope: scope, Ecosystem: "cocoapods", Name: name, Version: lock.version[name], Evidence: evidence,
+			Source: joinScope(scope, file), Direct: lock.direct[name], Local: lock.local[name], Note: note})
 	}
 	return out
 }
 
+// podLockOf is the project's Podfile.lock, or with none the copy
+// CocoaPods keeps of what it installed (Pods/Manifest.lock).
+func podLockOf(dir string) (lock *podLock, file, evidence string, ok bool) {
+	if lock, ok = readPodLock(filepath.Join(dir, "Podfile.lock")); ok {
+		return lock, "Podfile.lock", EvidenceLocked, true
+	}
+	if lock, ok = readPodLock(filepath.Join(dir, "Pods", "Manifest.lock")); ok {
+		return lock, "Pods/Manifest.lock", EvidenceObserved, true
+	}
+	return lock, "", "", false
+}
+
 // podGraph reads Podfile.lock's edges.
 func (g *graphScan) podGraph(dir, scope string) {
-	lock, ok := readPodLock(filepath.Join(dir, "Podfile.lock"))
+	lock, file, _, ok := podLockOf(dir)
 	if !ok {
 		return
 	}
-	source := joinScope(scope, "Podfile.lock")
+	source := joinScope(scope, file)
 	node := func(name string) GraphNode {
 		return GraphNode{Ecosystem: "cocoapods", Name: name, Version: lock.version[name]}
 	}

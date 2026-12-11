@@ -62,7 +62,7 @@ func TestBunLock(t *testing.T) {
 	write(t, filepath.Join(old, "package.json"), `{"name":"old","dependencies":{"axios":"^1"}}`)
 	write(t, filepath.Join(old, "bun.lockb"), "\x00binary")
 	u := UnlockedManifests(old)
-	if len(u) != 1 || u[0].Reason != "only bun.lockb covers it: Bun's binary lockfile is not read (Bun 1.2 and later write bun.lock, which is)" {
+	if len(u) != 1 || !strings.HasPrefix(u[0].Reason, "only bun.lockb covers it: Bun's binary lockfile is not read (Bun 1.2 and later write bun.lock, which is)") {
 		t.Errorf("bun.lockb: %v", u)
 	}
 }

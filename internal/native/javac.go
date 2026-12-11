@@ -196,6 +196,17 @@ func javacClasspathContexts(ctx context.Context, j *jdk, root, tmp string) (stri
 		// Maven and Gradle both execute repository-defined build logic.
 		return "", "build-tool classpath skipped in untrusted mode; external types unresolved", nil
 	}
+	cp, note, contexts := buildClasspathAt(ctx, j, root, tmp)
+	cp, note, contexts = withNestedBuilds(ctx, j, root, tmp, cp, note, contexts)
+	if note == "" {
+		note = failedContextsNote(contexts)
+	}
+	return cp, note, contexts
+}
+
+// buildClasspathAt asks the build at dir (Maven's pom.xml, else Gradle)
+// for its classpath; context directories are relative to dir.
+func buildClasspathAt(ctx context.Context, j *jdk, root, tmp string) (string, string, []JavaClasspathContext) {
 	if !anyFile(root, "pom.xml") {
 		if anyFile(root, "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts") {
 			return gradleClasspath(ctx, j, root, tmp)
@@ -1038,8 +1049,9 @@ func javacClasspathCachedContexts(ctx context.Context, j *jdk, root, tmp string)
 	// collected when they do not resolve, 7 Maven modules skipped after a
 	// failure recorded and collected, 8 a module whose collect goal failed
 	// stays failed, 9 Gradle projects' entries no longer interleaved (one
-	// output file per project); an older entry is gathered again.
-	const format = 9
+	// output file per project), 10 builds below the root that the root's
+	// build does not include; an older entry is gathered again.
+	const format = 10
 	var cached struct {
 		Key, Classpath, Note string
 		Format               int
@@ -1412,6 +1424,14 @@ func javacResolve(ctx context.Context, req Request) ([]core.Edge, []string) {
 func javacResolveScoped(ctx context.Context, req Request) ([]core.Edge, []string, []string, []core.SymbolRecord) {
 	j := findJDK()
 	if j == nil {
+		for _, f := range req.Files {
+			if strings.HasSuffix(f, ".java") {
+				// Say so where dependency answers read it: without a JDK
+				// neither javac nor the build tool runs.
+				writeJavaClasspathUsed(req.Root, "", NoJDKNote, "", nil)
+				break
+			}
+		}
 		return nil, []string{"javac resolver skipped: no JDK 11+ found (JAVA_HOME, PATH, java_home, Homebrew openjdk); calls are name-resolved"}, nil, nil
 	}
 	var files []string
@@ -2292,7 +2312,7 @@ func RecordJVMClasspath(ctx context.Context, root string, linked []string) {
 	}
 	j := findJDK()
 	if j == nil {
-		writeJavaClasspathUsed(root, "", "no JDK 11+ found, so the build's classpath was not gathered", "", nil)
+		writeJavaClasspathUsed(root, "", NoJDKNote, "", nil)
 		return
 	}
 	tmp, err := os.MkdirTemp("", "grove-jvmcp-")

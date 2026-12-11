@@ -139,7 +139,7 @@ func scanRequirements(root string, r *Result) {
 }
 
 var (
-	gradleDep     = regexp.MustCompile(`(?m)^\s*(?:api|implementation|compileOnly|runtimeOnly|testImplementation|compile|testCompile)\s*\(?\s*["']([\w.-]+):([\w.-]+)(?::([^"']+))?["']`)
+	gradleDep     = regexp.MustCompile(`(?m)(?:^|[;{])\s*(?:api|implementation|compileOnly|runtimeOnly|testImplementation|compile|testCompile)\s*\(?\s*["']([\w.-]+):([\w.-]+)(?::([^"']+))?["']`)
 	gradleGroup   = regexp.MustCompile(`(?m)^\s*group\s*=?\s*["']([\w.-]+)["']`)
 	gradleVersion = regexp.MustCompile(`(?m)^\s*version\s*=?\s*["']([^"']+)["']`)
 	gradleName    = regexp.MustCompile(`(?m)^\s*rootProject\.name\s*=\s*["']([^"']+)["']`)

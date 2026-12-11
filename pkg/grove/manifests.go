@@ -114,6 +114,27 @@ func RepositoryDependencies(root string) []ResolvedDependency {
 	return manifest.ScanResolvedRepository(filepath.Clean(root))
 }
 
+// BuildDirs lists the directories below root that hold a build file, as
+// RepositoryDependencies reads them (absolute paths; root is not listed).
+func BuildDirs(root string) []string {
+	return manifest.RepositoryManifestDirs(filepath.Clean(root))
+}
+
+// GoModuleUsed is one module of a Go build list; GoModules is the record
+// of the list the go command gave for a module whose go.mod does not hold
+// it (written for Go below 1.17, or not tidy).
+type (
+	GoModuleUsed = manifest.GoModuleUsed
+	GoModules    = manifest.GoModules
+)
+
+// RecordGoModules records, under root's index directory, the build list
+// of the root module; RepositoryDependencies reads it.
+func RecordGoModules(root string, rec GoModules) { manifest.WriteGoModules(filepath.Clean(root), rec) }
+
+// InstalledNote is the note of a package read from an installed tree.
+const InstalledNote = manifest.InstalledNote
+
 // UnlockedManifest is a build file whose dependencies no lockfile pins.
 type UnlockedManifest = manifest.Unlocked
 

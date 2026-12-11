@@ -50,6 +50,10 @@ type Resolved struct {
 	// Current: what the build files say now, when it differs from Version,
 	// the version the index was built against (ResolvedAsIndexed).
 	Current string `json:"current,omitempty"`
+	// Asks: for a package only a build file names (no lockfile, nothing
+	// installed), the versions it accepts as written ("^18.2.0"); Version
+	// is set only when that is one exact version.
+	Asks string `json:"asks,omitempty"`
 	// Qualifiers: purl qualifiers the lockfile fixes (Conan's recipe
 	// revision rrev, vcpkg's registry baseline repository_revision).
 	Qualifiers map[string]string `json:"qualifiers,omitempty"`
@@ -130,11 +134,13 @@ func scanResolved(root string, followWork bool) []Resolved {
 	// view (a bill of materials) walks every directory.
 	dirs := append([]string{root}, manifestDirs(root, followWork)...)
 	var out []Resolved
+	var own []Package // what the repository's build files say they build
 	for _, dir := range dirs {
 		scope := filepath.ToSlash(relOr(root, dir))
 		if scope == "." {
 			scope = ""
 		}
+		from := len(out)
 		out = append(out, resolvedGo(root, dir, scope, followWork)...)
 		if npm := resolvedNPM(dir, scope); len(npm) > 0 {
 			out = append(out, npm...)
@@ -145,8 +151,10 @@ func scanResolved(root string, followWork bool) []Resolved {
 				out = append(out, pn...)
 			} else if bun := resolvedBun(root, dir, scope); len(bun) > 0 {
 				out = append(out, bun...)
+			} else if y := resolvedYarn(root, dir, scope); len(y) > 0 {
+				out = append(out, y...)
 			} else {
-				out = append(out, resolvedYarn(root, dir, scope)...)
+				out = append(out, resolvedNPMInstalled(root, dir, scope)...)
 			}
 		}
 		if _, err := os.Stat(filepath.Join(dir, "Cargo.toml")); err == nil {
@@ -157,7 +165,28 @@ func scanResolved(root string, followWork bool) []Resolved {
 		out = append(out, resolvedPython(dir, scope, followWork)...)
 		if !followWork {
 			out = append(out, resolvedMore(dir, scope)...)
+			// What only a build file names; requirements.txt pins are
+			// joined by the entries it does not pin.
+			have := map[string]bool{}
+			pinned := map[string]bool{}
+			for _, r := range out[from:] {
+				if r.Ecosystem == "pypi" && r.Evidence == EvidenceDeclared {
+					pinned[r.Name] = true
+					continue
+				}
+				have[r.Ecosystem] = true
+			}
+			named, pkgs := resolvedDeclared(root, dir, scope, have)
+			own = append(own, pkgs...)
+			for _, d := range named {
+				if !pinned[d.Name] || d.Ecosystem != "pypi" {
+					out = append(out, d)
+				}
+			}
 		}
+	}
+	if !followWork {
+		out = dropNamedOwn(out, own)
 	}
 	sort.SliceStable(out, func(i, j int) bool {
 		a, b := out[i], out[j]
@@ -197,9 +226,13 @@ func resolvedGo(root, dir, scope string, followWork bool) []Resolved {
 		return nil
 	}
 	source := joinScope(scope, "go.mod")
+	// Where go.mod does not hold the whole list: the vendored modules, or
+	// the build list the Go pass recorded for the root module.
+	more, moreFile, moreNote := goModulesBeyond(root, dir)
+	moreSource := joinScope(scope, moreFile)
 	note := ""
-	if f.Go != nil && semver.Compare("v"+f.Go.Version, "v1.17") < 0 {
-		note = "go " + f.Go.Version + " module: indirect dependencies may be missing from go.mod"
+	if v, old := GoModDirectOnly(dir); old && more == nil {
+		note = "go " + v + " module: indirect dependencies may be missing from go.mod"
 	}
 	byPath := map[string]*Resolved{}
 	var order []string
@@ -208,6 +241,18 @@ func resolvedGo(root, dir, scope string, followWork bool) []Resolved {
 			Evidence: EvidenceLocked, Source: source, Direct: !req.Indirect, Note: note}
 		byPath[req.Mod.Path] = r
 		order = append(order, req.Mod.Path)
+	}
+	extra := make([]string, 0, len(more))
+	for p := range more {
+		if _, ok := byPath[p]; !ok && p != f.Module.Mod.Path {
+			extra = append(extra, p)
+		}
+	}
+	sort.Strings(extra)
+	for _, p := range extra {
+		byPath[p] = &Resolved{Scope: scope, Ecosystem: "go", Name: p, Version: more[p], Evidence: EvidenceLocked,
+			Source: moreSource, Note: moreNote}
+		order = append(order, p)
 	}
 	for _, rep := range f.Replace {
 		r, ok := byPath[rep.Old.Path]
@@ -303,10 +348,20 @@ func resolvedGo(root, dir, scope string, followWork bool) []Resolved {
 // with its install path; Node resolution from a file's directory picks the
 // copy that file loads.
 func resolvedNPM(dir, scope string) []Resolved {
-	data, err := os.ReadFile(filepath.Join(dir, "package-lock.json"))
+	file, ok := npmLockName(dir)
+	if !ok {
+		return nil
+	}
+	data, err := os.ReadFile(filepath.Join(dir, file))
 	if err != nil {
 		return nil
 	}
+	return resolvedNPMLock(data, dir, scope, joinScope(scope, file), EvidenceLocked)
+}
+
+// resolvedNPMLock lists the packages of an npm lockfile's content: a
+// committed one, or the one read from the installed tree (npmInstalled).
+func resolvedNPMLock(data []byte, dir, scope, source, evidence string) []Resolved {
 	var lock struct {
 		LockfileVersion int `json:"lockfileVersion"`
 		Packages        map[string]struct {
@@ -322,9 +377,21 @@ func resolvedNPM(dir, scope string) []Resolved {
 		return nil
 	}
 	direct := npmDirect(dir)
-	source := joinScope(scope, "package-lock.json")
 	var out []Resolved
 	if len(lock.Packages) > 0 {
+		// A workspace's own package.json names its direct packages: they
+		// are installed at the root, or under the workspace's directory.
+		wsDirect := map[string]bool{}
+		for p := range lock.Packages {
+			if p == "" || strings.Contains(p, "node_modules/") {
+				continue
+			}
+			for name := range npmDirect(filepath.Join(dir, filepath.FromSlash(p))) {
+				if at, ok := npmResolveKey(lock.Packages, p, name); ok {
+					wsDirect[at] = true
+				}
+			}
+		}
 		for p, e := range lock.Packages {
 			installed := npmNameFromPath(p)
 			if installed == "" {
@@ -334,10 +401,10 @@ func resolvedNPM(dir, scope string) []Resolved {
 			if e.Name != "" && e.Name != name {
 				name = e.Name // an alias: "node_modules/x": {"name": "real"}
 			}
-			r := Resolved{Scope: scope, Ecosystem: "npm", Name: name, Version: e.Version, Evidence: EvidenceLocked,
+			r := Resolved{Scope: scope, Ecosystem: "npm", Name: name, Version: e.Version, Evidence: evidence,
 				Source: source, Path: p, Dev: e.Dev, Local: e.Link}
 			// package.json names the install name, an alias's included.
-			r.Direct = direct[installed] && p == "node_modules/"+installed
+			r.Direct = (direct[installed] && p == "node_modules/"+installed) || wsDirect[p]
 			if e.Link {
 				r.Note = "linked to a local directory"
 				if e.Resolved != "" {
@@ -359,7 +426,7 @@ func resolvedNPM(dir, scope string) []Resolved {
 					name, version = real[:at], real[at+1:]
 				}
 			}
-			r := Resolved{Scope: scope, Ecosystem: "npm", Name: name, Version: version, Evidence: EvidenceLocked,
+			r := Resolved{Scope: scope, Ecosystem: "npm", Name: name, Version: version, Evidence: evidence,
 				Source: source, Path: p, Dev: d.Dev, Direct: prefix == "" && direct[installed]}
 			if strings.HasPrefix(d.Version, "file:") || strings.HasPrefix(d.Version, "link:") {
 				r.Local, r.Version, r.Note = true, "", "linked to "+strings.TrimPrefix(strings.TrimPrefix(d.Version, "file:"), "link:")
@@ -376,6 +443,39 @@ type npmV1Dep struct {
 	Version      string              `json:"version"`
 	Dev          bool                `json:"dev"`
 	Dependencies map[string]npmV1Dep `json:"dependencies"`
+}
+
+// npmLockName is the npm lockfile of the project in dir: npm reads
+// npm-shrinkwrap.json before package-lock.json; both have one format.
+func npmLockName(dir string) (string, bool) {
+	for _, f := range []string{"npm-shrinkwrap.json", "package-lock.json"} {
+		if _, err := os.Stat(filepath.Join(dir, f)); err == nil {
+			return f, true
+		}
+	}
+	return "", false
+}
+
+// npmResolveKey is npmResolve over any map keyed by install path.
+func npmResolveKey[V any](pkgs map[string]V, from, name string) (string, bool) {
+	for d := from; ; {
+		if path.Base(d) != "node_modules" {
+			c := "node_modules/" + name
+			if d != "" && d != "." {
+				c = d + "/" + c
+			}
+			if _, ok := pkgs[c]; ok {
+				return c, true
+			}
+		}
+		if d == "" || d == "." {
+			return "", false
+		}
+		d = path.Dir(d)
+		if d == "." {
+			d = ""
+		}
+	}
 }
 
 // npmNameFromPath is the package name a lockfile v2 install path holds:

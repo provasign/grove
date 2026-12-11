@@ -287,6 +287,11 @@ func manifestDirs(root string, bounded bool) []string {
 	return out
 }
 
+// RepositoryManifestDirs lists the directories below root that hold a
+// build file, as a bill of materials reads them: every depth, without
+// test fixtures and dependency or build output trees. Absolute paths.
+func RepositoryManifestDirs(root string) []string { return manifestDirs(filepath.Clean(root), false) }
+
 // SkippedDir is a directory the repository's view does not read that holds
 // build files: test fixtures, or a dot-directory that is not a tool's.
 type SkippedDir struct {
