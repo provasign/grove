@@ -962,6 +962,9 @@ func gradleClasspathWith(ctx context.Context, j *jdk, runner, root, script, out 
 	for _, offline := range []bool{true, false} {
 		removeGradleOut(out)
 		args := []string{"-q", "--continue", "--no-configuration-cache", "-I", script, "-Dgrove.cp.out=" + out, "groveClasspath"}
+		if cache := gradleProjectCacheDir(filepath.Dir(script)); cache != "" {
+			args = append([]string{"--project-cache-dir", cache}, args...)
+		}
 		if offline {
 			args = append([]string{"--offline"}, args...)
 		}
@@ -996,19 +999,44 @@ func gradleClasspathWith(ctx context.Context, j *jdk, runner, root, script, out 
 	return "", why, false
 }
 
+// gradleProjectCacheDir is where this run's Gradle project cache goes.
+// Gradle keeps one (.gradle) in the project it runs; beside the init
+// script instead, asking for the classpath writes nothing into the
+// repository. "" keeps Gradle's default: on Windows Gradle did not start
+// with its project cache in the temporary directory ("Cannot delete file:
+// ...\buildOutputCleanup.lock", GitHub's windows-latest, 2026-12-11).
+func gradleProjectCacheDir(tmp string) string {
+	if runtime.GOOS == "windows" {
+		return ""
+	}
+	return filepath.Join(tmp, "gradle-project-cache")
+}
+
 // gradleErrorLine is the first line of Gradle's failure report ("* What
-// went wrong:" is followed by it), else the last non-empty stderr line,
-// else the process error; at most 200 bytes.
+// went wrong:" is followed by it) with the last cause listed under it,
+// else the last non-empty stderr line, else the process error; at most
+// 300 bytes.
 func gradleErrorLine(stderr string, runErr error) string {
 	lines := strings.Split(strings.ReplaceAll(stderr, "\r\n", "\n"), "\n")
 	pick := ""
 	for i, l := range lines {
 		if strings.HasPrefix(strings.TrimSpace(l), "* What went wrong:") {
+			cause := ""
 			for _, n := range lines[i+1:] {
-				if n = strings.TrimSpace(n); n != "" {
-					pick = n
+				n = strings.TrimSpace(n)
+				if pick == "" {
+					pick = n // "" until the first line with text
+					continue
+				}
+				if !strings.HasPrefix(n, ">") {
 					break
 				}
+				// The causes follow, each under the one it explains: the
+				// last is the reason.
+				cause = strings.TrimSpace(strings.TrimPrefix(n, ">"))
+			}
+			if cause != "" && !strings.Contains(pick, cause) {
+				pick = strings.TrimRight(pick, ".") + ": " + cause
 			}
 			break
 		}
@@ -1024,8 +1052,8 @@ func gradleErrorLine(stderr string, runErr error) string {
 	if pick == "" {
 		pick = runErr.Error()
 	}
-	if len(pick) > 200 {
-		pick = pick[:200]
+	if len(pick) > 300 {
+		pick = pick[:300]
 	}
 	return pick
 }

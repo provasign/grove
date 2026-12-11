@@ -8,8 +8,8 @@ import (
 )
 
 // DirSkipper decides which directories a repository walk skips. Some names
-// are always tool state or third-party trees. Others (bin, dist, target)
-// usually hold build output, but not always: Cargo's src/bin/*.rs, a C
+// are always tool state or third-party trees. Others (bin, dist, target,
+// .build) usually hold build output, but not always: Cargo's src/bin/*.rs, a C
 // project's tests/bin/*.c and a checked-in dist/ are source. Those are
 // skipped only when git tracks nothing in them; skipping by name alone left
 // tracked source out of the index with no trace (jansson test/bin,
@@ -43,7 +43,10 @@ func (s *DirSkipper) Skip(rel, name string) bool {
 		"node_modules", "vendor", "__pycache__",
 		"coverage", ".pytest_cache", ".mypy_cache", ".ruff_cache":
 		return true
-	case "dist", "bin", "target":
+	case "dist", "bin", "target", ".build", "vcpkg_installed":
+		// .build is SwiftPM's: build output and the checkouts of the
+		// packages the project depends on. vcpkg_installed is the
+		// packages vcpkg installed for the project.
 		return s == nil || !s.tracked[filepath.ToSlash(rel)]
 	}
 	return false

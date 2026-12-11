@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -87,5 +88,30 @@ func TestRecordNoJDK(t *testing.T) {
 	}
 	if len(rec.Classpath) != 0 || !strings.HasPrefix(rec.Note, "no JDK") || !strings.Contains(rec.Note, "JAVA_HOME") {
 		t.Errorf("record %+v", rec)
+	}
+}
+
+// Gradle's failure report names what went wrong and, under it, the causes;
+// the note carries the last one, which is the reason.
+func TestGradleErrorLineCause(t *testing.T) {
+	stderr := "FAILURE: Build failed with an exception.\n\n* What went wrong:\nGradle could not start your build.\n> Could not create service of type X.\n   > java.io.IOException: Cannot delete file: C:\\x.lock\n\n* Try:\n> Run with --stacktrace option to get the stack trace.\n"
+	if got, want := gradleErrorLine(stderr, nil), "Gradle could not start your build: java.io.IOException: Cannot delete file: C:\\x.lock"; got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+	stderr = "* What went wrong:\nCould not resolve all files for configuration ':testCompileClasspath'.\n\n* Try:\n> Run with --info\n"
+	if got, want := gradleErrorLine(stderr, nil), "Could not resolve all files for configuration ':testCompileClasspath'."; got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+}
+
+// The Gradle project cache goes beside the init script, except on Windows.
+func TestGradleProjectCacheDir(t *testing.T) {
+	tmp := t.TempDir()
+	want := filepath.Join(tmp, "gradle-project-cache")
+	if runtime.GOOS == "windows" {
+		want = ""
+	}
+	if got := gradleProjectCacheDir(tmp); got != want {
+		t.Errorf("got %q, want %q", got, want)
 	}
 }

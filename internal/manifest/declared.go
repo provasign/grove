@@ -1,6 +1,7 @@
 package manifest
 
 import (
+	"encoding/xml"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -53,9 +54,9 @@ func resolvedDeclared(root, dir, scope string, have map[string]bool) (out []Reso
 	scanDir(dir, &r)
 	own = r.Packages
 	seen := map[string]bool{}
-	add := func(eco, name, spec, file string, dev bool) {
+	add := func(eco, name, spec, file string, dev bool) bool {
 		if name == "" || seen[eco+"\x00"+name] {
-			return
+			return false
 		}
 		seen[eco+"\x00"+name] = true
 		asks := strings.TrimSpace(spec)
@@ -64,6 +65,7 @@ func resolvedDeclared(root, dir, scope string, have map[string]bool) (out []Reso
 		}
 		out = append(out, Resolved{Scope: scope, Ecosystem: eco, Name: name, Version: exactVersion(eco, spec), Evidence: EvidenceDeclared,
 			Source: joinScope(scope, file), Direct: true, Dev: dev, Asks: asks})
+		return true
 	}
 	want := map[string]bool{
 		"npm":      !have["npm"] && !npmWorkspaceLocked(root, dir) && !npmInstalledCovers(root, dir),
@@ -74,6 +76,7 @@ func resolvedDeclared(root, dir, scope string, have map[string]bool) (out []Reso
 	if _, ok := lockAbove(root, dir, "Cargo.lock"); !ok {
 		want["cargo"] = !have["cargo"]
 	}
+	var testOnly map[string]bool // group:artifact a pom or Gradle file needs for tests only
 	for _, q := range r.Requires {
 		if !want[q.Ecosystem] || q.LocalPath != "" {
 			continue
@@ -106,11 +109,26 @@ func resolvedDeclared(root, dir, scope string, have map[string]bool) (out []Reso
 			if strings.Contains(name, "$") {
 				continue // a property names it: which package is the build's to say
 			}
+			if testOnly == nil {
+				testOnly = mavenTestOnly(dir)
+			}
+			dev = testOnly[name]
 			if strings.Contains(spec, "$") {
 				spec = "" // a property: its value is the build's to say
 			}
 		}
 		add(q.Ecosystem, name, spec, q.Manifest, dev)
+	}
+	// Where a lockfile answers for the ecosystem: what the build file names
+	// that the lockfile does not hold. The lockfile is older than the build
+	// file, and the package is listed as the build file asks for it.
+	for _, m := range lockMisses(root, dir) {
+		if want[m.Ecosystem] || m.Was != "" {
+			continue
+		}
+		if add(m.Ecosystem, m.Name, m.Spec, m.File, m.Dev) {
+			out[len(out)-1].Note = StaleNote + m.Lock
+		}
 	}
 	if !have["swift"] {
 		if data, err := os.ReadFile(filepath.Join(dir, "Package.swift")); err == nil {
@@ -180,4 +198,48 @@ func dropNamedOwn(all []Resolved, own []Package) []Resolved {
 		out = append(out, r)
 	}
 	return out
+}
+
+var reGradleConfigDep = regexp.MustCompile(`(?m)(?:^|[;{])\s*(api|implementation|compileOnly|runtimeOnly|testImplementation|compile|testCompile)\s*\(?\s*["']([\w.-]+):([\w.-]+)`)
+
+// mavenTestOnly is the packages the pom.xml or Gradle build file of dir
+// needs for tests only: scope test in a pom, a test configuration in
+// Gradle, and no other use in the same file.
+func mavenTestOnly(dir string) map[string]bool {
+	test, other := map[string]bool{}, map[string]bool{}
+	if data, err := os.ReadFile(filepath.Join(dir, "pom.xml")); err == nil {
+		var pom struct {
+			Deps []struct {
+				GroupID    string `xml:"groupId"`
+				ArtifactID string `xml:"artifactId"`
+				Scope      string `xml:"scope"`
+			} `xml:"dependencies>dependency"`
+		}
+		if xml.Unmarshal(data, &pom) == nil {
+			for _, d := range pom.Deps {
+				if strings.TrimSpace(d.Scope) == "test" {
+					test[d.GroupID+":"+d.ArtifactID] = true
+				} else {
+					other[d.GroupID+":"+d.ArtifactID] = true
+				}
+			}
+		}
+	}
+	for _, f := range []string{"build.gradle", "build.gradle.kts"} {
+		data, err := os.ReadFile(filepath.Join(dir, f))
+		if err != nil {
+			continue
+		}
+		for _, m := range reGradleConfigDep.FindAllStringSubmatch(string(data), -1) {
+			if strings.HasPrefix(m[1], "test") {
+				test[m[2]+":"+m[3]] = true
+			} else {
+				other[m[2]+":"+m[3]] = true
+			}
+		}
+	}
+	for n := range other {
+		delete(test, n)
+	}
+	return test
 }

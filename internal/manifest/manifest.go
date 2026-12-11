@@ -404,7 +404,7 @@ func walkManifestDirs(root string, bounded bool) ([]string, []SkippedDir) {
 			if !found && !bounded {
 				// Swift, Objective-C and C/C++ build files: units of the
 				// repository's view only (locks_more.go).
-				found = hasMoreManifest(dir)
+				found = hasMoreManifest(dir) || len(unreadBuildFiles(dir)) > 0
 			}
 			if found {
 				out = append(out, dir)
@@ -424,7 +424,7 @@ func walkManifestDirs(root string, bounded bool) ([]string, []SkippedDir) {
 				}
 				continue
 			case name == "node_modules", name == "vendor", name == "target",
-				name == "build", name == "dist", name == "out", name == "testdata", name == "__pycache__":
+				name == "build", name == "dist", name == "out", name == "testdata", name == "__pycache__", name == "vcpkg_installed":
 				continue
 			case !bounded && (strings.HasSuffix(name, ".xcodeproj") || strings.HasSuffix(name, ".xcworkspace")):
 				// Xcode's bundles: the Package.resolved inside one belongs

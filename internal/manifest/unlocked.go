@@ -41,8 +41,17 @@ func UnlockedManifests(root string) []Unlocked {
 		installed map[string]int // source -> packages read from an installed tree
 		named     int            // packages only the build file names
 	}
-	other := map[string]*seen{} // scope + "\x00" + ecosystem
+	other := map[string]*seen{}       // scope + "\x00" + ecosystem
+	stale := map[string]*missingSet{} // build file + "\x00" + lockfile -> packages the lockfile does not hold
 	for _, r := range scanResolved(root, false) {
+		if lock, ok := strings.CutPrefix(r.Note, StaleNote); ok && r.Asks != "" {
+			k := r.Source + "\x00" + lock
+			if stale[k] == nil {
+				stale[k] = &missingSet{}
+			}
+			stale[k].add(r.Name)
+			continue
+		}
 		if r.Evidence == EvidenceObserved || r.Asks != "" {
 			k := r.Scope + "\x00" + r.Ecosystem
 			if other[k] == nil {
@@ -92,12 +101,54 @@ func UnlockedManifests(root string) []Unlocked {
 	add := func(dir, file, reason string) {
 		out = append(out, Unlocked{File: strings.TrimPrefix(filepath.ToSlash(filepath.Join(relOr(root, dir), file)), "./"), Reason: reason})
 	}
+	for k, m := range stale {
+		file, lock, _ := strings.Cut(k, "\x00")
+		if m.n() == 1 {
+			out = append(out, Unlocked{File: file, Reason: "names 1 package " + lock + " does not hold" + m.list() + ": the lockfile does not match the build file; the package is listed, what it brings in is not"})
+		} else {
+			out = append(out, Unlocked{File: file, Reason: "names " + itoa(m.n()) + " packages " + lock + " does not hold" + m.list() + ": the lockfile does not match the build file; they are listed, what they bring in is not"})
+		}
+	}
 	for _, dir := range append([]string{root}, manifestDirs(root, false)...) {
 		scope := filepath.ToSlash(relOr(root, dir))
 		if scope == "." {
 			scope = ""
 		}
-		if npmDeclares(dir) && !byScope[scope]["npm"] && !npmWorkspaceLocked(root, dir) && !npmInstalledCovers(root, dir) {
+		// A lockfile that cannot be read, or names what it does not hold;
+		// a range the build file has changed since the lockfile was
+		// written; a package manager that is not read.
+		for _, u := range lockDamage(dir) {
+			add(dir, u.File, u.Reason)
+		}
+		for _, u := range unreadBuildFiles(dir) {
+			add(dir, u.File, u.Reason)
+		}
+		changed := map[string]*missingSet{} // build file + "\x00" + lockfile
+		for _, m := range lockMisses(root, dir) {
+			if m.Was == "" {
+				continue
+			}
+			k := m.File + "\x00" + m.Lock
+			if changed[k] == nil {
+				changed[k] = &missingSet{}
+			}
+			if m.Was == otherRanges {
+				changed[k].add(m.Name + " " + m.Spec)
+			} else {
+				changed[k].add(m.Name + " " + m.Spec + ", was " + m.Was)
+			}
+		}
+		for k, m := range changed {
+			file, lock, _ := strings.Cut(k, "\x00")
+			n := "asks for " + itoa(m.n()) + " packages in ranges "
+			if m.n() == 1 {
+				n = "asks for 1 package in a range "
+			}
+			add(dir, file, n+lock+" did not record"+m.list()+": the lockfile does not match the build file, and a build may use other versions than the ones listed")
+		}
+		if name, damaged := npmLockName(dir); damaged && npmDeclares(dir) && !byScope[scope]["npm"] && !npmWorkspaceLocked(root, dir) && !npmInstalledCovers(root, dir) {
+			add(dir, "package.json", why(scope, "npm", name+" is not readable"))
+		} else if npmDeclares(dir) && !byScope[scope]["npm"] && !npmWorkspaceLocked(root, dir) && !npmInstalledCovers(root, dir) {
 			if _, ok := lockAbove(root, dir, "bun.lockb"); ok {
 				add(dir, "package.json", why(scope, "npm", "only bun.lockb covers it: Bun's binary lockfile is not read (Bun 1.2 and later write bun.lock, which is)"))
 			} else {
@@ -135,6 +186,13 @@ func UnlockedManifests(root string) []Unlocked {
 				file = "conanfile.py"
 			}
 			add(dir, file, "no conan.lock")
+		}
+		if files := cmakeFetchFiles(dir); len(files) > 0 {
+			if n := len(resolvedCMakeFetch(dir, scope)); n == 1 {
+				add(dir, files[0], "CMake fetches the 1 project it names when it configures: it is listed, what it fetches in turn is not")
+			} else if n > 1 {
+				add(dir, files[0], "CMake fetches the "+itoa(n)+" projects it names when it configures: they are listed, what they fetch in turn is not")
+			}
 		}
 		if _, err := os.Stat(filepath.Join(dir, "packages.lock.json")); err != nil && missing("packages.config") {
 			projects, _ := filepath.Glob(filepath.Join(dir, "*.csproj"))

@@ -96,6 +96,7 @@ func ScanGraphRepository(root string) ([]GraphEdge, []GraphGap) {
 		g.conanGraph(dir, scope)
 		g.podGraph(dir, scope)
 		g.swiftCheckoutGraph(dir, scope)
+		g.vcpkgGraph(dir, scope)
 	}
 	g.coverResolved()
 	sort.SliceStable(g.edges, func(i, j int) bool {

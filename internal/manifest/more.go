@@ -15,6 +15,8 @@ import (
 // rather than full format parsers: an unusual layout is skipped, never
 // guessed at.
 
+var cargoCrateName = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+
 func scanCargo(root string, r *Result) {
 	data, err := os.ReadFile(filepath.Join(root, "Cargo.toml"))
 	if err != nil {
@@ -45,6 +47,9 @@ func scanCargo(root string, r *Result) {
 				version = tomlString(value)
 			}
 		case "dependencies", "dev-dependencies", "build-dependencies":
+			if !cargoCrateName.MatchString(strings.Trim(key, `"`)) {
+				continue // the rest of a table written over several lines
+			}
 			req := Require{Manifest: "Cargo.toml", Ecosystem: "cargo", Name: strings.Trim(key, `"`),
 				Evidence: fmt.Sprintf("Cargo.toml:%d [%s] %s", n+1, section, line)}
 			if strings.HasPrefix(value, "{") {
@@ -227,6 +232,28 @@ func scanPython(root string, r *Result) {
 	scanPyproject(root, r)
 }
 
+// tomlArrayItems reads the strings on one line of an array of strings, and
+// whether the array closes on that line. A bracket or a comma inside a
+// string ("rich[jupyter]", "pygments>=2.13,<3") is part of the string.
+func tomlArrayItems(line string) (items []string, closed bool) {
+	for i := 0; i < len(line); i++ {
+		switch c := line[i]; c {
+		case '"', '\'':
+			end := strings.IndexByte(line[i+1:], c)
+			if end < 0 {
+				return items, false
+			}
+			items = append(items, line[i+1:i+1+end])
+			i += end + 1
+		case ']':
+			return items, true
+		case '#':
+			return items, false
+		}
+	}
+	return items, false
+}
+
 // scanPyproject reads pyproject.toml alone. scanRequirements uses it for
 // the name of a "-e <dir>" project: reading that directory's own
 // requirements.txt too recursed without end on "-e ." and on two projects
@@ -255,11 +282,11 @@ func scanPyproject(root string, r *Result) {
 			continue
 		}
 		if inDeps {
-			if strings.HasPrefix(line, "]") {
-				inDeps = false
-				continue
+			items, closed := tomlArrayItems(line)
+			for _, spec := range items {
+				addReq(spec, n+1)
 			}
-			addReq(line, n+1)
+			inDeps = !closed
 			continue
 		}
 		if strings.HasPrefix(line, "[") {
@@ -280,17 +307,11 @@ func scanPyproject(root string, r *Result) {
 				version = tomlString(value)
 			case "dependencies":
 				if strings.HasPrefix(value, "[") {
-					body := strings.TrimPrefix(value, "[")
-					if end := strings.Index(body, "]"); end >= 0 {
-						for _, spec := range strings.Split(body[:end], ",") {
-							addReq(spec, n+1)
-						}
-					} else {
-						inDeps = true
-						if strings.TrimSpace(body) != "" {
-							addReq(body, n+1)
-						}
+					items, closed := tomlArrayItems(strings.TrimPrefix(value, "["))
+					for _, spec := range items {
+						addReq(spec, n+1)
 					}
+					inDeps = !closed
 				}
 			}
 		case "tool.poetry.dependencies", "tool.poetry.group.dev.dependencies":
