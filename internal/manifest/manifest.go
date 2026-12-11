@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 
 	"golang.org/x/mod/modfile"
 )
@@ -275,6 +276,48 @@ func scanDir(dir string, r *Result) {
 var manifestNames = []string{"go.mod", "package.json", "Cargo.toml", "pyproject.toml", "requirements.txt", "pom.xml",
 	"build.gradle", "build.gradle.kts", "composer.json", "Pipfile"}
 
+// buildFileNames are the entry names that can make a directory a build
+// directory: every name the walk's checks look for, and the first path
+// segment of the ones that sit below the directory.
+var buildFileNames = func() map[string]bool {
+	set := map[string]bool{"pylock.toml": true, "CMakeLists.txt": true}
+	for _, n := range manifestNames {
+		set[n] = true
+	}
+	for _, n := range moreManifestNames {
+		set[n] = true
+	}
+	for _, m := range unreadManagers {
+		for _, f := range m.files {
+			first, _, _ := strings.Cut(f, "/")
+			set[first] = true
+		}
+	}
+	return set
+}()
+
+// mayHoldBuildFile reports whether a directory with these entries can
+// hold a build file. Most directories of a repository hold none, and
+// their listing, already read, says so without a stat or a glob for each
+// name.
+func mayHoldBuildFile(entries []os.DirEntry) bool {
+	for _, e := range entries {
+		name := e.Name()
+		if buildFileNames[name] {
+			return true
+		}
+		switch filepath.Ext(name) {
+		case ".csproj", ".xcodeproj", ".xcworkspace":
+			return true
+		case ".toml":
+			if strings.HasPrefix(name, "pylock.") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // nestedManifestDirs finds directories below root that hold a manifest, to
 // a bounded depth and count, skipping dependency and build output trees.
 func nestedManifestDirs(root string) []string { return manifestDirs(root, true) }
@@ -291,6 +334,29 @@ func manifestDirs(root string, bounded bool) []string {
 // build file, as a bill of materials reads them: every depth, without
 // test fixtures and dependency or build output trees. Absolute paths.
 func RepositoryManifestDirs(root string) []string { return manifestDirs(filepath.Clean(root), false) }
+
+// fixtureRoots holds the repositories whose view reads test-fixture
+// directories (ReadFixtures).
+var fixtureRoots sync.Map
+
+// ReadFixtures makes the repository's view of root read the build files
+// below test-fixture directories (fixtures, __fixtures__) when on, and
+// leave them out when off, the default. A fixture's lockfile names
+// packages a test installs, not ones the project ships; a caller that
+// wants every lockfile in the tree asks for them.
+func ReadFixtures(root string, on bool) {
+	root = filepath.Clean(root)
+	if on {
+		fixtureRoots.Store(root, true)
+		return
+	}
+	fixtureRoots.Delete(root)
+}
+
+func readsFixtures(root string) bool {
+	_, ok := fixtureRoots.Load(filepath.Clean(root))
+	return ok
+}
 
 // SkippedDir is a directory the repository's view does not read that holds
 // build files: test fixtures, or a dot-directory that is not a tool's.
@@ -316,6 +382,7 @@ func SkippedManifestDirs(root string) []SkippedDir {
 			scope = ""
 		}
 		out = append(out, supersededPylocks(dir, scope)...)
+		out = append(out, supersededNodeLocks(root, dir, scope)...)
 	}
 	return out
 }
@@ -342,15 +409,17 @@ func holdsManifest(dir string) bool {
 			return
 		}
 		visited += len(entries)
-		for _, name := range manifestNames {
-			if _, err := os.Stat(filepath.Join(d, name)); err == nil {
+		if mayHoldBuildFile(entries) {
+			for _, name := range manifestNames {
+				if _, err := os.Stat(filepath.Join(d, name)); err == nil {
+					found = true
+					return
+				}
+			}
+			if hasMoreManifest(d) || len(pylockFiles(d)) > 0 {
 				found = true
 				return
 			}
-		}
-		if hasMoreManifest(d) || len(pylockFiles(d)) > 0 {
-			found = true
-			return
 		}
 		for _, e := range entries {
 			if e.IsDir() && e.Name() != "node_modules" && !strings.HasPrefix(e.Name(), ".") {
@@ -384,7 +453,7 @@ func walkManifestDirs(root string, bounded bool) ([]string, []SkippedDir) {
 			return
 		}
 		visited += len(entries)
-		if depth > 0 {
+		if depth > 0 && mayHoldBuildFile(entries) {
 			found := false
 			for _, name := range manifestNames {
 				if _, err := os.Stat(filepath.Join(dir, name)); err == nil {
@@ -430,10 +499,11 @@ func walkManifestDirs(root string, bounded bool) ([]string, []SkippedDir) {
 				// Xcode's bundles: the Package.resolved inside one belongs
 				// to the directory holding the project (xcodeResolved).
 				continue
-			case !bounded && (strings.EqualFold(name, "fixtures") || name == "__fixtures__"):
-				// A bill of materials leaves test fixtures' manifests out;
-				// the index keeps them (a unit there still attributes its
-				// files' references).
+			case !bounded && (strings.EqualFold(name, "fixtures") || name == "__fixtures__") && !readsFixtures(root):
+				// A bill of materials leaves test fixtures' manifests out
+				// unless asked for them (ReadFixtures); the index keeps
+				// them (a unit there still attributes its files'
+				// references).
 				skip(filepath.Join(dir, name), "test fixtures")
 				continue
 			}

@@ -114,6 +114,12 @@ func RepositoryDependencies(root string) []ResolvedDependency {
 	return manifest.ScanResolvedRepository(filepath.Clean(root))
 }
 
+// ReadFixtureBuilds makes RepositoryDependencies, BuildDirs and the
+// repository's dependency graph read the build files below root's
+// test-fixture directories (fixtures, __fixtures__) when on; they are
+// left out, and listed by SkippedBuildDirs, when off, the default.
+func ReadFixtureBuilds(root string, on bool) { manifest.ReadFixtures(root, on) }
+
 // BuildDirs lists the directories below root that hold a build file, as
 // RepositoryDependencies reads them (absolute paths; root is not listed).
 func BuildDirs(root string) []string {

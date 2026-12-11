@@ -682,7 +682,17 @@ func mavenModuleDirs(root string) map[string]string {
 // resolve gets a failure marker with the reason.
 const gradleInitScript = `allprojects {
     tasks.register("groveClasspath") {
-        def configs = ["testCompileClasspath", "testRuntimeClasspath", "compileClasspath", "runtimeClasspath"]
+        def names = ["testCompileClasspath", "testRuntimeClasspath", "compileClasspath", "runtimeClasspath"]
+        // Every other source set (jmh, integrationTest, testFixtures):
+        // its code is built against these, and they are not shipped.
+        def sets = project.extensions.findByName("sourceSets")
+        if (sets instanceof org.gradle.api.tasks.SourceSetContainer) {
+            sets.findAll { it.name != "main" && it.name != "test" }.sort { it.name }.each {
+                names << it.compileClasspathConfigurationName
+                names << it.runtimeClasspathConfigurationName
+            }
+        }
+        def configs = names.unique()
             .collect { project.configurations.findByName(it) }
             .findAll { it != null && it.canBeResolved }
         def out = new File(System.getProperty("grove.cp.out") + project.path.replace(":", "~"))
@@ -756,7 +766,7 @@ func parseGradleClasspath(raw, root string) []JavaClasspathContext {
 		if rest, ok := strings.CutPrefix(line, "#grove-context\t"); ok {
 			cur = -1
 			dir, conf, _ := strings.Cut(rest, "\t")
-			scope := map[string]string{"compileClasspath": "main", "testCompileClasspath": "test"}[conf]
+			scope := gradleCompileScope(conf)
 			if scope == "" {
 				continue
 			}
@@ -782,7 +792,7 @@ func parseGradleClasspath(raw, root string) []JavaClasspathContext {
 			cur = -1
 			parts := strings.SplitN(rest, "\t", 3)
 			if len(parts) == 3 {
-				scope := map[string]string{"compileClasspath": "main", "testCompileClasspath": "test"}[parts[1]]
+				scope := gradleCompileScope(parts[1])
 				if scope == "" {
 					continue
 				}
@@ -818,16 +828,32 @@ func parseGradleClasspath(raw, root string) []JavaClasspathContext {
 }
 
 // gradleEdgeScope: the context a configuration's edges are kept with
-// (a runtime classpath's with the compile classpath of the same source set).
-var gradleEdgeScope = map[string]string{
-	"compileClasspath": "main", "runtimeClasspath": "main",
-	"testCompileClasspath": "test", "testRuntimeClasspath": "test",
+// (a runtime classpath's with the compile classpath of the same source
+// set). Main's are "main"; every other source set's (test, jmh,
+// integrationTest) are "test": code the project does not ship.
+func gradleEdgeScope(config string) string {
+	switch {
+	case config == "compileClasspath" || config == "runtimeClasspath":
+		return "main"
+	case strings.HasSuffix(config, "CompileClasspath") || strings.HasSuffix(config, "RuntimeClasspath"):
+		return "test"
+	}
+	return ""
+}
+
+// gradleCompileScope is gradleEdgeScope for a compile classpath, whose
+// entries make a context's classpath; "" for a runtime classpath.
+func gradleCompileScope(config string) string {
+	if config == "compileClasspath" || strings.HasSuffix(config, "CompileClasspath") {
+		return gradleEdgeScope(config)
+	}
+	return ""
 }
 
 // gradleContext is the context index a "#grove-*" line's directory and
 // configuration belong to.
 func gradleContext(idx map[string]int, root, dir, config string) (int, bool) {
-	scope := gradleEdgeScope[config]
+	scope := gradleEdgeScope(config)
 	rel, err := filepath.Rel(root, dir)
 	if scope == "" || err != nil {
 		return 0, false
@@ -1078,8 +1104,9 @@ func javacClasspathCachedContexts(ctx context.Context, j *jdk, root, tmp string)
 	// failure recorded and collected, 8 a module whose collect goal failed
 	// stays failed, 9 Gradle projects' entries no longer interleaved (one
 	// output file per project), 10 builds below the root that the root's
-	// build does not include; an older entry is gathered again.
-	const format = 10
+	// build does not include, 11 Gradle source sets other than main and
+	// test; an older entry is gathered again.
+	const format = 11
 	var cached struct {
 		Key, Classpath, Note string
 		Format               int

@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+## v0.70.0 - 2026-12-11
+
+Dependency reading: the gaps a comparison with other SBOM tools showed.
+
+- **Gradle: every source set's classpath is asked for**, not only main and test (`gradleInitScript`). A `jmh`, `integrationTest` or `testFixtures` source set has its own compile and runtime classpaths; their jars were not on javac's classpath and their packages not in the record. They join the project's test context: code the project does not ship. RxJava's benchmark dependencies (7 of its 35 packages) were missing. The classpath cache format is 11 and `ResolverVersion` is v76, so an index is rebuilt once.
+- **`GradleBuildResolution(ctx, root)`** asks a Gradle build for its projects' resolutions outside an index pass and records nothing. For the Gradle build beside a `pom.xml`, where the index takes Maven's classpath. Not run for an untrusted repository.
+- **`ReadFixtureBuilds(root, on)`**: the repository's view (`RepositoryDependencies`, `BuildDirs`, `RepositoryDependencyGraph`, `UnlockedManifests`) reads the build files below `fixtures` and `__fixtures__` directories when asked. Off, the default, they are left out and listed by `SkippedBuildDirs`, as before.
+- **A second JavaScript lockfile in a directory is named** (`internal/manifest/nodelocks.go`). With `package-lock.json` and `yarn.lock` side by side, one is read; `SkippedBuildDirs` now names the other with what it alone pins. Before, it was dropped without a word.
+- **`WalkFilter.Indexed(path)`**: whether the indexer reads a file (not ignored, and of a kind it parses), so a caller can list the files an index of a tree would hold without building one.
+- **The build-directory walk is faster.** A directory whose listing shows no build file is not probed name by name. On webpack (111,000 files) one walk went from about 1.3 s to about 0.2 s, and it runs several times per bill of materials.
+- **Dependency-graph gaps have a stable order**: by file, then reason. Gaps of one file came out in map order, so two runs could differ.
+
 ## v0.69.1 - 2026-12-11
 
 Follow-ups to v0.69.0.

@@ -3,6 +3,7 @@ package grove
 import (
 	"archive/zip"
 	"bufio"
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -366,16 +367,34 @@ func JavaModuleResolutions(root string) ([]JavaModuleResolution, bool) {
 	if !ok || len(used.Contexts) == 0 {
 		return nil, false
 	}
+	return moduleResolutions(used.Contexts, func(dir string) string {
+		if _, err := os.Stat(filepath.Join(root, filepath.FromSlash(dir), "pom.xml")); err == nil {
+			return "maven"
+		}
+		return "gradle"
+	}), true
+}
+
+// GradleBuildResolution asks the Gradle build at root now, as an index
+// pass asks one, for each project's resolution, and records nothing. It
+// runs the repository's build logic (its wrapper when present), with
+// Gradle's project cache outside the repository. It is for the Gradle
+// build beside a pom.xml, which the index does not ask. note says why
+// there is no or a partial answer.
+func GradleBuildResolution(ctx context.Context, root string) (mods []JavaModuleResolution, note string) {
+	contexts, note := native.GradleBuildContexts(ctx, filepath.Clean(root))
+	return moduleResolutions(contexts, func(string) string { return "gradle" }), note
+}
+
+// moduleResolutions groups the build contexts by module or project.
+func moduleResolutions(contexts []native.JavaClasspathContext, tool func(dir string) string) []JavaModuleResolution {
 	byDir := map[string]*JavaModuleResolution{}
 	var order []string
 	seen := map[string]map[string]bool{}
-	for _, c := range used.Contexts {
+	for _, c := range contexts {
 		m := byDir[c.Dir]
 		if m == nil {
-			m = &JavaModuleResolution{Dir: c.Dir, Tool: "gradle"}
-			if _, err := os.Stat(filepath.Join(root, filepath.FromSlash(c.Dir), "pom.xml")); err == nil {
-				m.Tool = "maven"
-			}
+			m = &JavaModuleResolution{Dir: c.Dir, Tool: tool(c.Dir)}
 			byDir[c.Dir] = m
 			order = append(order, c.Dir)
 			seen[c.Dir] = map[string]bool{}
@@ -396,7 +415,7 @@ func JavaModuleResolutions(root string) ([]JavaModuleResolution, bool) {
 	for _, d := range order {
 		out = append(out, *byDir[d])
 	}
-	return out, true
+	return out
 }
 
 // JavaArtifactOf reads what can be told about one jar: its coordinates
