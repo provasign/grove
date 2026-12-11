@@ -1,6 +1,9 @@
 package grove
 
-import "github.com/provasign/grove/internal/index"
+import (
+	"github.com/provasign/grove/internal/index"
+	"github.com/provasign/grove/internal/parser"
+)
 
 // WalkFilter applies the indexer's rules for which directories and files it
 // reads: the built-in skip list, .gitignore and .groveignore at every level,
@@ -21,3 +24,11 @@ func (w *WalkFilter) Enter(absDir string) bool { return w.f.Enter(absDir) }
 // FileIgnored reports whether the indexer skips the file absPath under the
 // rules loaded so far. Paths outside the root are ignored.
 func (w *WalkFilter) FileIgnored(absPath string) bool { return w.f.FileIgnored(absPath) }
+
+// Indexed reports whether the indexer reads the file absPath: it is not
+// ignored under the rules loaded so far, and it is of a kind the index
+// parses. A walk that enters directories with Enter and keeps the regular
+// files Indexed accepts lists the files an index of the tree holds.
+func (w *WalkFilter) Indexed(absPath string) bool {
+	return !w.f.FileIgnored(absPath) && parser.SupportedFile(absPath)
+}

@@ -109,7 +109,14 @@ func ScanGraphRepository(root string) ([]GraphEdge, []GraphGap) {
 		}
 		return nodeKey(a.To) < nodeKey(b.To)
 	})
-	sort.Slice(g.gaps, func(i, j int) bool { return g.gaps[i].File < g.gaps[j].File })
+	// By file, then reason: a file with several gaps lists them in the
+	// same order on every run.
+	sort.Slice(g.gaps, func(i, j int) bool {
+		if g.gaps[i].File != g.gaps[j].File {
+			return g.gaps[i].File < g.gaps[j].File
+		}
+		return g.gaps[i].Reason < g.gaps[j].Reason
+	})
 	return g.edges, g.gaps
 }
 

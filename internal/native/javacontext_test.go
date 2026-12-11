@@ -230,3 +230,50 @@ func TestParseGradleEdgesAndArtifacts(t *testing.T) {
 		t.Errorf("the root project is p: with an empty dir: %+v", r)
 	}
 }
+
+// A source set other than main and test (jmh, integrationTest) is built
+// against its own classpaths. They join the project's test context: code
+// the project does not ship. Its runtime classpath's edges and artifacts
+// are kept there too; its files are not a context's.
+func TestParseGradleOtherSourceSets(t *testing.T) {
+	root := "/r"
+	raw := strings.Join([]string{
+		"#grove-context\t/r\ttestCompileClasspath",
+		"/c/junit.jar",
+		"#grove-context\t/r\tcompileClasspath",
+		"/c/guava.jar",
+		"#grove-context\t/r\tjmhCompileClasspath",
+		"/c/jmh-core.jar",
+		"#grove-artifact\t/r\tjmhCompileClasspath\tm:org.openjdk.jmh:jmh-core:1.37\t/c/jmh-core.jar",
+		"#grove-edge\t/r\tjmhCompileClasspath\tp:/r\tm:org.openjdk.jmh:jmh-core:1.37",
+		"#grove-context\t/r\tjmhRuntimeClasspath",
+		"/c/jopt.jar",
+		"#grove-edge\t/r\tjmhRuntimeClasspath\tm:org.openjdk.jmh:jmh-core:1.37\tm:net.sf.jopt-simple:jopt-simple:5.0.4",
+		"#grove-context\t/r/tool\tintegrationTestCompileClasspath",
+		"/c/rest.jar",
+		"#grove-failed\t/r/tool\tintegrationTestRuntimeClasspath\tCould not resolve y",
+	}, "\n")
+	ctxs := parseGradleClasspath(raw, root)
+	if len(ctxs) != 3 {
+		t.Fatalf("contexts = %+v", ctxs)
+	}
+	test := ctxs[0]
+	if test.Scope != "test" || fmt.Sprint(test.Classpath) != "[/c/junit.jar /c/jmh-core.jar]" {
+		t.Errorf("root test context = %+v", test)
+	}
+	if len(test.Edges) != 2 || test.Edges[1].Config != "jmhRuntimeClasspath" || len(test.Artifacts) != 1 {
+		t.Errorf("jmh edges and artifacts = %+v %+v", test.Edges, test.Artifacts)
+	}
+	if main := ctxs[1]; main.Scope != "main" || len(main.Classpath) != 1 || len(main.Edges) != 0 {
+		t.Errorf("root main context = %+v", main)
+	}
+	if tool := ctxs[2]; tool.Dir != "tool" || tool.Scope != "test" || len(tool.Classpath) != 1 {
+		t.Errorf("a project with only another source set = %+v", tool)
+	}
+	for conf, want := range map[string]string{"compileClasspath": "main", "runtimeClasspath": "main", "testRuntimeClasspath": "test",
+		"jmhRuntimeClasspath": "test", "annotationProcessor": "", "kotlinCompilerClasspath": ""} {
+		if got := gradleEdgeScope(conf); got != want {
+			t.Errorf("gradleEdgeScope(%s) = %q, want %q", conf, got, want)
+		}
+	}
+}

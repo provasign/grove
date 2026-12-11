@@ -177,4 +177,54 @@ func TestFixturesSkippedOnlyForRepository(t *testing.T) {
 	if in(ScanResolvedRepository(root)) {
 		t.Error("the repository's view (a bill of materials) kept the fixtures unit")
 	}
+	if got := SkippedManifestDirs(root); len(got) != 1 || got[0].Dir != "fixtures" {
+		t.Errorf("skipped = %v, want fixtures", got)
+	}
+	// Asked for, the repository's view reads them and no longer lists
+	// the directory as skipped.
+	ReadFixtures(root, true)
+	if !in(ScanResolvedRepository(root)) {
+		t.Error("ReadFixtures: the repository's view left the fixtures unit out")
+	}
+	if got := SkippedManifestDirs(root); len(got) != 0 {
+		t.Errorf("ReadFixtures: skipped = %v, want none", got)
+	}
+	found := false
+	for _, d := range RepositoryManifestDirs(root) {
+		found = found || d == filepath.Join(root, "fixtures", "app")
+	}
+	if !found {
+		t.Error("ReadFixtures: fixtures/app is not a build directory")
+	}
+	ReadFixtures(root, false)
+	if in(ScanResolvedRepository(root)) {
+		t.Error("ReadFixtures off: the fixtures unit stayed")
+	}
+}
+
+// A directory with two JavaScript lockfiles: the one read is listed, and
+// the other is named with what it alone pins.
+func TestSupersededNodeLocks(t *testing.T) {
+	root := t.TempDir()
+	writeTree(t, root, map[string]string{
+		"package.json":           `{"name":"app","dependencies":{"left-pad":"^1.0.0","is-odd":"^3.0.0"}}`,
+		"package-lock.json":      `{"name":"app","lockfileVersion":3,"packages":{"":{"name":"app","dependencies":{"left-pad":"^1.0.0","is-odd":"^3.0.0"}},"node_modules/left-pad":{"version":"1.3.0"},"node_modules/is-odd":{"version":"3.0.1"}}}`,
+		"yarn.lock":              "# yarn lockfile v1\n\n\nis-odd@^3.0.0:\n  version \"3.0.1\"\n  resolved \"https://registry.yarnpkg.com/is-odd/-/is-odd-3.0.1.tgz\"\n\nleft-pad@^1.0.0:\n  version \"1.1.3\"\n  resolved \"https://registry.yarnpkg.com/left-pad/-/left-pad-1.1.3.tgz\"\n",
+		"same/package.json":      `{"name":"same","dependencies":{"left-pad":"^1.0.0"}}`,
+		"same/package-lock.json": `{"name":"same","lockfileVersion":3,"packages":{"":{"name":"same","dependencies":{"left-pad":"^1.0.0"}},"node_modules/left-pad":{"version":"1.3.0"}}}`,
+		"same/yarn.lock":         "# yarn lockfile v1\n\n\nleft-pad@^1.0.0:\n  version \"1.3.0\"\n  resolved \"https://registry.yarnpkg.com/left-pad/-/left-pad-1.3.0.tgz\"\n",
+	})
+	var got []string
+	for _, s := range SkippedManifestDirs(root) {
+		got = append(got, s.Dir+": "+s.Reason)
+	}
+	want := "yarn.lock: package-lock.json is read in its place; it alone pins left-pad 1.1.3"
+	if len(got) != 1 || got[0] != want {
+		t.Errorf("skipped = %q, want [%q]", got, want)
+	}
+	for _, r := range ScanResolvedRepository(root) {
+		if r.Name == "left-pad" && r.Version == "1.1.3" {
+			t.Error("yarn.lock's version is listed beside package-lock.json's")
+		}
+	}
 }
