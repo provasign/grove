@@ -31,7 +31,7 @@ func TestUnlockedManifests(t *testing.T) {
 		"pkgs/m/package.json":      `{"dependencies":{"a":"1"}}`,
 		"tools/empty/package.json": `{"name":"x","scripts":{}}`,
 		"rs/Cargo.toml":            "[workspace]\nmembers=[\"c\"]\n",
-		"rs/Cargo.lock":            "version = 3\n",
+		"rs/Cargo.lock":            "version = 3\n\n[[package]]\nname = \"serde\"\nversion = \"1.0.200\"\n",
 		"rs/c/Cargo.toml":          "[package]\nname=\"c\"\n[dependencies]\nserde=\"1\"\n",
 		"py/ok/pyproject.toml":     "[project]\ndependencies = [\n  \"requests\"]\n",
 		"py/ok/uv.lock":            "version = 1\n",

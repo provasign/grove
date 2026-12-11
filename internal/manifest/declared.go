@@ -54,9 +54,9 @@ func resolvedDeclared(root, dir, scope string, have map[string]bool) (out []Reso
 	scanDir(dir, &r)
 	own = r.Packages
 	seen := map[string]bool{}
-	add := func(eco, name, spec, file string, dev bool) {
+	add := func(eco, name, spec, file string, dev bool) bool {
 		if name == "" || seen[eco+"\x00"+name] {
-			return
+			return false
 		}
 		seen[eco+"\x00"+name] = true
 		asks := strings.TrimSpace(spec)
@@ -65,6 +65,7 @@ func resolvedDeclared(root, dir, scope string, have map[string]bool) (out []Reso
 		}
 		out = append(out, Resolved{Scope: scope, Ecosystem: eco, Name: name, Version: exactVersion(eco, spec), Evidence: EvidenceDeclared,
 			Source: joinScope(scope, file), Direct: true, Dev: dev, Asks: asks})
+		return true
 	}
 	want := map[string]bool{
 		"npm":      !have["npm"] && !npmWorkspaceLocked(root, dir) && !npmInstalledCovers(root, dir),
@@ -117,6 +118,17 @@ func resolvedDeclared(root, dir, scope string, have map[string]bool) (out []Reso
 			}
 		}
 		add(q.Ecosystem, name, spec, q.Manifest, dev)
+	}
+	// Where a lockfile answers for the ecosystem: what the build file names
+	// that the lockfile does not hold. The lockfile is older than the build
+	// file, and the package is listed as the build file asks for it.
+	for _, m := range lockMisses(root, dir) {
+		if want[m.Ecosystem] || m.Was != "" {
+			continue
+		}
+		if add(m.Ecosystem, m.Name, m.Spec, m.File, m.Dev) {
+			out[len(out)-1].Note = StaleNote + m.Lock
+		}
 	}
 	if !have["swift"] {
 		if data, err := os.ReadFile(filepath.Join(dir, "Package.swift")); err == nil {

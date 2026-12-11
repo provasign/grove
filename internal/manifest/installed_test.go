@@ -366,7 +366,7 @@ func TestDeclaredOnly(t *testing.T) {
 		}
 	}
 	// A lockfile's packages are not joined by the build file's names.
-	write(t, filepath.Join(root, "rs", "Cargo.lock"), "version = 3\n\n[[package]]\nname = \"demo\"\nversion = \"0.1.0\"\ndependencies = [\"serde\"]\n\n[[package]]\nname = \"serde\"\nversion = \"1.0.200\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n")
+	write(t, filepath.Join(root, "rs", "Cargo.lock"), "version = 3\n\n[[package]]\nname = \"demo\"\nversion = \"0.1.0\"\ndependencies = [\"log\", \"serde\"]\n\n[[package]]\nname = \"log\"\nversion = \"0.4.21\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"serde\"\nversion = \"1.0.200\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n")
 	for _, r := range ScanResolvedRepository(root) {
 		if r.Ecosystem == "cargo" && r.Asks != "" {
 			t.Errorf("declared beside a lockfile: %+v", r)

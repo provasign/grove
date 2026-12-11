@@ -404,7 +404,7 @@ func walkManifestDirs(root string, bounded bool) ([]string, []SkippedDir) {
 			if !found && !bounded {
 				// Swift, Objective-C and C/C++ build files: units of the
 				// repository's view only (locks_more.go).
-				found = hasMoreManifest(dir)
+				found = hasMoreManifest(dir) || len(unreadBuildFiles(dir)) > 0
 			}
 			if found {
 				out = append(out, dir)
