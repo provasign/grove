@@ -4,7 +4,7 @@ import "github.com/provasign/grove/internal/core"
 
 // Bump when edge resolution changes for unchanged source. Stored call edges
 // cannot be reused across this boundary merely because blob hashes match.
-const ResolverVersion = "2026-12-11-language-graph-v74-nested-java-builds"
+const ResolverVersion = "2026-12-11-language-graph-v75-swiftpm-build-dir"
 
 // CurrentNativeEdges keeps supplemental evidence that remains valid during
 // a resolver upgrade. Legacy Python native calls were name-only bindings.

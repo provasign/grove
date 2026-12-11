@@ -1,6 +1,7 @@
 package manifest
 
 import (
+	"encoding/xml"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -74,6 +75,7 @@ func resolvedDeclared(root, dir, scope string, have map[string]bool) (out []Reso
 	if _, ok := lockAbove(root, dir, "Cargo.lock"); !ok {
 		want["cargo"] = !have["cargo"]
 	}
+	var testOnly map[string]bool // group:artifact a pom or Gradle file needs for tests only
 	for _, q := range r.Requires {
 		if !want[q.Ecosystem] || q.LocalPath != "" {
 			continue
@@ -106,6 +108,10 @@ func resolvedDeclared(root, dir, scope string, have map[string]bool) (out []Reso
 			if strings.Contains(name, "$") {
 				continue // a property names it: which package is the build's to say
 			}
+			if testOnly == nil {
+				testOnly = mavenTestOnly(dir)
+			}
+			dev = testOnly[name]
 			if strings.Contains(spec, "$") {
 				spec = "" // a property: its value is the build's to say
 			}
@@ -180,4 +186,48 @@ func dropNamedOwn(all []Resolved, own []Package) []Resolved {
 		out = append(out, r)
 	}
 	return out
+}
+
+var reGradleConfigDep = regexp.MustCompile(`(?m)(?:^|[;{])\s*(api|implementation|compileOnly|runtimeOnly|testImplementation|compile|testCompile)\s*\(?\s*["']([\w.-]+):([\w.-]+)`)
+
+// mavenTestOnly is the packages the pom.xml or Gradle build file of dir
+// needs for tests only: scope test in a pom, a test configuration in
+// Gradle, and no other use in the same file.
+func mavenTestOnly(dir string) map[string]bool {
+	test, other := map[string]bool{}, map[string]bool{}
+	if data, err := os.ReadFile(filepath.Join(dir, "pom.xml")); err == nil {
+		var pom struct {
+			Deps []struct {
+				GroupID    string `xml:"groupId"`
+				ArtifactID string `xml:"artifactId"`
+				Scope      string `xml:"scope"`
+			} `xml:"dependencies>dependency"`
+		}
+		if xml.Unmarshal(data, &pom) == nil {
+			for _, d := range pom.Deps {
+				if strings.TrimSpace(d.Scope) == "test" {
+					test[d.GroupID+":"+d.ArtifactID] = true
+				} else {
+					other[d.GroupID+":"+d.ArtifactID] = true
+				}
+			}
+		}
+	}
+	for _, f := range []string{"build.gradle", "build.gradle.kts"} {
+		data, err := os.ReadFile(filepath.Join(dir, f))
+		if err != nil {
+			continue
+		}
+		for _, m := range reGradleConfigDep.FindAllStringSubmatch(string(data), -1) {
+			if strings.HasPrefix(m[1], "test") {
+				test[m[2]+":"+m[3]] = true
+			} else {
+				other[m[2]+":"+m[3]] = true
+			}
+		}
+	}
+	for n := range other {
+		delete(test, n)
+	}
+	return test
 }

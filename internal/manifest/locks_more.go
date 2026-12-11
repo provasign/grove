@@ -11,7 +11,8 @@ import (
 )
 
 // Lockfiles of Swift and Objective-C (Package.resolved, Cartfile.resolved,
-// Podfile.lock) and C/C++ (conan.lock, conanfile.txt, vcpkg.json). They
+// Podfile.lock) and C/C++ (conan.lock, conanfile.txt, vcpkg.json, and the
+// projects a CMake file fetches, cmakefetch.go). They
 // are read for the repository's own view (a bill of materials); the index
 // records no references for these ecosystems.
 
@@ -26,7 +27,7 @@ func hasMoreManifest(dir string) bool {
 			return true
 		}
 	}
-	return len(xcodeResolved(dir)) > 0
+	return len(xcodeResolved(dir)) > 0 || len(cmakeFetchFiles(dir)) > 0
 }
 
 func resolvedMore(dir, scope string) []Resolved {
@@ -35,6 +36,7 @@ func resolvedMore(dir, scope string) []Resolved {
 	out = append(out, resolvedPods(dir, scope)...)
 	out = append(out, resolvedConan(dir, scope)...)
 	out = append(out, resolvedVcpkg(dir, scope)...)
+	out = append(out, resolvedCMakeFetch(dir, scope)...)
 	out = append(out, resolvedGradleLock(dir, scope)...)
 	return out
 }
@@ -545,6 +547,10 @@ func resolvedVcpkg(dir, scope string) []Resolved {
 	}
 	if json.Unmarshal(data, &manifest) != nil {
 		return nil
+	}
+	// What vcpkg installed for this project names every package.
+	if inst := resolvedVcpkgInstalled(dir, scope); len(inst) > 0 {
+		return inst
 	}
 	pinned := map[string]string{}
 	for _, o := range manifest.Overrides {

@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+## v0.69.1 - 2026-12-11
+
+Follow-ups to v0.69.0.
+
+- **The projects a CMake file fetches are listed** (`internal/manifest/cmakefetch.go`): `FetchContent_Declare`, `ExternalProject_Add` and CPM.cmake's `CPMAddPackage` in `CMakeLists.txt`, the `.cmake` files beside it and those in `cmake/`. A GitHub repository or release archive is ecosystem `github` (name `owner/repo`); another address is `generic` with a `vcs_url` or `download_url` qualifier. A full commit hash is `EvidenceLocked`; a tag is `EvidenceDeclared` with `Asks`; a branch, no ref, or a variable the file does not set has no version. A `${VAR}` the same file sets to a plain value is replaced. `UnlockedManifests` says what a fetched project fetches in turn is not listed.
+- **vcpkg's installed packages are read** (`internal/manifest/vcpkginstalled.go`): `vcpkg_installed/vcpkg/status` beside a `vcpkg.json`, with the paragraphs under `updates/`. Every installed package with its version and port version, `EvidenceObserved`, direct and host marks from `vcpkg.json`, and edges from `Depends`. Written from the format; not yet run against a tree vcpkg itself wrote.
+- **A package only a `pom.xml` or Gradle file names is marked dev** when the file needs it for tests only (`<scope>test</scope>`, a `test*` configuration).
+- **The Gradle classpath run writes nothing into the repository.** Gradle's project cache (`.gradle`) now goes beside the temporary init script (`--project-cache-dir`).
+- **SwiftPM's `.build` and vcpkg's `vcpkg_installed` are not indexed** unless git tracks a file in them, like `bin`, `dist` and `target`. A Swift project that had been built was indexed with the C and C++ sources of its dependencies' checkouts. `ResolverVersion` bumped: indexes rebuild once.
+
 ## v0.69.0 - 2026-12-11
 
 From a 41-project matrix (every supported ecosystem, with and without a lockfile, installed or not), checked against each package manager's own answer.

@@ -336,7 +336,8 @@ func TestDeclaredOnly(t *testing.T) {
 		"gr/build.gradle":     "dependencies { implementation 'com.google.guava:guava:33.2.1-jre'; testImplementation 'junit:junit:4.13.2' }\n// implementation 'not:this:1'\n",
 		"jv/pom.xml": `<project><groupId>com.acme</groupId><artifactId>svc</artifactId><version>1</version><dependencies>
 			<dependency><groupId>commons-codec</groupId><artifactId>commons-codec</artifactId><version>1.16.0</version></dependency>
-			<dependency><groupId>org.slf4j</groupId><artifactId>slf4j-api</artifactId><version>${slf4j.version}</version></dependency></dependencies></project>`,
+			<dependency><groupId>org.slf4j</groupId><artifactId>slf4j-api</artifactId><version>${slf4j.version}</version></dependency>
+			<dependency><groupId>org.mockito</groupId><artifactId>mockito-core</artifactId><version>5.12.0</version><scope>test</scope></dependency></dependencies></project>`,
 	})
 	checkLines(t, "declared", evidenceLines(ScanResolvedRepository(root)), []string{
 		"npm express@ declared js/package.json direct asks ^4.19.0",
@@ -349,8 +350,9 @@ func TestDeclaredOnly(t *testing.T) {
 		"pypi requests@2.32.3 declared py/requirements.txt direct",
 		"swift github.com/vapor/vapor@4.99.0 declared sw/Package.swift direct asks exact: \"4.99.0\"",
 		"maven com.google.guava:guava@33.2.1-jre declared gr/build.gradle direct asks 33.2.1-jre",
-		"maven junit:junit@4.13.2 declared gr/build.gradle direct asks 4.13.2",
+		"maven junit:junit@4.13.2 declared gr/build.gradle direct dev asks 4.13.2",
 		"maven commons-codec:commons-codec@1.16.0 declared jv/pom.xml direct asks 1.16.0",
+		"maven org.mockito:mockito-core@5.12.0 declared jv/pom.xml direct dev asks 5.12.0",
 		"maven org.slf4j:slf4j-api@ declared jv/pom.xml direct asks any version",
 	})
 	got := unlockedLines(root)
@@ -368,6 +370,139 @@ func TestDeclaredOnly(t *testing.T) {
 	for _, r := range ScanResolvedRepository(root) {
 		if r.Ecosystem == "cargo" && r.Asks != "" {
 			t.Errorf("declared beside a lockfile: %+v", r)
+		}
+	}
+}
+
+// CMake names the projects it downloads when it configures:
+// FetchContent_Declare, ExternalProject_Add and CPM.cmake. A commit is a
+// pin, a tag is what the file states, a branch is no version.
+func TestCMakeFetch(t *testing.T) {
+	root := t.TempDir()
+	writeTree(t, root, map[string]string{
+		"CMakeLists.txt": `cmake_minimum_required(VERSION 3.20)
+include(FetchContent)
+set(JSON_TAG v3.11.3)
+FetchContent_Declare(fmt GIT_REPOSITORY https://github.com/fmtlib/fmt.git GIT_TAG 10.2.1)
+FetchContent_Declare(
+  json # the JSON library
+  GIT_REPOSITORY "https://github.com/nlohmann/json.git"
+  GIT_TAG        ${JSON_TAG}
+  GIT_SHALLOW    TRUE)
+FetchContent_Declare(googletest
+  GIT_REPOSITORY https://github.com/google/googletest.git
+  GIT_TAG 52eb8108c5bdec04579160ae17225d66034bd723)
+FetchContent_Declare(tip GIT_REPOSITORY https://github.com/acme/tip GIT_TAG main)
+FetchContent_Declare(zlib URL https://github.com/madler/zlib/archive/refs/tags/v1.3.1.tar.gz URL_HASH SHA256=ABCDEF)
+FetchContent_Declare(inhouse GIT_REPOSITORY https://git.example.com/libs/inhouse.git GIT_TAG ${UNSET_TAG})
+# FetchContent_Declare(gone GIT_REPOSITORY https://github.com/acme/gone GIT_TAG 1.0)
+ExternalProject_Add(lz4 GIT_REPOSITORY https://github.com/lz4/lz4.git GIT_TAG v1.9.4 BUILD_COMMAND make)
+`,
+		"cmake/deps.cmake": `CPMAddPackage("gh:catchorg/Catch2@3.5.2")
+CPMAddPackage(NAME spdlog GITHUB_REPOSITORY gabime/spdlog VERSION 1.13.0 OPTIONS "SPDLOG_FMT_EXTERNAL ON")
+CPMAddPackage("gh:acme/Tip#main")
+CPMAddPackage("gh:chriskohlhoff/asio#asio-1-18-1@1.18.1")
+`,
+		"sub/CMakeLists.txt": "add_library(x x.cpp)\n",
+	})
+	var got []string
+	for _, r := range ScanResolvedRepository(root) {
+		l := r.Ecosystem + " " + r.Name + "@" + r.Version + " " + r.Evidence + " " + r.Source
+		if r.Asks != "" {
+			l += " asks " + r.Asks
+		}
+		if q := r.Qualifiers["vcs_url"]; q != "" {
+			l += " " + q
+		}
+		got = append(got, l)
+	}
+	checkLines(t, "cmake", got, []string{
+		"generic inhouse@ declared CMakeLists.txt asks ${UNSET_TAG} git+https://git.example.com/libs/inhouse.git",
+		"github acme/tip@ declared CMakeLists.txt asks the branch main",
+		"github catchorg/catch2@v3.5.2 declared cmake/deps.cmake asks v3.5.2",
+		"github chriskohlhoff/asio@asio-1-18-1 declared cmake/deps.cmake asks asio-1-18-1",
+		"github fmtlib/fmt@10.2.1 declared CMakeLists.txt asks 10.2.1",
+		"github gabime/spdlog@v1.13.0 declared cmake/deps.cmake asks v1.13.0",
+		"github google/googletest@52eb8108c5bdec04579160ae17225d66034bd723 locked CMakeLists.txt",
+		"github lz4/lz4@v1.9.4 declared CMakeLists.txt asks v1.9.4",
+		"github madler/zlib@v1.3.1 declared CMakeLists.txt asks v1.3.1",
+		"github nlohmann/json@v3.11.3 declared CMakeLists.txt asks v3.11.3",
+	})
+	u := unlockedLines(root)
+	if len(u) != 1 || u[0] != "CMakeLists.txt: CMake fetches the 10 projects it names when it configures: they are listed, what they fetch in turn is not" {
+		t.Errorf("unlocked: %v", u)
+	}
+}
+
+// vcpkg's database of what it installed for a manifest project names every
+// package, its version and what it depends on; a paragraph under updates/
+// replaces the status file's, and a removed package is not listed.
+func TestVcpkgInstalled(t *testing.T) {
+	root := t.TempDir()
+	writeTree(t, root, map[string]string{
+		"vcpkg.json": `{"name":"demo","dependencies":["spdlog",{"name":"vcpkg-cmake","host":true}]}`,
+		"vcpkg_installed/vcpkg/status": `Package: vcpkg-cmake
+Version: 2024-04-23
+Architecture: arm64-osx
+Multi-Arch: same
+Abi: aa
+Status: install ok installed
+
+Package: fmt
+Version: 10.2.1
+Port-Version: 2
+Depends: vcpkg-cmake, vcpkg-cmake-config:arm64-osx
+Architecture: arm64-osx
+Multi-Arch: same
+Description: Formatting library for C++.
+ It can be used as a safe alternative to printf.
+Status: install ok installed
+
+Package: spdlog
+Version: 1.13.0
+Depends: fmt, vcpkg-cmake
+Architecture: arm64-osx
+Multi-Arch: same
+Status: install ok installed
+
+Package: spdlog
+Feature: wchar
+Depends: utf8
+Architecture: arm64-osx
+Multi-Arch: same
+Status: install ok installed
+
+Package: old
+Version: 1.0
+Architecture: arm64-osx
+Multi-Arch: same
+Status: install ok installed
+`,
+		"vcpkg_installed/vcpkg/updates/0001": `Package: old
+Version: 1.0
+Architecture: arm64-osx
+Multi-Arch: same
+Status: purge ok not-installed
+
+Package: utf8
+Version: 4.0.5
+Architecture: arm64-osx
+Multi-Arch: same
+Status: install ok installed
+`,
+	})
+	const src = "vcpkg_installed/vcpkg/status"
+	checkLines(t, "vcpkg", evidenceLines(ScanResolvedRepository(root)), []string{
+		"vcpkg fmt@10.2.1#2 observed " + src,
+		"vcpkg spdlog@1.13.0 observed " + src + " direct",
+		"vcpkg utf8@4.0.5 observed " + src,
+		"vcpkg vcpkg-cmake@2024-04-23 observed " + src + " direct dev",
+	})
+	edges, _ := ScanGraphRepository(root)
+	lines := strings.Join(graphLines(edges), "\n")
+	for _, e := range []string{"unit:. -> spdlog@1.13.0", "spdlog@1.13.0 -> fmt@10.2.1#2", "spdlog@1.13.0 -> utf8@4.0.5", "fmt@10.2.1#2 -> vcpkg-cmake@2024-04-23"} {
+		if !strings.Contains(lines, e) {
+			t.Errorf("no edge %q in\n%s", e, lines)
 		}
 	}
 }

@@ -424,7 +424,7 @@ func walkManifestDirs(root string, bounded bool) ([]string, []SkippedDir) {
 				}
 				continue
 			case name == "node_modules", name == "vendor", name == "target",
-				name == "build", name == "dist", name == "out", name == "testdata", name == "__pycache__":
+				name == "build", name == "dist", name == "out", name == "testdata", name == "__pycache__", name == "vcpkg_installed":
 				continue
 			case !bounded && (strings.HasSuffix(name, ".xcodeproj") || strings.HasSuffix(name, ".xcworkspace")):
 				// Xcode's bundles: the Package.resolved inside one belongs

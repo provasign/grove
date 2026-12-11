@@ -136,6 +136,13 @@ func UnlockedManifests(root string) []Unlocked {
 			}
 			add(dir, file, "no conan.lock")
 		}
+		if files := cmakeFetchFiles(dir); len(files) > 0 {
+			if n := len(resolvedCMakeFetch(dir, scope)); n == 1 {
+				add(dir, files[0], "CMake fetches the 1 project it names when it configures: it is listed, what it fetches in turn is not")
+			} else if n > 1 {
+				add(dir, files[0], "CMake fetches the "+itoa(n)+" projects it names when it configures: they are listed, what they fetch in turn is not")
+			}
+		}
 		if _, err := os.Stat(filepath.Join(dir, "packages.lock.json")); err != nil && missing("packages.config") {
 			projects, _ := filepath.Glob(filepath.Join(dir, "*.csproj"))
 			sort.Strings(projects)

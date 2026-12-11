@@ -961,7 +961,11 @@ func gradleClasspathWith(ctx context.Context, j *jdk, runner, root, script, out 
 	why := ""
 	for _, offline := range []bool{true, false} {
 		removeGradleOut(out)
-		args := []string{"-q", "--continue", "--no-configuration-cache", "-I", script, "-Dgrove.cp.out=" + out, "groveClasspath"}
+		// Gradle keeps a cache directory (.gradle) in the project it
+		// runs; this run's goes beside the init script, so asking for the
+		// classpath writes nothing into the repository.
+		args := []string{"-q", "--continue", "--no-configuration-cache", "--project-cache-dir", filepath.Join(filepath.Dir(script), "gradle-project-cache"),
+			"-I", script, "-Dgrove.cp.out=" + out, "groveClasspath"}
 		if offline {
 			args = append([]string{"--offline"}, args...)
 		}
