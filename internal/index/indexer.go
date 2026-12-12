@@ -29,6 +29,7 @@ type Indexer struct {
 	parser       *parser.Engine
 	store        *store.Store
 	nativeConfig native.Config
+	onProgress   func(phase, text string) // SetProgressFunc
 	// now is the clock for native retry scheduling (tests); nil = time.Now.
 	now func() time.Time
 
@@ -61,6 +62,15 @@ func NewWithNativeConfig(parser *parser.Engine, store *store.Store, cfg native.C
 
 func (i *Indexer) SetNativeConfig(cfg native.Config) {
 	i.nativeConfig = cfg
+}
+
+// SetProgressFunc sets a function that is told each phase of an index run
+// and its progress text as they happen ("parsing", "120/900 changed files
+// parsed"); the last call of a run has phase "complete" or "failed: ...".
+// It is called from the indexing goroutines and must not block. Set it
+// before indexing starts.
+func (i *Indexer) SetProgressFunc(fn func(phase, text string)) {
+	i.onProgress = fn
 }
 
 // Options controls a single Index run.
@@ -345,6 +355,7 @@ func (i *Indexer) Index(ctx context.Context, root string) (*graph.CodeGraph, cor
 // consumer reading the database later sees which analyzer tier built it.
 func (i *Indexer) IndexWithOptions(ctx context.Context, root string, opts Options) (*graph.CodeGraph, core.IndexResult, error) {
 	prog := newIndexProgress(i.store)
+	prog.notify = i.onProgress
 	prog.root = root
 	prog.linked = i.nativeConfig.LinkedRoots
 	cg, result, err := i.indexWithOptions(ctx, root, opts, prog)
@@ -867,6 +878,14 @@ func (i *Indexer) indexWithOptions(ctx context.Context, root string, opts Option
 	// completed one, its stored edges carried, until the retry is due —
 	// a failing 30-minute compiler pass is not re-launched by every edit
 	// in another language.
+	// Which compiler pass is running: the longest phase of a first index.
+	nativeCfg.OnPass = func(name string, files int, full bool) {
+		mode := "incremental"
+		if full {
+			mode = "full"
+		}
+		prog.progress(fmt.Sprintf("%s: %s pass over %d file(s)", name, mode, files))
+	}
 	nativeCfg.RunToCompletion = map[string]bool{}
 	for _, a := range native.PriorityAnalyzers() {
 		name := a.Name()

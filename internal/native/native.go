@@ -54,6 +54,10 @@ type Config struct {
 	// A compiler pass may read a dependency's declarations from their
 	// sources when the build does not otherwise provide them (Java).
 	LinkedRoots []string
+	// OnPass, when set, is called before each analyzer's pass starts, with
+	// its name, the number of files it reads and whether the pass is a
+	// full one. Analyzers run one after another.
+	OnPass func(name string, files int, full bool)
 	// Resident: the caller is a long-lived engine (MCP, watch) that will
 	// index again, so analyzers may keep a worker process and its caches
 	// between runs. One-shot CLI runs leave it false.
@@ -312,6 +316,9 @@ func AnalyzeChangedFiles(ctx context.Context, root string, symbols []core.Symbol
 			reqChanged = nil // a full pass analyzes every package
 		}
 		began := time.Now()
+		if cfg.OnPass != nil {
+			cfg.OnPass(analyzer.Name(), len(reqFiles), full)
+		}
 		result := analyzer.Analyze(runCtx, Request{Root: root, Symbols: symbols, Files: reqFiles, ChangedFiles: reqChanged, FileSetChanged: cfg.FileSetChanged, LinkedRoots: cfg.LinkedRoots, Resident: cfg.Resident, PrevChanged: cfg.PrevChanged, CallerFiles: cfg.CallerFiles})
 		timedOut := errors.Is(runCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil
 		cancel()

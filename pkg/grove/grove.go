@@ -115,6 +115,22 @@ type Config struct {
 	// compiler pass may read a dependency's declarations from their sources
 	// when the build does not provide them. They are never indexed here.
 	LinkedRoots []string
+	// OnIndexProgress, when set, is told each phase of every Index run and
+	// its progress as they happen, for a caller that shows a person what a
+	// long index is doing. It is called from the indexing goroutines, many
+	// times a second during parsing, and must not block.
+	OnIndexProgress func(IndexProgress)
+}
+
+// IndexProgress is one step of an index run. Phase is "walking",
+// "parsing", "persisting", "native" (the compiler passes), "resolving",
+// "writing-edges", "vacuum", and at the end "complete" or "failed: ...".
+// Detail is the progress within it: "120/900 changed files parsed",
+// "go: full pass over 532 file(s)", "4000/90000 symbols resolved (calls)";
+// "" when the phase has none.
+type IndexProgress struct {
+	Phase  string
+	Detail string
 }
 
 // Engine is the embedded Grove API consumed by Prism, Fuse, and Relay.
@@ -187,6 +203,9 @@ func Open(ctx context.Context, cfg Config) (*Engine, error) {
 		parser: p,
 		idx:    index.NewWithNativeConfig(p, st, nativeConfigFromPublic(cfg)),
 		force:  cfg.ForceIndex,
+	}
+	if fn := cfg.OnIndexProgress; fn != nil {
+		e.idx.SetProgressFunc(func(phase, text string) { fn(IndexProgress{Phase: phase, Detail: text}) })
 	}
 	// The graph starts nil and is rehydrated lazily on first access (see
 	// currentGraph). Eager rehydration here made every Open pay the full
