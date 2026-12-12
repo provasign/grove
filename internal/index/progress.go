@@ -31,6 +31,18 @@ type indexProgress struct {
 	pending   string // latest progress text not yet written
 	phaseName string
 	started   bool // start ran (the index lock was held); finish is a no-op otherwise
+
+	// notify, when set, is told every phase and progress text as it
+	// happens, unthrottled and in process: a caller showing progress to a
+	// person does not poll the store for it.
+	notify func(phase, text string)
+}
+
+// tell passes a phase and its progress text to notify.
+func (p *indexProgress) tell(phase, text string) {
+	if p != nil && p.notify != nil {
+		p.notify(phase, text)
+	}
 }
 
 func newIndexProgress(st *store.Store) *indexProgress {
@@ -119,6 +131,7 @@ func (p *indexProgress) phase(name, progress string) {
 	ctx := context.Background()
 	_ = p.store.SetMeta(ctx, core.MetaIndexPhase, name)
 	_ = p.store.SetMeta(ctx, core.MetaIndexProgress, progress)
+	p.tell(name, progress)
 }
 
 // progress records a progress text from the indexing goroutine, writing it
@@ -129,6 +142,7 @@ func (p *indexProgress) progress(text string) {
 	}
 	p.mu.Lock()
 	p.pending = text
+	phase := p.phaseName
 	due := time.Since(p.lastWrite) >= time.Second
 	if due {
 		p.lastWrite = time.Now()
@@ -137,6 +151,7 @@ func (p *indexProgress) progress(text string) {
 	if due {
 		_ = p.store.SetMeta(context.Background(), core.MetaIndexProgress, text)
 	}
+	p.tell(phase, text)
 }
 
 // progressAsync records a progress text from a worker goroutine without
@@ -148,7 +163,9 @@ func (p *indexProgress) progressAsync(text string) {
 	}
 	p.mu.Lock()
 	p.pending = text
+	phase := p.phaseName
 	p.mu.Unlock()
+	p.tell(phase, text)
 }
 
 // flush writes the latest pending progress text.
@@ -196,6 +213,7 @@ func (p *indexProgress) finish(runErr error) {
 	_ = p.store.SetMeta(ctx, core.MetaIndexPhase, phase)
 	_ = p.store.SetMeta(ctx, core.MetaIndexProgress, "")
 	_ = p.store.SetMeta(ctx, core.MetaIndexFinished, time.Now().UTC().Format(time.RFC3339))
+	p.tell(phase, "")
 	head, ref := gitHead(p.root)
 	_ = p.store.SetMeta(ctx, core.MetaIndexHead, head)
 	_ = p.store.SetMeta(ctx, core.MetaIndexRef, ref)

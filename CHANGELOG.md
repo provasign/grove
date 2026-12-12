@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+## v0.71.0 - 2026-12-11
+
+An index run can be watched in process.
+
+- **`Config.OnIndexProgress`** is told each phase of every index run and its progress as they happen (`IndexProgress{Phase, Detail}`): `walking`, `parsing` ("120/900 changed files parsed"), `persisting`, `native`, `resolving`, `writing-edges`, `vacuum`, and `complete` or `failed: ...` last. It is the text `grove status` already read from the store's meta table, passed on unthrottled and without a poll, for a caller that shows a person what a long first index is doing.
+- **The compiler-pass phase names the pass that is running** ("java: full pass over 3254 file(s)"), in the hook and in `grove status`. The phase used to carry no progress text, and on a first index it is the longest one (`native.Config.OnPass`).
+
+No change to what is indexed: the resolver version is the same.
+
 ## v0.70.0 - 2026-12-11
 
 Dependency reading: the gaps a comparison with other SBOM tools showed.
