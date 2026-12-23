@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+The TypeScript pass needs less memory, and says so when it runs out.
+
+- **A one-shot TypeScript run releases each project when its files are walked** (`visitProject`, `releaseProject` in `internal/native/js_ts.go`). Every program and its checker used to stay reachable until the process ended, so a monorepo's projects added up. The previous project's program also stayed in the loop's frame while the next one was built, so two were live at once. On hono (429 files, 27 tsconfigs) the pass needed about 2 GB of heap (it finished with a 2,200 MB limit and ran out of memory with 1,800 MB); it now finishes with 800 MB, in the same time when memory is not short, with identical output. The resident worker keeps its programs on purpose and is unchanged; its memory is bounded by `GROVE_TS_WORKER_MAX_MB`.
+- **Parsed files shared between projects are dropped only when the heap is short** (`shedSourceFiles`): past half the heap limit between projects, past 70% while a program is built (then only files that program does not hold). Dropping them after every project re-parsed the default libraries once per project and made a 40-project repository 3.6 times slower.
+- **The heap limit follows the machine** (`internal/native/tsheap.go`): half the memory this process may use, between 2 GB and 16 GB, where Node's default is about 4 GB at most. On Linux a container's memory limit counts when it is lower than the machine's. `GROVE_TS_HEAP_MB` sets it. Nothing set outside reached the process before: its environment is an allowlist, so `NODE_OPTIONS` is dropped.
+- **Running out of memory is reported as that**: "typescript analysis ran out of memory at a 4096 MB heap limit in project packages/web/tsconfig.json (4310 files); set GROVE_TS_HEAP_MB to raise it (for example GROVE_TS_HEAP_MB=8192)". It used to read "typescript language service bootstrap failed".
+
+No change to what is indexed: the resolver version is the same.
+
 ## v0.71.0 - 2026-12-11
 
 An index run can be watched in process.
