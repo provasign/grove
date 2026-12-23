@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v0.72.0 - 2026-12-23
+
 The TypeScript pass needs less memory, and says so when it runs out.
 
 - **A one-shot TypeScript run releases each project when its files are walked** (`visitProject`, `releaseProject` in `internal/native/js_ts.go`). Every program and its checker used to stay reachable until the process ended, so a monorepo's projects added up. The previous project's program also stayed in the loop's frame while the next one was built, so two were live at once. On hono (429 files, 27 tsconfigs) the pass needed about 2 GB of heap (it finished with a 2,200 MB limit and ran out of memory with 1,800 MB); it now finishes with 650 MB, in the same time when memory is not short, with identical output. Its largest single project needs more than 600 MB on its own, which is the floor. The resident worker keeps its programs on purpose and is unchanged; its memory is bounded by `GROVE_TS_WORKER_MAX_MB`.
