@@ -1652,6 +1652,9 @@ function visitProject(project) {
   for (const sf of program.getSourceFiles()) {
     if (sf.isDeclarationFile || !input.has(path.resolve(sf.fileName)) || !inVisitScope(sf.fileName)) continue;
     loadedFiles.add(path.resolve(sf.fileName));
+    // The checker's memory grows during the walk, not while the program is
+    // built, so the cache is also looked at here.
+    shedSourceFiles(SHED_BUILDING);
     visit(checker, parsed.options, host, sf, sf, []);
     collectDecls(sf);
   }
@@ -1728,6 +1731,7 @@ if (uncovered.length > 0) {
       if (sf.isDeclarationFile || !roots.has(abs) || loadedFiles.has(abs)) continue;
       loadedFiles.add(abs);
       inferredFiles++;
+      shedSourceFiles(SHED_BUILDING);
       visit(checker, options, host, sf, sf, []);
       collectDecls(sf);
     }
