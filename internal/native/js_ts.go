@@ -170,10 +170,18 @@ func tsMajor(v string) int {
 // tsBootstrapFailure turns a failed Node child into one diagnostic line:
 // the first error line of its output, plus the path of a log holding the
 // whole output. A raw stack trace used to be printed in full.
-func tsBootstrapFailure(root string, err error, output string) string {
+func tsBootstrapFailure(root string, err error, output string, heapMB int64) string {
+	output, project, files := tsSplitProgress(output)
 	output = strings.TrimSpace(output)
 	if output == "" {
 		return "typescript language service bootstrap failed: " + err.Error()
+	}
+	if msg, ok := tsOutOfMemory(output, heapMB, project, files); ok {
+		logPath := filepath.Join(root, ".grove", "ts-bootstrap.log")
+		if werr := os.WriteFile(logPath, []byte(output+"\n"), 0o600); werr == nil {
+			msg += " (full output: " + logPath + ")"
+		}
+		return msg
 	}
 	first := ""
 	for _, line := range strings.Split(output, "\n") {
@@ -286,9 +294,13 @@ func (jsTSAnalyzer) Analyze(ctx context.Context, req Request) Result {
 		if err != nil {
 			return Result{Diagnostics: []string{"typescript resolver script: " + err.Error()}}
 		}
-		cmd := exec.CommandContext(ctx, "node", "-e", tsScriptLoader)
+		heapMB := tsHeapMB()
+		cmd := exec.CommandContext(ctx, "node", tsNodeArgs(heapMB)...)
 		cmd.Dir = dir
 		env := []string{scriptEnv, "GROVE_FILES=" + string(filesJSON), "GROVE_ROOT=" + req.Root, "GROVE_TS_MODULE=" + tsModule, "GROVE_TS_TYPES=" + tsExternalTypes(tsModule)}
+		if share := os.Getenv("GROVE_TS_SHED_SHARE"); share != "" {
+			env = append(env, "GROVE_TS_SHED_SHARE="+share)
+		}
 		if changed := tsChangedFiles(req); changed != nil {
 			if b, err := jsonMarshal(changed); err == nil {
 				env = append(env, "GROVE_CHANGED="+string(b))
@@ -299,10 +311,11 @@ func (jsTSAnalyzer) Analyze(ctx context.Context, req Request) Result {
 		cmd.Stdout, cmd.Stderr = &stdout, &stderr
 		err = cmd.Run()
 		out = stdout.Bytes()
-		stdoutText, stderrText = stdout.String(), stderr.String()
+		stdoutText = stdout.String()
 		if err != nil {
-			return Result{Diagnostics: []string{tsBootstrapFailure(req.Root, err, stderr.String()+"\n"+stdout.String())}}
+			return Result{Diagnostics: []string{tsBootstrapFailure(req.Root, err, stderr.String()+"\n"+stdout.String(), heapMB)}}
 		}
+		stderrText, _, _ = tsSplitProgress(stderr.String())
 	}
 	var payload struct {
 		Files           int      `json:"files"`
@@ -316,6 +329,7 @@ func (jsTSAnalyzer) Analyze(ctx context.Context, req Request) Result {
 			VisitMs   int `json:"visitMs"`
 		} `json:"timing"`
 		ConfigErrors []string `json:"configErrors"`
+		CacheSheds   int64    `json:"cacheSheds"`
 		Edges        []struct {
 			From string `json:"from"`
 			To   string `json:"to"`
@@ -385,6 +399,7 @@ func (jsTSAnalyzer) Analyze(ctx context.Context, req Request) Result {
 		return Result{Diagnostics: []string{"typescript resolver JSON decode failed: " + err.Error() +
 			": stdout starts " + strconv.Quote(clip(stdoutText, 160)) + "; stderr " + strconv.Quote(clip(stderrText, 160))}}
 	}
+	tsLastCacheSheds.Store(payload.CacheSheds)
 	fileScope := fileSet(req.Files)
 	// The compiler's declarations the parser lacks become compiler-declared
 	// symbols (as javac's and go/types'), and calls the checker resolved to
@@ -596,14 +611,53 @@ func inferredNote(n int) string {
 const tsScript = `const ts = require(process.env.GROVE_TS_MODULE || 'typescript');
 const path = require('path');
 const fs = require('fs');
+const v8 = require('v8');
 // STATE survives across analyze() calls in a resident worker (GROVE_TS_WORKER):
 // parsed source files and each project's previous program, which
 // ts.createProgram reuses for every unchanged file.
 const STATE = {
   sourceFiles: new Map(),
   programs: new Map(),
+  gen: 0, misses: 0, sheds: 0,
   dropFile(abs) { for (const [k, v] of this.sourceFiles) if (v.file === abs) this.sourceFiles.delete(k); },
 };
+// A one-shot run walks each project once, so it releases the project's
+// program when its files are walked: before this every program and checker
+// stayed reachable until the process ended, and a monorepo's projects added
+// up past Node's heap limit (2026-12-23). A resident worker keeps them on
+// purpose, for the next request; its memory is bounded by the worker cap.
+const ONESHOT = process.env.GROVE_TS_WORKER !== '1';
+const HEAP_LIMIT = v8.getHeapStatistics().heap_size_limit;
+// The parsed files shared between projects are a cache, kept while the heap
+// has room: dropping them after every project re-parsed the default libs
+// and shared packages once per project (3.6x the run time on 40 small
+// projects). SHED_AFTER is the share of the heap limit past which the cache
+// is emptied between projects, SHED_BUILDING the share past which files the
+// program being built does not hold are dropped while it is built.
+const SHED_SHARE = process.env.GROVE_TS_SHED_SHARE === undefined ? NaN : Number(process.env.GROVE_TS_SHED_SHARE);
+const SHED_AFTER = isNaN(SHED_SHARE) ? 0.5 : SHED_SHARE;
+const SHED_BUILDING = isNaN(SHED_SHARE) ? 0.7 : SHED_SHARE;
+function shedSourceFiles(share) {
+  if (!ONESHOT || v8.getHeapStatistics().used_heap_size < share * HEAP_LIMIT) return;
+  let dropped = 0;
+  for (const [k, v] of STATE.sourceFiles) if (v.gen !== STATE.gen) { STATE.sourceFiles.delete(k); dropped++; }
+  if (dropped > 0) STATE.sheds++;
+}
+// releaseProject ends a one-shot project: its program, its host and, when
+// the heap is past SHED_AFTER, every parsed file.
+function releaseProject(project, key, built) {
+  if (!ONESHOT) return;
+  STATE.programs.delete(key);
+  if (built) built.delete(key);
+  project.host = undefined;
+  STATE.gen++;
+  shedSourceFiles(SHED_AFTER);
+}
+// One line per project on stderr in a one-shot run: when the process dies
+// (out of memory), the last line names the project it was in.
+function announceProject(cfg, files) {
+  if (ONESHOT) process.stderr.write('@@GROVE_TS_PROJECT ' + JSON.stringify([cfg, files]) + '\n');
+}
 function fileStamp(fileName) {
   try { const st = fs.statSync(fileName); return st.mtimeMs + ':' + st.size; } catch (e) { return 'missing'; }
 }
@@ -843,9 +897,10 @@ function projectHost(project) {
     const key = settings + '\0' + lv.languageVersion + '\0' + lv.impliedNodeFormat + '\0' + lv.jsDocParsingMode + '\0' + fileName;
     const stamp = fileStamp(fileName);
     const hit = sharedSourceFiles.get(key);
-    if (hit !== undefined && hit.stamp === stamp) return hit.sf;
+    if (hit !== undefined && hit.stamp === stamp) { hit.gen = STATE.gen; return hit.sf; }
+    if ((++STATE.misses & 63) === 0) shedSourceFiles(SHED_BUILDING);
     const sf = read(fileName, languageVersionOrOptions, onError, shouldCreate);
-    sharedSourceFiles.set(key, {sf, stamp, file: path.resolve(fileName)});
+    sharedSourceFiles.set(key, {sf, stamp, file: path.resolve(fileName), gen: STATE.gen});
     return sf;
   };
   project.host = host;
@@ -1550,6 +1605,7 @@ function buildProgram(project) {
   const parsed = project.parsed;
   const host = projectHost(project);
   const began = Date.now();
+  announceProject(rel(project.cfg), parsed.fileNames.length);
   const program = ts.createProgram({rootNames: parsed.fileNames, options: parsed.options,
     projectReferences: parsed.projectReferences, host, oldProgram: STATE.programs.get(project.cfg)});
   STATE.programs.set(project.cfg, program);
@@ -1582,6 +1638,28 @@ if (visitDirs !== null && Array.isArray(changedRel) && changedRel.length > 0 && 
     }
   }
 }
+// visitProject is a function of its own so that its program and checker are
+// unreachable once it returns: as locals of the loop below they stayed in
+// the frame while the next project's program was built, and two programs
+// were live at once.
+function visitProject(project) {
+  const parsed = project.parsed;
+  const host = projectHost(project);
+  const program = buildProgram(project);
+  const checker = program.getTypeChecker();
+  laterRequired.clear();
+  began = Date.now();
+  for (const sf of program.getSourceFiles()) {
+    if (sf.isDeclarationFile || !input.has(path.resolve(sf.fileName)) || !inVisitScope(sf.fileName)) continue;
+    loadedFiles.add(path.resolve(sf.fileName));
+    // The checker's memory grows during the walk, not while the program is
+    // built, so the cache is also looked at here.
+    shedSourceFiles(SHED_BUILDING);
+    visit(checker, parsed.options, host, sf, sf, []);
+    collectDecls(sf);
+  }
+  timing.visitMs += Date.now() - began;
+}
 for (const project of configs) {
   const parsed = project.parsed;
   if (parsed.fileNames.length === 0) {
@@ -1589,17 +1667,8 @@ for (const project of configs) {
     continue;
   }
   if (visitDirs !== null && !parsed.fileNames.some(f => inVisitScope(f))) continue;
-  const host = projectHost(project);
-  const program = buildProgram(project);
-  const checker = program.getTypeChecker();
-  began = Date.now();
-  for (const sf of program.getSourceFiles()) {
-    if (sf.isDeclarationFile || !input.has(path.resolve(sf.fileName)) || !inVisitScope(sf.fileName)) continue;
-    loadedFiles.add(path.resolve(sf.fileName));
-    visit(checker, parsed.options, host, sf, sf, []);
-    collectDecls(sf);
-  }
-  timing.visitMs += Date.now() - began;
+  visitProject(project);
+  releaseProject(project, project.cfg, built);
 }
 // Files no config includes (hono's benchmarks/*.mts outside tsconfig's
 // include) get an inferred project, as tsserver does for an open file: the
@@ -1618,7 +1687,9 @@ if (uncovered.length > 0) {
     if (!groups.has(key)) groups.set(key, []);
     groups.get(key).push(abs);
   }
-  for (const [key, files] of groups) {
+  // A function of its own, like visitProject: its program must be
+  // unreachable before the next one is built.
+  const visitInferred = (key, files) => {
     const base = key ? configByPath.get(key) : undefined;
     // Plain JavaScript with no config resolves as Node does (node10): under
     // Bundler a destructured require('crypto') in a .js file binds to the
@@ -1648,23 +1719,31 @@ if (uncovered.length > 0) {
       const dir = path.dirname(project.cfg);
       host.getCurrentDirectory = () => dir;
     }
+    announceProject('inferred:' + rel(project.cfg), files.length);
     const program = ts.createProgram({rootNames: files, options, projectReferences: project.parsed.projectReferences, host,
       oldProgram: STATE.programs.get('inferred:' + project.cfg)});
     STATE.programs.set('inferred:' + project.cfg, program);
     const checker = program.getTypeChecker();
+    laterRequired.clear();
     const roots = new Set(files);
     for (const sf of program.getSourceFiles()) {
       const abs = path.resolve(sf.fileName);
       if (sf.isDeclarationFile || !roots.has(abs) || loadedFiles.has(abs)) continue;
       loadedFiles.add(abs);
       inferredFiles++;
+      shedSourceFiles(SHED_BUILDING);
       visit(checker, options, host, sf, sf, []);
       collectDecls(sf);
     }
+    return project;
+  };
+  for (const [key, files] of groups) {
+    const project = visitInferred(key, files);
+    releaseProject(project, 'inferred:' + project.cfg, null);
   }
 }
 return {files: loadedFiles.size, configs: configs.length, solutionConfigs, inferredFiles, timing, narrowed,
-  scopedDirs: visitDirs === null ? null : [...visitDirs],
+  scopedDirs: visitDirs === null ? null : [...visitDirs], cacheSheds: STATE.sheds,
   configErrors, edges, calls, types, exts, members, decls};
 }
 if (process.env.GROVE_TS_WORKER === '1') {

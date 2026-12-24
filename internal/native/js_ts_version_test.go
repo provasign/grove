@@ -64,7 +64,7 @@ func TestTSBootstrapFailureIsOneLineWithLog(t *testing.T) {
 		t.Fatal(err)
 	}
 	trace := "/x/script.js:12\n    at foo\nTypeError: Cannot read properties of undefined (reading 'fileExists')\n    at Object.<anonymous> (/x/script.js:12:9)\n    at Module._compile"
-	msg := tsBootstrapFailure(root, errors.New("exit status 1"), trace)
+	msg := tsBootstrapFailure(root, errors.New("exit status 1"), trace, 0)
 	if strings.Contains(msg, "\n") || !strings.Contains(msg, "TypeError: Cannot read properties of undefined") || !strings.Contains(msg, "ts-bootstrap.log") {
 		t.Fatalf("msg = %q", msg)
 	}
