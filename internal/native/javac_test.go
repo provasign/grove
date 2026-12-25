@@ -266,3 +266,60 @@ func TestReadGradleOut(t *testing.T) {
 		t.Error("files left after remove")
 	}
 }
+
+// A Maven repository that accepts connections and never answers must not
+// hold the index: online runs carry a limit on a silent request, unless the
+// project or the user set one.
+func TestMavenArgsLimitASilentRepository(t *testing.T) {
+	t.Setenv("MAVEN_ARGS", "")
+	t.Setenv("MAVEN_OPTS", "")
+	root := t.TempDir()
+	const limit = "-Daether.connector.requestTimeout=30000"
+	if got := strings.Join(mavenArgs(root, false, "-B", "x"), " "); got != limit+" -B x" {
+		t.Fatalf("online: %q", got)
+	}
+	if got := strings.Join(mavenArgs(root, true, "-B", "x"), " "); got != "-o -B x" {
+		t.Fatalf("offline: %q", got)
+	}
+	t.Setenv("MAVEN_OPTS", "-Daether.connector.requestTimeout=5000")
+	if got := strings.Join(mavenArgs(root, false, "x"), " "); got != "x" {
+		t.Fatalf("limit set by the user: %q", got)
+	}
+	t.Setenv("MAVEN_OPTS", "")
+	if err := os.MkdirAll(filepath.Join(root, ".mvn"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, ".mvn", "maven.config"), []byte("-Daether.connector.requestTimeout=5000\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(mavenArgs(root, false, "x"), " "); got != "x" {
+		t.Fatalf("limit set by the project: %q", got)
+	}
+}
+
+// A run that could not get the dependency plugin is not repeated with the
+// classpath sent to a file: it would wait and fail the same way.
+func TestMavenWithoutThePluginRunsOncePerMode(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell stand-in for mvn")
+	}
+	root, bin := t.TempDir(), t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "pom.xml"), []byte("<project/>"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runs := filepath.Join(bin, "runs")
+	script := "#!/bin/sh\necho \"$1\" >> '" + runs + "'\necho \"[ERROR] No plugin found for prefix 'dependency' in the current project\"\nexit 1\n"
+	if err := os.WriteFile(filepath.Join(bin, "mvn"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("MAVEN_ARGS", "")
+	t.Setenv("MAVEN_OPTS", "")
+	if _, note := javacClasspath(context.Background(), &jdk{home: fakeJDK(t, "21")}, root, t.TempDir()); !strings.Contains(note, "not resolvable") {
+		t.Fatalf("note %q", note)
+	}
+	b, _ := os.ReadFile(runs)
+	if got := string(b); got != "-o\n-Daether.connector.requestTimeout=30000\n" {
+		t.Fatalf("mvn ran with first arguments:\n%s", got)
+	}
+}

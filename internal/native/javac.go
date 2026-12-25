@@ -238,6 +238,11 @@ func buildClasspathAt(ctx context.Context, j *jdk, root, tmp string) (string, st
 			merged = append(merged, c.Classpath...)
 		}
 		raw := strings.Join(merged, string(os.PathListSeparator))
+		if !printed && strings.Contains(log, "No plugin found for prefix 'dependency'") {
+			// Without the plugin a second run fails the same way, after
+			// waiting on the same repository again.
+			continue
+		}
 		if !printed {
 			_ = os.Remove(out)
 			_, runErr = runMavenBuildClasspath(ctx, j, root, offline, out)
@@ -358,10 +363,7 @@ var (
 // are on the source path either way.
 func mavenCollectFailed(ctx context.Context, j *jdk, root string, offline bool, firstLog string, modules map[string]string, contexts []JavaClasspathContext) ([]JavaClasspathContext, bool) {
 	args := []string{"-B", "-fae", "dependency:collect", "-DoutputScope=true"}
-	if offline {
-		args = append([]string{"-o"}, args...)
-	}
-	cmd := exec.CommandContext(ctx, "mvn", args...)
+	cmd := exec.CommandContext(ctx, "mvn", mavenArgs(root, offline, args...)...)
 	cmd.Dir = root
 	cmd.Env = j.env()
 	var log bytes.Buffer
@@ -513,6 +515,32 @@ func mavenLocalRepository(root, listLog string) string {
 	return filepath.Join(home, ".m2", "repository")
 }
 
+// mavenRequestTimeout is how long Maven waits for a repository that has
+// stopped answering, per request.
+const mavenRequestTimeout = 30 * time.Second
+
+// mavenArgs is a Maven command line for the project at root: offline, or
+// online with a limit on a request that gets no data. Maven's own limit is
+// 30 minutes, so a repository that accepts a connection and goes silent
+// held an index for as long as the whole Java pass may take. The limit is
+// on silence, not on the length of a download. A limit the project or the
+// user sets is left alone.
+func mavenArgs(root string, offline bool, args ...string) []string {
+	if offline {
+		return append([]string{"-o"}, args...)
+	}
+	const timeout = "aether.connector.requestTimeout"
+	set := os.Getenv("MAVEN_ARGS") + " " + os.Getenv("MAVEN_OPTS")
+	for _, f := range []string{"maven.config", "jvm.config"} {
+		b, _ := os.ReadFile(filepath.Join(root, ".mvn", f))
+		set += " " + string(b)
+	}
+	if strings.Contains(set, timeout) {
+		return args
+	}
+	return append([]string{fmt.Sprintf("-D%s=%d", timeout, mavenRequestTimeout.Milliseconds())}, args...)
+}
+
 // runMavenBuildClasspath runs dependency:build-classpath over the reactor,
 // -fae so one unresolvable module does not hide the rest. With outFile set
 // every module's classpath is appended to it instead of printed.
@@ -527,10 +555,7 @@ func runMavenBuildClasspath(ctx context.Context, j *jdk, root string, offline bo
 		args = append([]string{"-q"}, args...)
 		args = append(args, "-Dmdep.outputFile="+outFile, "-Dmdep.appendOutput=true")
 	}
-	if offline {
-		args = append([]string{"-o"}, args...)
-	}
-	cmd := exec.CommandContext(ctx, "mvn", args...)
+	cmd := exec.CommandContext(ctx, "mvn", mavenArgs(root, offline, args...)...)
 	cmd.Dir = root
 	cmd.Env = j.env()
 	var log bytes.Buffer

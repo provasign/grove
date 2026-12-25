@@ -1263,6 +1263,88 @@ func (s *Store) NativeEdgesInto(ctx context.Context, filePath string) ([]core.Ed
 	return out, rows.Err()
 }
 
+// CallsInto returns every call edge whose target is one of ids, from any
+// evidence source, with the source and the mechanism of each. Like
+// NativeCallsInto it joins the endpoint names in SQL.
+func (s *Store) CallsInto(ctx context.Context, ids []string) ([]core.Edge, error) {
+	var out []core.Edge
+	const chunk = 500
+	for start := 0; start < len(ids); start += chunk {
+		part := ids[start:min(start+chunk, len(ids))]
+		args := make([]any, len(part))
+		for i, id := range part {
+			args[i] = id
+		}
+		ph := strings.TrimSuffix(strings.Repeat("?,", len(part)), ",")
+		rows, err := s.db.QueryContext(ctx, `SELECT f.name, t.name, e.confidence, e.source, COALESCE(e.reason, ''), COALESCE(e.lines, '')
+			FROM edge_nodes t JOIN edges3 e ON e.to_id = t.id JOIN edge_nodes f ON f.id = e.from_id
+			WHERE t.name IN (`+ph+`) AND e.edge_type = 'calls'`, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			e := core.Edge{Type: core.EdgeCalls}
+			var source, reason string
+			if err := rows.Scan(&e.From, &e.To, &e.Confidence, &source, &reason, &e.Lines); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			e.Source, e.Reason = core.EvidenceSource(source), core.EdgeReason(reason)
+			out = append(out, e)
+		}
+		if err := rows.Close(); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+// Overridden returns, for each method among ids, the declarations it
+// overrides or implements: an interface's method, a base class's. The graph
+// records an override from the method to the type that declares it, or to
+// the overridden method itself; a type is resolved to its member of the
+// same name.
+func (s *Store) Overridden(ctx context.Context, ids []string) (map[string][]string, error) {
+	out := map[string][]string{}
+	const chunk = 500
+	for start := 0; start < len(ids); start += chunk {
+		part := ids[start:min(start+chunk, len(ids))]
+		args := make([]any, len(part))
+		for i, id := range part {
+			args[i] = id
+		}
+		ph := strings.TrimSuffix(strings.Repeat("?,", len(part)), ",")
+		for _, q := range []string{
+			`SELECT f.name, m.id FROM edge_nodes f JOIN edges3 e ON e.from_id = f.id JOIN edge_nodes t ON t.id = e.to_id
+				JOIN symbols own ON own.id = f.name JOIN symbols sup ON sup.id = t.name
+				JOIN symbols m ON m.file_path = sup.file_path AND m.qualified_name = sup.qualified_name || '.' || own.name
+				WHERE f.name IN (` + ph + `) AND e.edge_type = 'overrides' AND sup.kind NOT IN ('method', 'function')`,
+			`SELECT f.name, sup.id FROM edge_nodes f JOIN edges3 e ON e.from_id = f.id JOIN edge_nodes t ON t.id = e.to_id
+				JOIN symbols sup ON sup.id = t.name
+				WHERE f.name IN (` + ph + `) AND e.edge_type = 'overrides' AND sup.kind IN ('method', 'function')`,
+		} {
+			rows, err := s.db.QueryContext(ctx, q, args...)
+			if err != nil {
+				return nil, err
+			}
+			for rows.Next() {
+				var from, decl string
+				if err := rows.Scan(&from, &decl); err != nil {
+					rows.Close()
+					return nil, err
+				}
+				if from != decl {
+					out[from] = append(out[from], decl)
+				}
+			}
+			if err := rows.Close(); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return out, nil
+}
+
 // NativeCallsInto returns the compiler (native) call edges whose target is
 // one of ids. It joins the endpoint names in SQL: a few targets are read,
 // not the whole dictionary.
