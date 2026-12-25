@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## v0.72.1 - 2026-12-25
+
+- **The "did you mean" list of a failed query is the same on every run** (`internal/graph/changeimpact.go`). A change-impact, rename-plan or missing-implementations query that finds nothing lists indexed member names near the one asked for, one entry per name, cut to ten. Which owner stood for a name shared by several types followed map iteration, so the same query on the same index printed a different list each time (seen on commons-collections with `Predicate`). Each name is now represented by its first owner in sorted order.
+
 ## v0.72.0 - 2026-12-23
 
 The TypeScript pass needs less memory, and says so when it runs out.
