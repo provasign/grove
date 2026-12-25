@@ -1432,8 +1432,9 @@ func (g *CodeGraph) didYouMeanLocked(name string) string {
 		return ""
 	}
 	lower := strings.ToLower(name)
-	seen := map[string]bool{}
-	var near []string
+	// One suggestion per member name: of the owners that declare it, the
+	// first in sorted order, so the list does not depend on map order.
+	byName := map[string]string{}
 	for id := range g.symbols {
 		s := g.symbols[id]
 		switch s.Kind {
@@ -1444,16 +1445,22 @@ func (g *CodeGraph) didYouMeanLocked(name string) string {
 			}
 		}
 		ls := strings.ToLower(s.Name)
-		if ls == lower || seen[s.Name] {
+		if ls == lower {
 			continue
 		}
 		if strings.HasPrefix(ls, lower) || strings.HasPrefix(lower, ls) {
-			seen[s.Name] = true
-			near = append(near, canonicalQueryFor(&s))
+			q := canonicalQueryFor(&s)
+			if have, ok := byName[s.Name]; !ok || q < have {
+				byName[s.Name] = q
+			}
 		}
 	}
-	if len(near) == 0 {
+	if len(byName) == 0 {
 		return ""
+	}
+	near := make([]string, 0, len(byName))
+	for _, q := range byName {
+		near = append(near, q)
 	}
 	sort.Strings(near)
 	if len(near) > maxLooseCandidates {

@@ -1,6 +1,7 @@
 package graph
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -203,6 +204,35 @@ func TestResolveLooseQuery_ColonColonIsADot(t *testing.T) {
 		got, err := g.resolveLooseQueryLocked(q)
 		if err != nil || got != want {
 			t.Errorf("%q: got %q, %v; want %q", q, got, err, want)
+		}
+	}
+}
+
+// The suggestion list is the same on every call: one entry per member
+// name, the first owner in sorted order, however the symbols are stored.
+func TestDidYouMeanIsDeterministic(t *testing.T) {
+	var syms []core.SymbolRecord
+	for _, owner := range []string{"Zeta", "Alpha", "Mid", "Beta", "Omega", "Gamma"} {
+		for i := 0; i < 8; i++ {
+			name := fmt.Sprintf("predicated%d", i)
+			syms = append(syms, core.SymbolRecord{ID: owner + "::" + name, FilePath: owner + ".go", Language: "go",
+				Kind: core.KindMethod, Name: name, ParentSymbol: owner, Signature: "func (x " + owner + ") " + name + "()"})
+		}
+	}
+	want := ""
+	for round := 0; round < 20; round++ {
+		g := New()
+		g.Replace(syms, len(syms))
+		got := g.didYouMeanLocked("predicate")
+		if round == 0 {
+			want = got
+			if !strings.Contains(got, "Alpha.predicated0") || strings.Contains(got, "Zeta.") {
+				t.Fatalf("suggestions should name the first owner of each name: %s", got)
+			}
+			continue
+		}
+		if got != want {
+			t.Fatalf("suggestions changed between calls:\n%s\n%s", want, got)
 		}
 	}
 }
