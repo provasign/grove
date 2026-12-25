@@ -3,6 +3,7 @@
 ## Unreleased
 
 - **`Reader.CallersInto`: every call edge into a symbol** (`pkg/grove/reader.go`, `CallsInto` and `Overridden` in `internal/store/store.go`). `CallSitesInto` returns only the call sites a compiler fixed. A caller that asks "what may reach this" needs the rest too: C# and JavaScript calls read from the syntax tree, and dispatch edges. `CallersInto` returns the call edges of every source into the given symbols, with the lines of each call. It also returns the calls written on a declaration a target overrides or implements, as edges into the target with the reason `override`: Java records a call through an interface on the interface's method only. Read-only; nothing indexed changes.
+- **A Maven repository that stops answering no longer holds an index** (`mavenArgs` in `internal/native/javac.go`). The Java pass asks Maven for the classpath, offline first and then online. Maven waits 30 minutes for a repository that accepts a connection and sends nothing. Online runs now pass `-Daether.connector.requestTimeout=30000`: 30 seconds without data ends that request, however long a download that is moving takes. A value set in `MAVEN_ARGS`, `MAVEN_OPTS` or `.mvn/` is kept. A run that could not get Maven's dependency plugin is not repeated. Measured with an empty local repository and a server that never answers: the index finishes in 5 minutes with the project's own calls resolved and the library types reported as unresolved.
 
 ## v0.72.1 - 2026-12-25
 
