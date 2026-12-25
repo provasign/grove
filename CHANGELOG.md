@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **`Reader.CallersInto`: every call edge into a symbol** (`pkg/grove/reader.go`, `CallsInto` and `Overridden` in `internal/store/store.go`). `CallSitesInto` returns only the call sites a compiler fixed. A caller that asks "what may reach this" needs the rest too: C# and JavaScript calls read from the syntax tree, and dispatch edges. `CallersInto` returns the call edges of every source into the given symbols, with the lines of each call. It also returns the calls written on a declaration a target overrides or implements, as edges into the target with the reason `override`: Java records a call through an interface on the interface's method only. Read-only; nothing indexed changes.
+
 ## v0.72.1 - 2026-12-25
 
 - **The "did you mean" list of a failed query is the same on every run** (`internal/graph/changeimpact.go`). A change-impact, rename-plan or missing-implementations query that finds nothing lists indexed member names near the one asked for, one entry per name, cut to ten. Which owner stood for a name shared by several types followed map iteration, so the same query on the same index printed a different list each time (seen on commons-collections with `Predicate`). Each name is now represented by its first owner in sorted order.
