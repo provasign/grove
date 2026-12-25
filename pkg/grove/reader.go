@@ -7,6 +7,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -322,6 +323,106 @@ func (r *Reader) CallSitesInto(ctx context.Context, ids []string) ([]CallSite, e
 			return a.Col < b.Col
 		}
 		return a.To < b.To
+	})
+	return out, nil
+}
+
+// CallEdge is one call the graph holds between two symbols of this
+// repository, whatever found it.
+type CallEdge struct {
+	From   string `json:"from"`   // the calling symbol's ID
+	To     string `json:"to"`     // the called symbol's ID
+	File   string `json:"file"`   // the calling file, repository-relative
+	Lines  []int  `json:"lines"`  // where in File the call is written; empty when not recorded
+	Source string `json:"source"` // "native" (a compiler), "astkit", "heuristic", ...
+	Reason string `json:"reason"` // the mechanism: "", "dispatch", "method-set", ...
+}
+
+// CallersInto returns every call edge whose target is one of ids: the calls
+// a compiler resolved, and also those found from the syntax tree, through
+// an interface's implementations or by name. A call written on a
+// declaration the target overrides or implements (an interface's method, a
+// base class's) is returned too, as an edge into the target with the
+// reason "override": it may run the target. It answers "what may reach
+// this", for a caller that walks the graph; CallSitesInto answers "which
+// call sites are certain".
+func (r *Reader) CallersInto(ctx context.Context, ids []string) ([]CallEdge, error) {
+	// via: a declaration -> the asked targets that override it, directly or
+	// through a chain of overrides.
+	via := map[string][]string{}
+	asked := map[string]bool{}
+	for _, id := range ids {
+		asked[id] = true
+	}
+	ask := append([]string{}, ids...)
+	inAsk := map[string]bool{}
+	for _, id := range ids {
+		inAsk[id] = true
+	}
+	frontier := ids
+	for depth := 0; depth < 4 && len(frontier) > 0; depth++ {
+		over, err := r.st.Overridden(ctx, frontier)
+		if err != nil {
+			return nil, err
+		}
+		var next []string
+		for _, impl := range frontier {
+			targets := via[impl]
+			if asked[impl] {
+				targets = append([]string{impl}, targets...)
+			}
+			for _, decl := range over[impl] {
+				for _, t := range targets {
+					if t != decl && !slices.Contains(via[decl], t) {
+						via[decl] = append(via[decl], t)
+					}
+				}
+				if !inAsk[decl] {
+					inAsk[decl] = true
+					ask = append(ask, decl)
+					next = append(next, decl)
+				}
+			}
+		}
+		frontier = next
+	}
+	edges, err := r.st.CallsInto(ctx, ask)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]CallEdge, 0, len(edges))
+	for _, e := range edges {
+		file, _ := splitSymbolID(e.From)
+		ce := CallEdge{From: e.From, To: e.To, File: file, Source: string(e.Source), Reason: string(e.Reason)}
+		for _, item := range strings.Split(e.Lines, ",") {
+			lineStr, _, _ := strings.Cut(item, ":")
+			if line, _ := strconv.Atoi(lineStr); line > 0 && (len(ce.Lines) == 0 || ce.Lines[len(ce.Lines)-1] != line) {
+				ce.Lines = append(ce.Lines, line)
+			}
+		}
+		if asked[e.To] {
+			out = append(out, ce)
+		}
+		for _, t := range via[e.To] {
+			if t != e.From {
+				o := ce
+				o.To, o.Reason = t, "override"
+				out = append(out, o)
+			}
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		a, b := out[i], out[j]
+		if a.To != b.To {
+			return a.To < b.To
+		}
+		if a.From != b.From {
+			return a.From < b.From
+		}
+		if a.Source != b.Source {
+			return a.Source < b.Source
+		}
+		return a.Reason < b.Reason
 	})
 	return out, nil
 }

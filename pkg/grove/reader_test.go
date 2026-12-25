@@ -95,3 +95,77 @@ func TestReaderFileImports(t *testing.T) {
 		}
 	}
 }
+
+// CallersInto lists the callers of a symbol from every evidence source:
+// a direct call, and a call through an interface that reaches an
+// implementation. CallSitesInto leaves the second out.
+func TestReaderCallersInto(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	write := func(name, src string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(root, name), []byte(src), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("go.mod", "module example.com/reach\n\ngo 1.22\n")
+	write("svc.go", "package reach\n\ntype Sender interface{ Send() }\n\ntype HTTPSender struct{}\n\nfunc (HTTPSender) Send() { post() }\n\nfunc post() {}\n\nfunc Handle(s Sender) {\n\ts.Send()\n}\n")
+	eng, err := Open(ctx, Config{RepoRoot: root, OneShot: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.Index(ctx, root); err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.Close(); err != nil {
+		t.Fatal(err)
+	}
+	r, err := OpenReader(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	syms, err := r.SymbolsNamed(ctx, []string{"post", "HTTPSender.Send"})
+	if err != nil || len(syms) != 2 {
+		t.Fatalf("SymbolsNamed = %v, %v", syms, err)
+	}
+	id := map[string]string{}
+	for _, s := range syms {
+		id[s.QualifiedName] = s.ID
+	}
+	override := map[string]bool{}
+	callers := func(target string) map[string][]int {
+		t.Helper()
+		edges, err := r.CallersInto(ctx, []string{id[target]})
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := map[string][]int{}
+		for _, e := range edges {
+			if e.To != id[target] || e.File != "svc.go" {
+				t.Fatalf("edge %+v is not into %s from svc.go", e, target)
+			}
+			_, name := splitSymbolID(e.From)
+			if e.Reason == "override" {
+				override[name] = true
+				continue
+			}
+			out[name] = append(out[name], e.Lines...)
+		}
+		return out
+	}
+	if got := callers("post"); len(got) != 1 || len(got["HTTPSender.Send"]) != 1 || got["HTTPSender.Send"][0] != 7 {
+		t.Fatalf("callers of post = %v; want HTTPSender.Send at line 7", got)
+	}
+	// Handle calls Send on the interface: the graph holds an edge to the
+	// one implementation, with the line of the call.
+	if got := callers("HTTPSender.Send"); len(got["Handle"]) != 1 || got["Handle"][0] != 12 {
+		t.Fatalf("callers of HTTPSender.Send = %v; want Handle at line 12", got)
+	}
+	// The call is written on Sender.Send, which HTTPSender.Send implements:
+	// it is also returned as a call that may run the implementation. Java's
+	// compiler records only this form.
+	if !override["Handle"] || len(override) != 1 {
+		t.Fatalf("calls on a declaration HTTPSender.Send implements: from %v; want Handle", override)
+	}
+}
