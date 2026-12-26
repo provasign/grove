@@ -27,7 +27,7 @@ func GradleBuildContexts(ctx context.Context, root string) ([]JavaClasspathConte
 		return nil, "the Gradle build was not asked: " + err.Error()
 	}
 	defer os.RemoveAll(tmp)
-	_, note, contexts := gradleClasspath(ctx, j, root, tmp)
+	_, note, contexts := gradleClasspath(withBuildOptions(ctx, root), j, root, tmp)
 	if note == "" {
 		note = failedContextsNote(contexts)
 	}

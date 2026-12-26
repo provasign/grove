@@ -586,6 +586,15 @@ func (i *Indexer) indexWithOptions(ctx context.Context, root string, opts Option
 	if err != nil {
 		return nil, result, err
 	}
+	// An index built in untrusted mode has a completed Java pass that ran
+	// without the build's classpath. Asked for again in trusted mode, that
+	// pass is due: nothing else would run it.
+	if invalidated["java"] == nil && native.JavaClasspathWasUntrusted(root) {
+		if invalidated == nil {
+			invalidated = map[string][]string{}
+		}
+		invalidated["java"] = []string{"the last pass ran in untrusted mode, without the build's classpath"}
+	}
 	if len(invalidated) > 0 {
 		names := make([]string, 0, len(invalidated))
 		for name := range invalidated {

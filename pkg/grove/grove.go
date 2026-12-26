@@ -97,6 +97,16 @@ type Config struct {
 	// scripts and proc macros, a go toolchain switch, module downloads).
 	// Per root; GROVE_UNTRUSTED=1 still forces it process-wide (SEC-01).
 	Untrusted bool
+	// MavenArgs are added to every Maven run of the Java pass, from the
+	// repository's own configuration; UserMavenArgs, from the person or CI
+	// job running this, go after them. "-Drevision=local", "-s",
+	// "ci/settings.xml". GROVE_MAVEN_ARGS adds to the latter.
+	MavenArgs, UserMavenArgs []string
+	// BuildEnv names environment variables (or patterns, "REPO_*") a Maven
+	// or Gradle run may read. Builds otherwise get none of the caller's
+	// secrets, so it must never be taken from the repository.
+	// GROVE_BUILD_ENV adds to it.
+	BuildEnv []string
 	// VacuumAfterIndex compacts the database after every Index write.
 	VacuumAfterIndex bool
 	// MinEdgeConfidence, when non-nil, sets (or with 0 clears) the persisted
@@ -190,6 +200,7 @@ func Open(ctx context.Context, cfg Config) (*Engine, error) {
 		return nil, errors.New("grove: RepoRoot is required")
 	}
 	native.SetUntrusted(cfg.RepoRoot, cfg.Untrusted)
+	native.SetBuildOptions(cfg.RepoRoot, native.BuildOptions{MavenArgs: cfg.MavenArgs, UserMavenArgs: cfg.UserMavenArgs, PassEnv: cfg.BuildEnv})
 	// store.Open runs schema migrations itself; no second Migrate needed.
 	st, err := store.Open(cfg.RepoRoot)
 	if err != nil {
@@ -1079,3 +1090,8 @@ func (e *Engine) CertifyDiff(ctx context.Context, input DiffInput) (Certificatio
 	}
 	return cert.CertifyDiffWithStaleness(g, input, cert.RepoFileSHA(e.root)), nil
 }
+
+// SplitArgs splits a command line at spaces outside quotes, for
+// Config.MavenArgs; SplitNames a list at commas and spaces, for BuildEnv.
+func SplitArgs(s string) []string  { return native.SplitArgs(s) }
+func SplitNames(s string) []string { return native.SplitNames(s) }

@@ -194,12 +194,18 @@ type JavaDependencyEdge struct {
 func javacClasspathContexts(ctx context.Context, j *jdk, root, tmp string) (string, string, []JavaClasspathContext) {
 	if untrustedMode(root) {
 		// Maven and Gradle both execute repository-defined build logic.
-		return "", "build-tool classpath skipped in untrusted mode; external types unresolved", nil
+		return "", untrustedClasspathNote, nil
 	}
+	ctx = withBuildOptions(ctx, root)
 	cp, note, contexts := buildClasspathAt(ctx, j, root, tmp)
 	cp, note, contexts = withNestedBuilds(ctx, j, root, tmp, cp, note, contexts)
 	if note == "" {
 		note = failedContextsNote(contexts)
+	}
+	if note != "" {
+		if why := buildRunOf(ctx).withheldNote(); why != "" {
+			note += "; " + why
+		}
 	}
 	return cp, note, contexts
 }
@@ -363,13 +369,13 @@ var (
 // are on the source path either way.
 func mavenCollectFailed(ctx context.Context, j *jdk, root string, offline bool, firstLog string, modules map[string]string, contexts []JavaClasspathContext) ([]JavaClasspathContext, bool) {
 	args := []string{"-B", "-fae", "dependency:collect", "-DoutputScope=true"}
-	cmd := exec.CommandContext(ctx, "mvn", mavenArgs(root, offline, args...)...)
+	cmd := exec.CommandContext(ctx, "mvn", mavenArgs(ctx, root, offline, args...)...)
 	cmd.Dir = root
-	cmd.Env = j.env()
+	cmd.Env = buildRunOf(ctx).buildEnv(j)
 	var log bytes.Buffer
 	cmd.Stdout = &log
 	_ = cmd.Run() // -fae: the modules that collected are in the log either way
-	got := parseMavenCollectLog(log.String(), root, modules, mavenLocalRepository(root, firstLog))
+	got := parseMavenCollectLog(log.String(), root, modules, mavenLocalRepository(ctx, root, firstLog))
 	if len(got) == 0 {
 		return contexts, false
 	}
@@ -483,9 +489,9 @@ func parseMavenCollectLog(log, root string, modules map[string]string, repo stri
 
 // mavenLocalRepository is where Maven keeps downloaded artifacts: read off
 // an artifact file the first run listed (its path ends in the repository
-// layout of its coordinates), else -Dmaven.repo.local in .mvn/maven.config,
+// layout of its coordinates), else -Dmaven.repo.local as the run is given it,
 // else settings.xml's localRepository, else ~/.m2/repository.
-func mavenLocalRepository(root, listLog string) string {
+func mavenLocalRepository(ctx context.Context, root, listLog string) string {
 	for _, l := range strings.Split(listLog, "\n") {
 		m := mavenListCoords.FindStringSubmatch(strings.TrimRight(l, "\r"))
 		if m == nil {
@@ -496,14 +502,16 @@ func mavenLocalRepository(root, listLog string) string {
 			return strings.TrimSuffix(dir, string(filepath.Separator)+layout)
 		}
 	}
+	args := buildRunOf(ctx).mavenArgs()
 	if b, err := os.ReadFile(filepath.Join(root, ".mvn", "maven.config")); err == nil {
-		for _, f := range strings.Fields(string(b)) {
-			if v, ok := strings.CutPrefix(f, "-Dmaven.repo.local="); ok && v != "" {
-				if !filepath.IsAbs(v) {
-					v = filepath.Join(root, v)
-				}
-				return v
+		args = append(args, strings.Fields(string(b))...)
+	}
+	for _, f := range args {
+		if v, ok := strings.CutPrefix(f, "-Dmaven.repo.local="); ok && v != "" {
+			if !filepath.IsAbs(v) {
+				v = filepath.Join(root, v)
 			}
+			return v
 		}
 	}
 	home, _ := os.UserHomeDir()
@@ -525,12 +533,16 @@ const mavenRequestTimeout = 30 * time.Second
 // held an index for as long as the whole Java pass may take. The limit is
 // on silence, not on the length of a download. A limit the project or the
 // user sets is left alone.
-func mavenArgs(root string, offline bool, args ...string) []string {
+//
+// What the project and the user add (buildRun.mavenArgs) goes last.
+func mavenArgs(ctx context.Context, root string, offline bool, args ...string) []string {
+	extra := buildRunOf(ctx).mavenArgsIn(root)
+	args = append(args, extra...)
 	if offline {
 		return append([]string{"-o"}, args...)
 	}
 	const timeout = "aether.connector.requestTimeout"
-	set := os.Getenv("MAVEN_ARGS") + " " + os.Getenv("MAVEN_OPTS")
+	set := strings.Join(extra, " ") + " " + os.Getenv("MAVEN_OPTS")
 	for _, f := range []string{"maven.config", "jvm.config"} {
 		b, _ := os.ReadFile(filepath.Join(root, ".mvn", f))
 		set += " " + string(b)
@@ -555,9 +567,9 @@ func runMavenBuildClasspath(ctx context.Context, j *jdk, root string, offline bo
 		args = append([]string{"-q"}, args...)
 		args = append(args, "-Dmdep.outputFile="+outFile, "-Dmdep.appendOutput=true")
 	}
-	cmd := exec.CommandContext(ctx, "mvn", mavenArgs(root, offline, args...)...)
+	cmd := exec.CommandContext(ctx, "mvn", mavenArgs(ctx, root, offline, args...)...)
 	cmd.Dir = root
-	cmd.Env = j.env()
+	cmd.Env = buildRunOf(ctx).buildEnv(j)
 	var log bytes.Buffer
 	cmd.Stdout = &log
 	err := cmd.Run()
@@ -1021,7 +1033,7 @@ func gradleClasspathWith(ctx context.Context, j *jdk, runner, root, script, out 
 		}
 		cmd := exec.CommandContext(ctx, runner, args...)
 		cmd.Dir = root
-		cmd.Env = j.env()
+		cmd.Env = buildRunOf(ctx).buildEnv(j)
 		var stderr bytes.Buffer
 		cmd.Stderr = &stderr
 		runErr := cmd.Run()
@@ -1197,6 +1209,10 @@ func buildFilesKey(root, jdkHome string) string {
 		return ""
 	}
 	h.Write([]byte(jdkHome))
+	run := buildRunOf(withBuildOptions(context.Background(), root))
+	if cfg := projectBuildConfig(root) + strings.Join(run.mavenArgs(), "\x00"); cfg != "" {
+		h.Write([]byte("\x00config=" + cfg))
+	}
 	return hex.EncodeToString(h.Sum(nil))
 }
 
@@ -1220,6 +1236,23 @@ type JavaClasspathUsed struct {
 	// mean types it could not resolve (missing modules or generated code).
 	AttributedFiles int `json:"attributedFiles,omitempty"`
 	CompileErrors   int `json:"compileErrors,omitempty"`
+}
+
+const untrustedClasspathNote = "build-tool classpath skipped in untrusted mode; external types unresolved"
+
+// JavaClasspathWasUntrusted reports whether the last Java pass of root was
+// made without the build's classpath because root was untrusted, and it no
+// longer is.
+func JavaClasspathWasUntrusted(root string) bool {
+	if untrustedMode(root) {
+		return false
+	}
+	b, err := os.ReadFile(filepath.Join(root, ".grove", JavaClasspathUsedFile))
+	if err != nil {
+		return false
+	}
+	var rec JavaClasspathUsed
+	return json.Unmarshal(b, &rec) == nil && rec.Note == untrustedClasspathNote
 }
 
 // recordJavacErrors adds javac's attributed-file and error counts to the
@@ -1597,6 +1630,8 @@ func javacResolveScoped(ctx context.Context, req Request) ([]core.Edge, []string
 			payload.Members = append(payload.Members, part.Members...)
 			payload.Decls = append(payload.Decls, part.Decls...)
 			payload.Exts = append(payload.Exts, part.Exts...)
+			payload.Inherited = append(payload.Inherited, part.Inherited...)
+			payload.Crashed = append(payload.Crashed, part.Crashed...)
 		}
 	}
 	// The compiler's declarations are the universe. Whatever the parser did
@@ -1763,6 +1798,7 @@ func javacResolveScoped(ctx context.Context, req Request) ([]core.Edge, []string
 	edges = append(edges, extRefs.edgesOf(core.EdgeExternalRef)...)
 	edges = append(edges, capRefs.edgesOf(core.EdgeCapabilityRef)...)
 	edges = append(edges, capArgs.edgesOf(core.EdgeCapabilityArg)...)
+	edges = append(edges, inheritedMappingEdges(payload.Inherited, symbols)...)
 	for _, m := range payload.Members {
 		from, okFrom := symbols.at(m.From, m.FromName, m.FromLine)
 		to, okTo := symbols.at(m.To, m.ToName, m.ToLine)
@@ -1784,6 +1820,9 @@ func javacResolveScoped(ctx context.Context, req Request) ([]core.Edge, []string
 		itoa(len(payload.Calls)) + " call and " + itoa(len(payload.Members)) + " field reference candidate(s)"}
 	if cpNote != "" {
 		diags = append(diags, cpNote)
+	}
+	if n := len(payload.Crashed); n > 0 {
+		diags = append(diags, "javac failed on "+itoa(n)+" file(s) that do not compile ("+clip(strings.Join(payload.Crashed, ", "), 300)+"); their calls may be missing, the other files' are resolved")
 	}
 	if scopedDirs != nil {
 		diags = append(diags, "scoped to "+itoa(len(scopedDirs))+" affected package dir(s); other packages' compiler edges carried forward")
@@ -2031,6 +2070,46 @@ type javacPayload struct {
 	Decls   []compilerDecl `json:"decls"`
 	// Exts: uses of types declared outside the project.
 	Exts []javacRef `json:"exts"`
+	// Inherited: mapping annotations taken from outside supertypes.
+	Inherited []javacInherited `json:"inherited"`
+	// Crashed: the files javac failed on with an error of its own.
+	Crashed []string `json:"crashed"`
+}
+
+type javacInherited struct {
+	File        string   `json:"f"`
+	Name        string   `json:"n"`
+	Line        int      `json:"l"`
+	Owner       string   `json:"owner"`
+	Member      string   `json:"member"`
+	Annotations []string `json:"ann"`
+}
+
+// inheritedMappingEdges records the resolver's inherited annotations on
+// the symbols they belong to.
+func inheritedMappingEdges(list []javacInherited, symbols symbolLocator) []core.Edge {
+	bySymbol := map[string][]core.InheritedMapping{}
+	var order []string
+	for _, x := range list {
+		s, ok := symbols.at(x.File, x.Name, x.Line)
+		if !ok {
+			continue
+		}
+		if bySymbol[s.ID] == nil {
+			order = append(order, s.ID)
+		}
+		bySymbol[s.ID] = append(bySymbol[s.ID], core.InheritedMapping{Owner: x.Owner, Member: x.Member, Annotations: x.Annotations})
+	}
+	sort.Strings(order)
+	var out []core.Edge
+	for _, id := range order {
+		b, err := json.Marshal(bySymbol[id])
+		if err != nil {
+			continue
+		}
+		out = append(out, core.Edge{From: id, To: id, Type: core.EdgeInheritedMapping, Confidence: 0.99, Source: core.EvidenceSourceNative, Lines: string(b)})
+	}
+	return out
 }
 
 // javaPlatformPackage reports packages only the platform may declare: the

@@ -275,14 +275,14 @@ func TestMavenArgsLimitASilentRepository(t *testing.T) {
 	t.Setenv("MAVEN_OPTS", "")
 	root := t.TempDir()
 	const limit = "-Daether.connector.requestTimeout=30000"
-	if got := strings.Join(mavenArgs(root, false, "-B", "x"), " "); got != limit+" -B x" {
+	if got := strings.Join(mavenArgs(withBuildOptions(context.Background(), root), root, false, "-B", "x"), " "); got != limit+" -B x" {
 		t.Fatalf("online: %q", got)
 	}
-	if got := strings.Join(mavenArgs(root, true, "-B", "x"), " "); got != "-o -B x" {
+	if got := strings.Join(mavenArgs(withBuildOptions(context.Background(), root), root, true, "-B", "x"), " "); got != "-o -B x" {
 		t.Fatalf("offline: %q", got)
 	}
 	t.Setenv("MAVEN_OPTS", "-Daether.connector.requestTimeout=5000")
-	if got := strings.Join(mavenArgs(root, false, "x"), " "); got != "x" {
+	if got := strings.Join(mavenArgs(withBuildOptions(context.Background(), root), root, false, "x"), " "); got != "x" {
 		t.Fatalf("limit set by the user: %q", got)
 	}
 	t.Setenv("MAVEN_OPTS", "")
@@ -292,7 +292,7 @@ func TestMavenArgsLimitASilentRepository(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(root, ".mvn", "maven.config"), []byte("-Daether.connector.requestTimeout=5000\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if got := strings.Join(mavenArgs(root, false, "x"), " "); got != "x" {
+	if got := strings.Join(mavenArgs(withBuildOptions(context.Background(), root), root, false, "x"), " "); got != "x" {
 		t.Fatalf("limit set by the project: %q", got)
 	}
 }

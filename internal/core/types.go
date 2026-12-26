@@ -132,13 +132,31 @@ const (
 	// repository that declares it can find its callers here. Standard
 	// library targets are not recorded.
 	EdgeExternalRef EdgeType = "external-ref"
+	// EdgeInheritedMapping records, on a type or method (From == To), the
+	// mapping annotations it takes from a supertype declared outside the
+	// repository (a controller implementing an interface of a shared
+	// library): Lines is a JSON array of InheritedMapping.
+	EdgeInheritedMapping EdgeType = "inherited-mapping"
 )
+
+// InheritedMapping is what one outside supertype maps for a symbol.
+type InheritedMapping struct {
+	// Owner is the supertype, fully qualified.
+	Owner string `json:"owner"`
+	// Member, on a type, is the supertype's method these annotations are
+	// on, one the type does not declare itself; "" when they are the
+	// symbol's own (the type's, or the method it implements).
+	Member string `json:"member,omitempty"`
+	// Annotations as source writes them, without "@":
+	// `GetMapping(value = {"/accounts/{id}"})`.
+	Annotations []string `json:"annotations"`
+}
 
 // IsMarkerEdge reports the stored per-symbol records that are not graph edges.
 func IsMarkerEdge(t EdgeType) bool {
 	return t == EdgeResolvedCalls || t == EdgeExternalContract || t == EdgeFuncFieldCall || t == EdgeFuncFieldStore ||
 		t == EdgeExternalIfaceCall || t == EdgeFuncSlotFlow || t == EdgeExternalRef || t == EdgeCapabilityRef || t == EdgeExternalCopy ||
-		t == EdgeCapabilityArg
+		t == EdgeCapabilityArg || t == EdgeInheritedMapping
 }
 
 type Edge struct {

@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+What a first run on enterprise repositories showed: builds that work in CI and not here, and one file taking a repository's Java calls with it.
+
+- **A Maven or Gradle build is given what it is given in CI** (`internal/native/buildopts.go`). Grove ran a plain `mvn` with an environment of its own, so a `pom.xml` whose version comes from the command line (`<version>${revision}</version>`), a settings file named with `-s`, and credentials a settings file reads from the environment all failed, and every library type was unresolved.
+  - **Arguments**: `Config.MavenArgs` (the repository's own configuration), `Config.UserMavenArgs` and `GROVE_MAVEN_ARGS` (the person's or the CI job's), `MAVEN_ARGS`, and `MAVEN_CLI_OPTS`, the name GitLab's Maven template uses. Options that hide or reorder the log the classpath is read from (`-q`, `-l`, `-T`) and goals are dropped. `MAVEN_ARGS` was read for a timeout before and never reached Maven.
+  - **Environment**: the build tools' own variables (`MAVEN_OPTS`, `GRADLE_OPTS`, `GRADLE_USER_HOME`, `JAVA_TOOL_OPTIONS`, ...); the variables a settings file outside the repository names as `${env.NAME}`; and those `Config.BuildEnv` or `GROVE_BUILD_ENV` lists. Those a settings file inside the repository names are not passed on its word: the note says which were withheld. Compilers and analyzers still get none of them.
+  - A changed `Config.MavenArgs`, `.mvn/maven.config`, `.mvn/jvm.config`, `.mvn/extensions.xml` or `.mvn/settings.xml` runs the Java pass again.
+- **A file javac fails on costs that file's calls, not the repository's** (`javac_resolver.java.txt`). javac throws an `AssertionError` or a `NullPointerException` of its own on some code that does not compile: a closing brace missing before a `catch` does it on JDK 17 and 27, as do some missing library types. The whole pass was lost with it, so one half-edited file left a repository with no compiler-resolved Java call. The pass now goes on with the next class and names the files in its note. Output on 32 repositories with no such file is identical.
+- **`Reader.InheritedMappings`**: the mapping annotations (Spring MVC, JAX-RS, Feign) a Java type or method takes from a supertype declared outside the repository. A controller that implements an interface of a shared library has its routes in that library's jar and none in its source. Recorded by the Java pass as `inherited-mapping` markers.
+- **An index built as untrusted runs its Java pass again when it is trusted.** That pass had completed without the build's classpath, so nothing asked for it again.
+- **ResolverVersion bumped (v77)**: an existing index rebuilds once.
+
 ## v0.73.0 - 2026-12-25
 
 - **`Reader.CallersInto`: every call edge into a symbol** (`pkg/grove/reader.go`, `CallsInto` and `Overridden` in `internal/store/store.go`). `CallSitesInto` returns only the call sites a compiler fixed. A caller that asks "what may reach this" needs the rest too: C# and JavaScript calls read from the syntax tree, and dispatch edges. `CallersInto` returns the call edges of every source into the given symbols, with the lines of each call. It also returns the calls written on a declaration a target overrides or implements, as edges into the target with the reason `override`: Java records a call through an interface on the interface's method only. Read-only; nothing indexed changes.

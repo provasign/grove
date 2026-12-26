@@ -3,6 +3,7 @@ package grove
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path"
 	"path/filepath"
@@ -239,6 +240,31 @@ func (r *Reader) CapabilityRefs(ctx context.Context) ([]ExternalRef, error) {
 		return nil, err
 	}
 	return r.withArgs(ctx, parseExternalRefs(records, nil))
+}
+
+// InheritedMapping is what a supertype declared outside the repository
+// maps for one of its symbols: the annotations of a controller's interface
+// that comes in a jar.
+type InheritedMapping = core.InheritedMapping
+
+// InheritedMappings returns, by symbol ID, the mapping annotations (Spring
+// MVC, JAX-RS, Feign) Java types and methods take from supertypes declared
+// outside the repository, as the compiler read them. Nil when none was
+// recorded: the libraries were not on the classpath, or nothing inherits.
+func (r *Reader) InheritedMappings(ctx context.Context) (map[string][]InheritedMapping, error) {
+	records, err := r.st.AllInheritedMappingRecords(ctx)
+	if err != nil || len(records) == 0 {
+		return nil, err
+	}
+	out := make(map[string][]InheritedMapping, len(records))
+	for _, e := range records {
+		var list []InheritedMapping
+		if err := json.Unmarshal([]byte(e.Lines), &list); err != nil {
+			return nil, fmt.Errorf("inherited mappings of %s: %w", e.From, err)
+		}
+		out[e.From] = list
+	}
+	return out, nil
 }
 
 // withArgs fills each reference's recorded arguments and receiver.
