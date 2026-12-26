@@ -69,7 +69,7 @@ func TestBuildEnv(t *testing.T) {
 	home := clearMavenEnv(t)
 	root := t.TempDir()
 	for k, v := range map[string]string{"REPO_USER": "u", "REPO_TOKEN": "tok", "CLOUD_SECRET": "s", "ALLOWED_ONE": "1", "OTHER_SECRET": "o",
-		"MAVEN_OPTS": "-Xmx1g", "GRADLE_USER_HOME": "/g"} {
+		"MAVEN_OPTS": "-Xmx1g", "GRADLE_USER_HOME": "/g", "GRADLE_OPTS": "", "ALLOWED_EMPTY": ""} {
 		t.Setenv(k, v)
 	}
 	writeBuildFile(t, home, ".m2/settings.xml", "<username>${env.REPO_USER}</username><password>${env.REPO_TOKEN}</password>")
@@ -84,6 +84,9 @@ func TestBuildEnv(t *testing.T) {
 		}
 	}
 	for _, kv := range env {
+		if strings.HasPrefix(kv, "GRADLE_OPTS=") || strings.HasPrefix(kv, "ALLOWED_EMPTY=") {
+			t.Errorf("a variable that is set but empty was passed: %q", kv)
+		}
 		if strings.HasPrefix(kv, "CLOUD_SECRET=") || strings.HasPrefix(kv, "OTHER_SECRET=") {
 			t.Errorf("a build must not see %s", kv)
 		}

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## v0.74.1 - 2026-12-25
+
+- **An empty variable is not passed to a build** (`buildEnv` in `internal/native/buildopts.go`). v0.74.0 hands Maven and Gradle their own variables. Gradle takes a `GRADLE_USER_HOME` that is set and empty for the project's directory, so indexing with one wrote `caches`, `daemon` and `native` into the repository.
+
 ## v0.74.0 - 2026-12-25
 
 What a first run on enterprise repositories showed: builds that work in CI and not here, and one file taking a repository's Java calls with it.
