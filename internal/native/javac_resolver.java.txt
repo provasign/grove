@@ -13,6 +13,9 @@
 // <anonymous@line:col>), so grove can add the ones its parser missed:
 //   {"f":file,"k":kind,"n":name,"q":qualified,"p":parentQualified,
 //    "s":startLine,"e":endLine,"b":baseTypeOfAnonymousClass}
+// inherited: mapping annotations (Spring MVC, JAX-RS, Feign) a type or a
+// method takes from a supertype declared outside the project (inherited()).
+// crashed: the files javac itself failed on; the rest are reported.
 import com.sun.source.tree.*;
 import com.sun.source.util.*;
 import javax.lang.model.element.*;
@@ -29,6 +32,8 @@ public class GroveJavacResolver {
     // Uses of types declared outside the project (a dependency's class named
     // in a signature, a field, an extends clause, a body).
     static final StringBuilder exts = new StringBuilder();
+    static final StringBuilder inherited = new StringBuilder();
+    static final Set<String> crashed = new TreeSet<>();
     static final Set<String> seen = new HashSet<>();
     static int nCalls = 0, nMembers = 0;
     static final Set<String> projectSources = new HashSet<>();
@@ -57,7 +62,7 @@ public class GroveJavacResolver {
             while ((line = in.readLine()) != null) {
                 String result;
                 try {
-                    calls.setLength(0); members.setLength(0); decls.setLength(0); exts.setLength(0); seen.clear(); nCalls = 0; nMembers = 0;
+                    calls.setLength(0); members.setLength(0); decls.setLength(0); exts.setLength(0); inherited.setLength(0); crashed.clear(); seen.clear(); nCalls = 0; nMembers = 0;
                     result = run(line.split("\t", -1));
                 } catch (Throwable e) {
                     result = "{\"error\":" + q(String.valueOf(e)) + "}";
@@ -122,17 +127,53 @@ public class GroveJavacResolver {
         };
         JavacTask task = (JavacTask) javac.getTask(null, noModules, diags, opts, null, fm.getJavaFileObjectsFromFiles(files));
         Iterable<? extends CompilationUnitTree> units = task.parse();
-        task.analyze();
         Trees trees = Trees.instance(task);
+        // javac fails on some files that do not compile (a file half edited,
+        // or types that are missing) with an AssertionError or a
+        // NullPointerException of its own. It takes each class off its work
+        // list before attributing it, so asking again goes on with the next
+        // one: a file javac cannot read must not cost the project's others.
+        final String[] at = new String[1];
+        task.addTaskListener(new TaskListener() {
+            @Override public void started(TaskEvent e) {
+                if (e.getKind() == TaskEvent.Kind.ANALYZE && e.getSourceFile() != null) at[0] = path(root, e.getSourceFile());
+            }
+        });
+        boolean done = false;
+        for (int tries = 0; !done && tries <= files.size(); tries++) {
+            at[0] = null;
+            try {
+                task.analyze();
+                done = true;
+            } catch (RuntimeException | AssertionError | StackOverflowError e) {
+                if (at[0] == null) throw e; // before any class: asking again would fail the same way
+                crashed.add(at[0]);
+            }
+        }
         int unitCount = 0;
         for (CompilationUnitTree cu : units) {
             unitCount++;
-            new Scanner(root, trees, cu).scan(cu, null);
+            try {
+                new Scanner(root, trees, cu, task.getElements()).scan(cu, null);
+            } catch (RuntimeException | AssertionError | StackOverflowError e) {
+                crashed.add(path(root, cu.getSourceFile()));
+            }
         }
         int errors = 0;
         for (Diagnostic<?> d : diags.getDiagnostics()) if (d.getKind() == Diagnostic.Kind.ERROR) errors++;
         return "{\"files\":" + unitCount + ",\"errors\":" + errors +
-            ",\"calls\":[" + calls + "],\"members\":[" + members + "],\"decls\":[" + decls + "],\"exts\":[" + exts + "]}";
+            ",\"calls\":[" + calls + "],\"members\":[" + members + "],\"decls\":[" + decls + "],\"exts\":[" + exts + "],\"inherited\":[" + inherited +
+            "],\"crashed\":[" + quoted(crashed) + "]}";
+    }
+
+    static String path(Path root, JavaFileObject f) {
+        return root.relativize(Paths.get(f.toUri()).toAbsolutePath().normalize()).toString().replace('\\', '/');
+    }
+
+    static String quoted(Collection<String> list) {
+        StringBuilder b = new StringBuilder();
+        for (String x : list) b.append(b.length() == 0 ? "" : ",").append(q(x));
+        return b.toString();
     }
 
     // The package and the package-relative name ("Outer.Inner") of a type:
@@ -174,10 +215,100 @@ public class GroveJavacResolver {
     }
 
     static class Scanner extends TreePathScanner<Void, Void> {
-        final Path root; final Trees trees; final CompilationUnitTree cu; final String file;
-        Scanner(Path root, Trees trees, CompilationUnitTree cu) {
-            this.root = root; this.trees = trees; this.cu = cu;
-            this.file = root.relativize(Paths.get(cu.getSourceFile().toUri()).toAbsolutePath().normalize()).toString().replace('\\', '/');
+        final Path root; final Trees trees; final CompilationUnitTree cu; final String file; final javax.lang.model.util.Elements elements;
+        Scanner(Path root, Trees trees, CompilationUnitTree cu, javax.lang.model.util.Elements elements) {
+            this.root = root; this.trees = trees; this.cu = cu; this.elements = elements;
+            this.file = path(root, cu.getSourceFile());
+        }
+        // Annotations that say what a class serves or calls, and that Spring
+        // and JAX-RS take from a supertype when the class has none.
+        static final Set<String> MAPPING_PACKAGES = new HashSet<>(Arrays.asList(
+            "org.springframework.web.bind.annotation", "org.springframework.web.service.annotation",
+            "org.springframework.cloud.openfeign", "javax.ws.rs", "jakarta.ws.rs"));
+        static List<String> mappings(Element e) {
+            List<String> out = new ArrayList<>();
+            for (AnnotationMirror m : e.getAnnotationMirrors()) {
+                String[] pt = pkgType(m.getAnnotationType().asElement());
+                if (pt == null || !MAPPING_PACKAGES.contains(pt[0])) continue;
+                boolean spring = pt[0].startsWith("org.springframework");
+                if (spring && !(pt[1].endsWith("Mapping") || pt[1].endsWith("Exchange") || pt[1].equals("FeignClient"))) continue;
+                StringBuilder b = new StringBuilder(pt[1]);
+                String sep = "(";
+                for (Map.Entry<? extends ExecutableElement, ? extends AnnotationValue> kv : m.getElementValues().entrySet()) {
+                    b.append(sep).append(kv.getKey().getSimpleName()).append(" = ").append(written(kv.getValue()));
+                    sep = ", ";
+                }
+                if (sep.equals(", ")) b.append(')');
+                out.add(b.toString());
+            }
+            return out;
+        }
+        // An annotation's value as source writes it.
+        static String written(AnnotationValue v) {
+            Object x = v.getValue();
+            if (x instanceof String) return "\"" + ((String) x).replace("\\", "\\\\").replace("\"", "\\\"") + "\"";
+            if (x instanceof VariableElement) return ((VariableElement) x).getEnclosingElement().getSimpleName() + "." + ((VariableElement) x).getSimpleName();
+            if (x instanceof List) {
+                StringBuilder b = new StringBuilder("{");
+                for (Object o : (List<?>) x) b.append(b.length() == 1 ? "" : ", ").append(written((AnnotationValue) o));
+                return b.append('}').toString();
+            }
+            return String.valueOf(x);
+        }
+        // The supertypes of a type declared outside the project, nearest
+        // first, the JDK's left out.
+        List<TypeElement> outsideSupertypes(TypeElement t) {
+            List<TypeElement> out = new ArrayList<>();
+            Deque<javax.lang.model.type.TypeMirror> work = new ArrayDeque<>();
+            Set<Element> met = new HashSet<>();
+            work.add(t.getSuperclass()); work.addAll(t.getInterfaces());
+            while (!work.isEmpty()) {
+                javax.lang.model.type.TypeMirror m = work.poll();
+                if (m.getKind() != javax.lang.model.type.TypeKind.DECLARED) continue;
+                TypeElement s = (TypeElement) ((javax.lang.model.type.DeclaredType) m).asElement();
+                if (!met.add(s) || platformType(s)) continue;
+                if (declared(s) == null && !projectType(s)) out.add(s);
+                work.add(s.getSuperclass()); work.addAll(s.getInterfaces());
+            }
+            return out;
+        }
+        void inherit(String name, long line, String owner, String member, List<String> anns) {
+            if (line < 0 || anns.isEmpty()) return;
+            inherited.append(inherited.length() == 0 ? "" : ",").append("{\"f\":").append(q(file)).append(",\"n\":").append(q(name))
+                .append(",\"l\":").append(line).append(",\"owner\":").append(q(owner)).append(",\"member\":").append(q(member))
+                .append(",\"ann\":[").append(quoted(anns)).append("]}");
+        }
+        // inherited reports what a type's outside supertypes map: on the type
+        // itself, on each method that implements one of theirs, and, with
+        // member set, each mapped method the type does not declare (all of
+        // them, for a Feign client that only extends the interface).
+        void inherited(ClassTree t) {
+            Element e = element();
+            if (!(e instanceof TypeElement)) return;
+            TypeElement type = (TypeElement) e;
+            List<TypeElement> supers = outsideSupertypes(type);
+            if (supers.isEmpty()) return;
+            String name = t.getSimpleName().toString();
+            long at = line(t, cu);
+            Set<Element> taken = new HashSet<>();
+            boolean onType = false;
+            for (TypeElement s : supers) {
+                List<String> anns = mappings(s);
+                if (!anns.isEmpty() && !onType) { inherit(name, at, s.getQualifiedName().toString(), "", anns); onType = true; }
+                for (Element m : s.getEnclosedElements()) {
+                    if (m.getKind() != ElementKind.METHOD) continue;
+                    anns = mappings(m);
+                    if (anns.isEmpty()) continue;
+                    MethodTree own = null;
+                    for (Tree mt : t.getMembers()) {
+                        if (!(mt instanceof MethodTree) || !((MethodTree) mt).getName().equals(m.getSimpleName())) continue;
+                        Element me = trees.getElement(new TreePath(getCurrentPath(), mt));
+                        if (me instanceof ExecutableElement && elements.overrides((ExecutableElement) me, (ExecutableElement) m, type)) { own = (MethodTree) mt; break; }
+                    }
+                    if (own == null) inherit(name, at, s.getQualifiedName().toString(), m.getSimpleName().toString(), anns);
+                    else if (taken.add(trees.getElement(new TreePath(getCurrentPath(), own)))) inherit(own.getName().toString(), declLine(own, cu), s.getQualifiedName().toString(), "", anns);
+                }
+            }
         }
         long line(Tree t, CompilationUnitTree unit) {
             long pos = trees.getSourcePositions().getStartPosition(unit, t);
@@ -240,6 +371,7 @@ public class GroveJavacResolver {
             }
             String qualified = parent.isEmpty() ? name : parent + "." + name;
             decl(kind, name, qualified, parent, start, end, base);
+            inherited(t);
             owners.addLast(qualified);
             try { return super.visitClass(t, v); } finally { owners.removeLast(); }
         }

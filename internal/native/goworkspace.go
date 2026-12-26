@@ -140,6 +140,11 @@ const goWorkspaceInput = "@go-workspace"
 // sources a Java pass may read declarations from.
 const javaLinkedInput = "@java-linked-sources"
 
+// javaBuildInput is the pseudo-name for what the repository puts on every
+// Maven run (projectBuildConfig). Arguments from the environment are not
+// in it: they differ between a CI job and a laptop that share an index.
+const javaBuildInput = "@java-build-config"
+
 // ExternalCompilerInputs returns fingerprints of compiler inputs that live
 // outside the walked tree, by pseudo-name: the go.work above the repository
 // with the sources of the workspace members it requires, and the Java
@@ -159,6 +164,10 @@ func ExternalCompilerInputs(root string, linked []string) map[string]string {
 		}
 		sum := sha256.Sum256([]byte(b.String()))
 		out[javaLinkedInput] = hex.EncodeToString(sum[:])
+	}
+	if cfg := projectBuildConfig(root); cfg != "" {
+		sum := sha256.Sum256([]byte(cfg))
+		out[javaBuildInput] = hex.EncodeToString(sum[:])
 	}
 	return out
 }

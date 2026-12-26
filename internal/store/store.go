@@ -268,6 +268,12 @@ func (s *Store) AllExternalCopyRecords(ctx context.Context) ([]core.Edge, error)
 	return s.markerRecords(ctx, core.EdgeExternalCopy)
 }
 
+// AllInheritedMappingRecords returns every inherited-mapping record
+// (core.EdgeInheritedMapping).
+func (s *Store) AllInheritedMappingRecords(ctx context.Context) ([]core.Edge, error) {
+	return s.markerRecords(ctx, core.EdgeInheritedMapping)
+}
+
 // markerRecords returns every self-marker record of one type.
 func (s *Store) markerRecords(ctx context.Context, t core.EdgeType) ([]core.Edge, error) {
 	rows, err := s.db.QueryContext(ctx,

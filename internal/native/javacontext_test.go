@@ -1,6 +1,7 @@
 package native
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -127,13 +128,13 @@ func TestMavenLocalRepository(t *testing.T) {
 	sep := string(filepath.Separator)
 	file := filepath.FromSlash("/home/u/repo/org/apache/commons/commons-text/1.12.0/commons-text-1.12.0.jar")
 	log := "[INFO]    org.apache.commons:commons-text:jar:1.12.0:compile:" + file + " -- module org.apache.commons.text\n"
-	if got := mavenLocalRepository(t.TempDir(), log); got != filepath.FromSlash("/home/u/repo") {
+	if got := mavenLocalRepository(context.Background(), t.TempDir(), log); got != filepath.FromSlash("/home/u/repo") {
 		t.Errorf("from a listed file: %s (sep %s)", got, sep)
 	}
 	root := t.TempDir()
 	_ = os.MkdirAll(filepath.Join(root, ".mvn"), 0o755)
 	_ = os.WriteFile(filepath.Join(root, ".mvn", "maven.config"), []byte("-T1C -Dmaven.repo.local=.repo\n"), 0o644)
-	if got := mavenLocalRepository(root, ""); got != filepath.Join(root, ".repo") {
+	if got := mavenLocalRepository(context.Background(), root, ""); got != filepath.Join(root, ".repo") {
 		t.Errorf("from .mvn/maven.config: %s", got)
 	}
 }
