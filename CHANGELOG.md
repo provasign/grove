@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v0.74.0 - 2026-12-25
+
 What a first run on enterprise repositories showed: builds that work in CI and not here, and one file taking a repository's Java calls with it.
 
 - **A Maven or Gradle build is given what it is given in CI** (`internal/native/buildopts.go`). Grove ran a plain `mvn` with an environment of its own, so a `pom.xml` whose version comes from the command line (`<version>${revision}</version>`), a settings file named with `-s`, and credentials a settings file reads from the environment all failed, and every library type was unresolved.
