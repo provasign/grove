@@ -175,8 +175,10 @@ func (r buildRun) buildEnv(j *jdk) []string {
 	settings, _ := r.settingsEnv()
 	out := j.env()
 	for _, kv := range os.Environ() {
-		name, _, ok := strings.Cut(kv, "=")
-		if !ok || name == "" || envAllowlist[name] {
+		name, value, ok := strings.Cut(kv, "=")
+		// Set but empty is not set: Gradle takes an empty GRADLE_USER_HOME
+		// for the project's own directory and writes its caches there.
+		if !ok || name == "" || value == "" || envAllowlist[name] {
 			continue
 		}
 		if buildToolEnv[name] || slices.Contains(settings, name) || r.passes(name) {
