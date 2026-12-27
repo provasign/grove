@@ -25,7 +25,7 @@ curl -fsSL https://raw.githubusercontent.com/provasign/grove/main/install.sh | b
 irm https://raw.githubusercontent.com/provasign/grove/main/install.ps1 | iex
 
 # Pin the current release
-curl -fsSL https://raw.githubusercontent.com/provasign/grove/v0.66.0/install.sh | VERSION=v0.66.0 bash
+curl -fsSL https://raw.githubusercontent.com/provasign/grove/v0.74.1/install.sh | VERSION=v0.74.1 bash
 ```
 
 The installer writes to `~/bin` by default. Set `INSTALL_DIR` to choose another location.
@@ -90,7 +90,9 @@ The grammar tier always runs. The native tier runs a language's own toolchain an
 
 ### Sizing
 
-Indexing holds every symbol (with its source text) and every edge in memory while edges are resolved, then writes them in one transaction. Before v0.53.0, files of whole-repo-scope languages (C#, PHP, C/C++, Swift, Objective-C) and Rust crates each held their own copy of the visible-file set — O(files²): a 25,849-file C# monorepo (353k symbols, 3.9M edges) peaked at 19.5 GB RSS, and `GOMEMLIMIT` could not lower it (live data, not garbage). Those sets are now shared, and the resolve phase no longer copies class bodies per call site. Measured on a synthetic 4,800-file / 848k-edge C# corpus: peak heap 3.99 GB → 1.3 GB, max RSS 4.45 → 2.24 GB, wall 78 → 57 s, identical output. What remains is roughly 300 KB of peak heap per file (the symbol load plus three transient copies of the edge set), so expect a few GB on a 10k-file repository. Since v0.65.0, edges are stored with integer endpoints (`edges3`, names kept once in `edge_nodes`) and large symbol text is stored compressed, which made a fresh index about 60% smaller (django 366 → 147 MiB, grafana 915 → 383 MiB). `cmd/memprobe` reproduces the memory measurements on any repository. Plan one `grove index` at a time per host. To read edges directly, use the `edges_v` view, which has the old row shape; expect millions of rows on large repositories and read them with a streaming cursor, not `SELECT *` into memory. Edges are already unique per (from, type, to) with the best-confidence copy kept.
+Indexing holds every symbol (with its source text) and every edge in memory while edges are resolved, then writes them in one transaction. Plan roughly 300 KB of peak heap per file, so a few GB on a 10,000-file repository, and one `grove index` at a time per host. `cmd/memprobe` measures it on any repository. The database takes 147 MiB for Django and 383 MiB for Grafana.
+
+To read edges directly, use the `edges_v` view. Expect millions of rows on large repositories and read them with a streaming cursor, not `SELECT *` into memory. Edges are unique per (from, type, to), with the best-confidence copy kept.
 
 Two `grove index` flags trade graph breadth for size:
 
