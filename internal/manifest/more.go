@@ -96,50 +96,20 @@ func tomlField(inline, field string) string {
 // string ("requests>=2", "pkg[extra] ; python_version<'3.9'").
 var pyDistName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*`)
 
-// scanRequirements reads requirements.txt: one requirement per line, and
-// "-e <path>" for a local project installed in development mode.
+// scanRequirements reads requirements.txt and the files it includes: one
+// requirement per line, and a directory for a local project.
 func scanRequirements(root string, r *Result) {
-	data, err := os.ReadFile(filepath.Join(root, "requirements.txt"))
-	if err != nil {
-		return
-	}
-	for n, raw := range strings.Split(string(data), "\n") {
-		line := strings.TrimSpace(raw)
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
+	reqs, _ := readRequirements(root, "requirements.txt")
+	for _, q := range reqs {
+		if q.Name == "" {
+			continue // UnlockedManifests names it
 		}
-		if rest, ok := strings.CutPrefix(line, "-e "); ok || strings.HasPrefix(line, "--editable ") {
-			if !ok {
-				rest = strings.TrimPrefix(line, "--editable ")
-			}
-			p := strings.TrimSpace(rest)
-			if strings.Contains(p, "://") || strings.HasPrefix(p, "git+") {
-				continue
-			}
-			if !filepath.IsAbs(p) {
-				p = filepath.Join(root, filepath.FromSlash(p))
-			}
-			p = filepath.Clean(p)
-			// The distribution's name is in that directory's own manifest.
-			var other Result
-			scanPyproject(p, &other)
-			name := filepath.Base(p)
-			if len(other.Packages) > 0 {
-				name = other.Packages[0].Name
-			}
-			r.Requires = append(r.Requires, Require{Manifest: "requirements.txt", Ecosystem: "pypi", Name: normalizePyName(name),
-				LocalPath: p, Evidence: fmt.Sprintf("requirements.txt:%d %s", n+1, line)})
-			continue
+		req := Require{Manifest: q.File, Ecosystem: "pypi", Name: q.Name, Version: q.Spec, LocalPath: q.Path,
+			Evidence: fmt.Sprintf("%s:%d %s", q.File, q.Line, q.Text)}
+		if q.From != "" && q.Path == "" {
+			req.Version = "@ " + q.From
 		}
-		if strings.HasPrefix(line, "-") {
-			continue
-		}
-		dist := pyDistName.FindString(line)
-		if dist == "" {
-			continue
-		}
-		r.Requires = append(r.Requires, Require{Manifest: "requirements.txt", Ecosystem: "pypi", Name: normalizePyName(dist),
-			Version: strings.TrimSpace(strings.TrimPrefix(line, dist)), Evidence: fmt.Sprintf("requirements.txt:%d %s", n+1, line)})
+		r.Requires = append(r.Requires, req)
 	}
 }
 

@@ -35,7 +35,7 @@ func exactVersion(ecosystem, spec string) string {
 		if !strings.HasPrefix(s, "==") || strings.ContainsAny(s, ",*") {
 			return ""
 		}
-		s = strings.TrimSpace(strings.TrimPrefix(s, "=="))
+		s = strings.TrimSpace(strings.TrimLeft(s, "="))
 	case "composer", "npm", "cocoapods", "maven":
 		s = strings.TrimPrefix(s, "=")
 	}

@@ -3,6 +3,7 @@ package manifest
 import (
 	"encoding/json"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -41,9 +42,16 @@ func UnlockedManifests(root string) []Unlocked {
 		installed map[string]int // source -> packages read from an installed tree
 		named     int            // packages only the build file names
 	}
-	other := map[string]*seen{}       // scope + "\x00" + ecosystem
-	stale := map[string]*missingSet{} // build file + "\x00" + lockfile -> packages the lockfile does not hold
+	other := map[string]*seen{}            // scope + "\x00" + ecosystem
+	python := map[string]map[string]bool{} // scope -> Python packages listed
+	stale := map[string]*missingSet{}      // build file + "\x00" + lockfile -> packages the lockfile does not hold
 	for _, r := range scanResolved(root, false) {
+		if r.Ecosystem == "pypi" {
+			if python[r.Scope] == nil {
+				python[r.Scope] = map[string]bool{}
+			}
+			python[r.Scope][r.Name] = true
+		}
 		if lock, ok := strings.CutPrefix(r.Note, StaleNote); ok && r.Asks != "" {
 			k := r.Source + "\x00" + lock
 			if stale[k] == nil {
@@ -230,6 +238,24 @@ func UnlockedManifests(root string) []Unlocked {
 				}
 				add(dir, "requirements.txt", reason)
 			}
+		}
+		// What the other files name, or a lockfile beside them left out: a
+		// lockfile above covers a workspace member too.
+		held := func(name string) bool {
+			for s := scope; ; s = path.Dir(s) {
+				if s == "." || s == "/" {
+					s = ""
+				}
+				if python[s][name] {
+					return true
+				}
+				if s == "" {
+					return false
+				}
+			}
+		}
+		for _, u := range pythonUnread(dir, held, pyLocked) {
+			add(dir, u.File, u.Reason)
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].File < out[j].File })

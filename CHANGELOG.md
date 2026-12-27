@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## v0.74.4 - 2026-12-27
+
+A bill of materials for a Python project left packages out and did not say so.
+
+- **`requirements.txt` is read as pip reads it** (`internal/manifest/requirements.go`): the files it includes with `-r`, continued lines, `===`, and entries installed from a URL or a directory. `corp @ git+https://…` in a compiled file is listed, without a version. `git+https://…` was read as a package called `git`.
+- **`UnlockedManifests` names the Python build files whose packages are not listed**: a second requirements file, `requirements.txt` beside a lockfile that does not hold its packages, `setup.py`, `setup.cfg`, a Conda `environment.yml`, and entries that do not say which package they are. `setup.py` is not run.
+
 ## v0.74.3 - 2026-12-27
 
 Security fixes from a review of the whole engine. Update if you index repositories you do not trust, or share what Grove reads of their dependencies.

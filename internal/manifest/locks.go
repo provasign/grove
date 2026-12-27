@@ -762,32 +762,38 @@ func resolvedPython(dir, scope string, asIndexed bool) []Resolved {
 		out = append(out, resolvedPylock(dir, scope, direct)...)
 	}
 	if len(out) == 0 {
-		if data, err := os.ReadFile(filepath.Join(dir, "requirements.txt")); err == nil {
-			// pip-compile and uv write every package the inputs bring in,
-			// each at one version: that file is a lockfile.
+		// pip-compile and uv write every package the inputs bring in,
+		// each at one version: that file is a lockfile.
+		reqs, _ := readRequirements(dir, "requirements.txt")
+		for _, q := range reqs {
 			ev := EvidenceDeclared
-			if pipCompiled(data) {
+			compiled := pipCompiled(q.Data)
+			if compiled {
 				ev = EvidenceLocked
-				if d := pipCompiledDirect(data); d != nil {
+				if d := pipCompiledDirect(q.Data); d != nil {
 					direct = d // the file lists every package; its inputs name the direct ones
 				}
 			}
-			for _, raw := range strings.Split(string(data), "\n") {
-				line := strings.TrimSpace(raw)
-				if i := strings.Index(line, " #"); i >= 0 {
-					line = line[:i]
+			if m := pyPin.FindStringSubmatch(q.Spec); m != nil && q.Name != "" {
+				add(q.Name, m[1], q.File, ev, false)
+				continue
+			}
+			if !compiled || q.Name == "" {
+				continue // resolvedDeclared lists it, or UnlockedManifests names it
+			}
+			if q.Path == filepath.Clean(dir) {
+				continue // "-e .": the project itself
+			}
+			// In a compiled file: installed from a URL or a directory, so
+			// no index version is stated.
+			r := add(q.Name, "", q.File, EvidenceDeclared, false)
+			if q.Path != "" {
+				local(r)
+			} else {
+				r.Asks = strings.TrimSpace(q.Spec)
+				if q.From != "" {
+					r.Asks = "@ " + q.From
 				}
-				if i := strings.IndexAny(line, ";"); i >= 0 {
-					line = strings.TrimSpace(line[:i])
-				}
-				n, v, ok := strings.Cut(line, "==")
-				if !ok || strings.HasPrefix(line, "-") {
-					continue
-				}
-				if j := strings.IndexByte(n, '['); j >= 0 {
-					n = n[:j]
-				}
-				add(strings.TrimSpace(n), strings.TrimSpace(strings.Fields(v + " ")[0]), "requirements.txt", ev, false)
 			}
 		}
 	}
@@ -797,6 +803,10 @@ func resolvedPython(dir, scope string, asIndexed bool) []Resolved {
 	}
 	return mergeInstalledPython(dir, scope, out, asIndexed || !locked)
 }
+
+// pyPin is a requirement held to one version: "==1.2", "===1.2", after any
+// extras.
+var pyPin = regexp.MustCompile(`^(?:\[[^\]]*\]\s*)?={2,3}\s*([^\s;,*]+)\s*(?:;.*)?$`)
 
 // mergeInstalledPython adds what a virtual environment in dir installed:
 // each distribution's import names (top_level.txt, else RECORD), on the

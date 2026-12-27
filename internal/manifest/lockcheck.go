@@ -560,6 +560,7 @@ var unreadManagers = []struct {
 	{"Bazel modules", []string{"MODULE.bazel.lock", "MODULE.bazel", "WORKSPACE.bazel", "WORKSPACE"}},
 	{"Haskell packages", []string{"stack.yaml.lock", "stack.yaml", "cabal.project.freeze", "cabal.project"}},
 	{"Deno packages", []string{"deno.lock"}},
+	{"Conda packages", []string{"conda-lock.yml", "environment.yml", "environment.yaml"}},
 	{"Nix inputs", []string{"flake.lock"}},
 	{"Zig packages", []string{"build.zig.zon"}},
 	{"R packages", []string{"renv.lock"}},

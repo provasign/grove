@@ -284,7 +284,7 @@ var manifestNames = []string{"go.mod", "package.json", "Cargo.toml", "pyproject.
 // directory: every name the walk's checks look for, and the first path
 // segment of the ones that sit below the directory.
 var buildFileNames = func() map[string]bool {
-	set := map[string]bool{"pylock.toml": true, "CMakeLists.txt": true}
+	set := map[string]bool{"pylock.toml": true, "CMakeLists.txt": true, "setup.py": true, "setup.cfg": true, "requirements": true}
 	for _, n := range manifestNames {
 		set[n] = true
 	}
@@ -315,6 +315,10 @@ func mayHoldBuildFile(entries []os.DirEntry) bool {
 			return true
 		case ".toml":
 			if strings.HasPrefix(name, "pylock.") {
+				return true
+			}
+		case ".txt":
+			if strings.Contains(name, "requirements") {
 				return true
 			}
 		}
@@ -477,7 +481,7 @@ func walkManifestDirs(root string, bounded bool) ([]string, []SkippedDir) {
 			if !found && !bounded {
 				// Swift, Objective-C and C/C++ build files: units of the
 				// repository's view only (locks_more.go).
-				found = hasMoreManifest(dir) || len(unreadBuildFiles(dir)) > 0
+				found = hasMoreManifest(dir) || len(unreadBuildFiles(dir)) > 0 || hasUnreadPython(dir)
 			}
 			if found {
 				out = append(out, dir)
