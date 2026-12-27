@@ -334,7 +334,8 @@ func (goAnalyzer) Analyze(ctx context.Context, req Request) Result {
 		}
 	}
 
-	edges := goFileImportEdges(req.Root, pkgs, pkgByImport)
+	modules := newGoModuleDirs(req.Root, req.Files)
+	edges := goFileImportEdges(req.Root, req.Files, pkgs, pkgByImport, modules)
 	// Scope the expensive passes (per-package type-check, symbol sweeps) to
 	// the packages containing changed files plus their transitive reverse
 	// importers — an exported-signature change propagates to everything that
@@ -345,7 +346,7 @@ func (goAnalyzer) Analyze(ctx context.Context, req Request) Result {
 	var partial map[string][]string
 	var scopeDiag []string
 	if len(req.ChangedFiles) > 0 {
-		affected := goAffectedDirs(req.Root, req.ChangedFiles, pkgs)
+		affected := goAffectedDirs(req.Root, req.ChangedFiles, pkgs, edges)
 		if len(affected) > 0 {
 			semFiles = filterByDirs(req.Files, affected)
 			semSymbols = filterSymbolsByDirs(req.Symbols, affected)
@@ -375,9 +376,12 @@ func (goAnalyzer) Analyze(ctx context.Context, req Request) Result {
 		semanticDiagnostics = append(semanticDiagnostics, exportDiag)
 	}
 	edges = append(edges, semanticEdges...)
-	callSiteEdges := goCallSiteEdges(semSymbols, req.Symbols, pkgDirsByImport)
+	// The two passes below read source text, so they reach the packages of
+	// nested modules, which the type-checked pass above has no listing for.
+	projectDirs := modules.extend(pkgDirsByImport)
+	callSiteEdges := goCallSiteEdges(semSymbols, req.Symbols, projectDirs)
 	edges = append(edges, callSiteEdges...)
-	typeUseEdges := goTypeUseEdges(ctx, semSymbols, req.Symbols, pkgDirsByImport)
+	typeUseEdges := goTypeUseEdges(ctx, semSymbols, req.Symbols, projectDirs)
 	edges = append(edges, typeUseEdges...)
 
 	head := []string{"go list resolved " + itoa(len(pkgs)) + " package(s)"}
@@ -407,7 +411,9 @@ func (goAnalyzer) Analyze(ctx context.Context, req Request) Result {
 
 // goAffectedDirs returns the package dirs of the changed go files plus every
 // dir that transitively imports one of them (repo-relative, slash paths).
-func goAffectedDirs(root string, changedFiles []string, pkgs []goListPackage) map[string]bool {
+// imports are the file import edges: they reach the importers go list does
+// not name (nested modules, files the build tags leave out).
+func goAffectedDirs(root string, changedFiles []string, pkgs []goListPackage, imports []core.Edge) map[string]bool {
 	changedDirs := map[string]bool{}
 	for _, f := range changedFiles {
 		if strings.HasSuffix(f, ".go") {
@@ -436,6 +442,17 @@ func goAffectedDirs(root string, changedFiles []string, pkgs []goListPackage) ma
 			importers[imp] = append(importers[imp], rel)
 		}
 	}
+	importingDirs := map[string]map[string]bool{} // dir -> dirs whose files import it
+	for _, e := range imports {
+		from, to := packageDir(strings.TrimPrefix(e.From, "file:")), packageDir(strings.TrimPrefix(e.To, "file:"))
+		if e.Type != core.EdgeImports || from == to {
+			continue
+		}
+		if importingDirs[to] == nil {
+			importingDirs[to] = map[string]bool{}
+		}
+		importingDirs[to][from] = true
+	}
 	affected := map[string]bool{}
 	queue := make([]string, 0, len(changedDirs))
 	for d := range changedDirs {
@@ -446,11 +463,13 @@ func goAffectedDirs(root string, changedFiles []string, pkgs []goListPackage) ma
 	for len(queue) > 0 {
 		dir := queue[0]
 		queue = queue[1:]
-		imp, ok := dirToImport[dir]
-		if !ok {
-			continue
+		var deps []string
+		if imp, ok := dirToImport[dir]; ok {
+			deps = append(deps, importers[imp]...)
 		}
-		deps := append([]string(nil), importers[imp]...)
+		for d := range importingDirs[dir] {
+			deps = append(deps, d)
+		}
 		sort.Strings(deps)
 		for _, d := range deps {
 			if !affected[d] {
@@ -2026,15 +2045,9 @@ func goCallSiteEdges(callers, all []core.SymbolRecord, pkgDirsByImport map[strin
 						targets = append(targets, symbol)
 					}
 				}
-				if len(targets) == 0 {
-					// Layouts where file paths don't share the import's
-					// module prefix: fall back to last-segment matching.
-					for _, symbol := range idx.funcsByName[name] {
-						if lastPathSegment(packageDir(symbol.FilePath)) == qualifier {
-							targets = append(targets, symbol)
-						}
-					}
-				}
+				// No folder of the same name stands in for a package outside the
+				// repository: github.com/Machiel/slugify was taken for grafana's
+				// pkg/infra/slugify, as a call the compiler resolved.
 			}
 			if len(targets) != 1 {
 				continue
@@ -2694,8 +2707,18 @@ func groupFieldStores(stores []core.Edge) []core.Edge {
 // tests included, imported every file of every package any of them
 // imported, with no position. prism arch then cited a test file that never
 // imported the package as the crossing, and could not say which line.
-func goFileImportEdges(root string, pkgs []goListPackage, pkgByImport map[string]goListPackage) []core.Edge {
-	libraryFiles := func(pkg goListPackage) []string {
+//
+// files go list does not name (another module's, or left out by build tags)
+// are linked by the repository's go.mod files.
+func goFileImportEdges(root string, files []string, pkgs []goListPackage, pkgByImport map[string]goListPackage, modules *goModuleDirs) []core.Edge {
+	libraryFiles := func(fromDir, imp string) []string {
+		pkg, listed := pkgByImport[imp]
+		if !listed {
+			if dir := modules.dirOf(fromDir, imp); dir != "" {
+				return modules.files[dir]
+			}
+			return nil
+		}
 		var out []string
 		for _, name := range append(append([]string{}, pkg.GoFiles...), pkg.CgoFiles...) {
 			if rel, ok := relFile(root, filepath.Join(pkg.Dir, name)); ok {
@@ -2706,43 +2729,49 @@ func goFileImportEdges(root string, pkgs []goListPackage, pkgByImport map[string
 	}
 	var edges []core.Edge
 	fset := token.NewFileSet()
+	done := map[string]bool{}
+	link := func(from string) {
+		if done[from] {
+			return
+		}
+		done[from] = true
+		f, _ := parser.ParseFile(fset, filepath.Join(root, filepath.FromSlash(from)), nil, parser.ImportsOnly)
+		if f == nil {
+			return
+		}
+		for _, spec := range f.Imports {
+			imp, err := strconv.Unquote(spec.Path.Value)
+			if err != nil {
+				continue
+			}
+			pos := fset.Position(spec.Path.Pos())
+			lines := strconv.Itoa(pos.Line) + ":" + strconv.Itoa(pos.Column)
+			for _, to := range libraryFiles(packageDir(from), imp) {
+				if to == from {
+					continue
+				}
+				edges = append(edges, core.Edge{
+					From:       "file:" + from,
+					To:         "file:" + to,
+					Type:       core.EdgeImports,
+					Confidence: 0.98,
+					Source:     core.EvidenceSourceNative,
+					Lines:      lines,
+				})
+			}
+		}
+	}
 	for _, pkg := range pkgs {
 		names := append(append(append(append([]string{}, pkg.GoFiles...), pkg.CgoFiles...), pkg.TestGoFiles...), pkg.XTestGoFiles...)
 		for _, name := range names {
-			abs := filepath.Join(pkg.Dir, name)
-			from, ok := relFile(root, abs)
-			if !ok {
-				continue
+			if from, ok := relFile(root, filepath.Join(pkg.Dir, name)); ok {
+				link(from)
 			}
-			f, _ := parser.ParseFile(fset, abs, nil, parser.ImportsOnly)
-			if f == nil {
-				continue
-			}
-			for _, spec := range f.Imports {
-				imp, err := strconv.Unquote(spec.Path.Value)
-				if err != nil {
-					continue
-				}
-				target, ok := pkgByImport[imp]
-				if !ok {
-					continue
-				}
-				pos := fset.Position(spec.Path.Pos())
-				lines := strconv.Itoa(pos.Line) + ":" + strconv.Itoa(pos.Column)
-				for _, to := range libraryFiles(target) {
-					if to == from {
-						continue
-					}
-					edges = append(edges, core.Edge{
-						From:       "file:" + from,
-						To:         "file:" + to,
-						Type:       core.EdgeImports,
-						Confidence: 0.98,
-						Source:     core.EvidenceSourceNative,
-						Lines:      lines,
-					})
-				}
-			}
+		}
+	}
+	for _, f := range files {
+		if strings.HasSuffix(f, ".go") {
+			link(f)
 		}
 	}
 	return edges

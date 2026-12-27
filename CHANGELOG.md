@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## v0.74.2 - 2026-12-27
+
+- **Go imports are linked in every module of a repository** (`internal/native/go_modules.go`). Import edges came from `go list ./...`, which names one module's packages for one platform. A nested module's files, and those the build tags leave out, had none. The `go.mod` files now say which directory an import names. On Grafana (46 nested modules) the import edges between production packages went from 60,412 to 84,405.
+- **A package of another repository is no longer taken for the project's folder of the same name** (`goCallSiteEdges`). A call to `slugify.Slugify` of `github.com/Machiel/slugify` was recorded as a compiler-resolved call to Grafana's own `pkg/infra/slugify`, and change impact listed it as a caller. Grafana had 35 such calls between production packages that Go's import graph rules out, and now has none; calls inside nested modules, which that fallback was for, are resolved by module path.
+- **An edit rechecks the nested modules that import the package.** An incremental index found the importers through the same one-module list.
+- **ResolverVersion bumped (v78)**: an existing index rebuilds once.
+
 ## v0.74.1 - 2026-12-25
 
 - **An empty variable is not passed to a build** (`buildEnv` in `internal/native/buildopts.go`). v0.74.0 hands Maven and Gradle their own variables. Gradle takes a `GRADLE_USER_HOME` that is set and empty for the project's directory, so indexing with one wrote `caches`, `daemon` and `native` into the repository.
