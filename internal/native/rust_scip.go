@@ -309,7 +309,7 @@ func runRustAnalyzerScip(ctx context.Context, bin, root string) ([]byte, error) 
 	out := filepath.Join(tmp, "index.scip")
 	cmd := exec.CommandContext(ctx, bin, "scip", root, "--output", out)
 	cmd.Dir = root
-	cmd.Env = append(os.Environ(), "CARGO_TARGET_DIR="+rustAnalyzerTargetDir(root))
+	cmd.Env = cargoEnv(buildRunOf(withBuildOptions(ctx, root)), "CARGO_TARGET_DIR="+rustAnalyzerTargetDir(root))
 	if log, err := cmd.CombinedOutput(); err != nil {
 		return nil, fmt.Errorf("%w: %s", err, lastLine(string(log)))
 	}

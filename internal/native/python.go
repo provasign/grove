@@ -27,27 +27,29 @@ func (pythonAnalyzer) Available(_ context.Context, root string) Availability {
 }
 
 func (pythonAnalyzer) Analyze(ctx context.Context, req Request) Result {
-	filesJSON, err := jsonMarshal(req.Files)
-	if err != nil {
-		return Result{Diagnostics: []string{"failed to encode file list: " + err.Error()}}
-	}
 	name := firstExistingExecutable("python3", "python")
 	// -I (isolated): python -c puts the working directory, the repository,
 	// first on sys.path, so a repository file named json.py or ast.py was
-	// imported in place of the standard library (SEC-01). The script reads
-	// the root from os.getcwd() and inserts it for resolution only.
+	// imported in place of the standard library (SEC-01). The root is never
+	// on sys.path either: the interpreter imports more of its library as it
+	// goes (ast.parse on an invalid escape warns, and showing the warning
+	// imports linecache or tokenize), and found the repository's there. It
+	// is an argument to PathFinder, which only looks for files.
 	cmd := exec.CommandContext(ctx, name, "-I", "-c", `
-import ast, functools, json, os, sys
+import ast, functools, json, os, sys, warnings
 from importlib.machinery import PathFinder
 root = os.getcwd()
-files = json.loads(os.environ.get("GROVE_FILES", "[]"))
+request = json.load(sys.stdin)
+files = request["files"]
 # Incremental run: parse only these files (the changed files' directories);
 # the full list above still drives module resolution.
-only = json.loads(os.environ.get("GROVE_ONLY", "null"))
-sys.path.insert(0, root)
+only = request.get("only")
+warnings.simplefilter("ignore")
+search_path = [root] + sys.path
 edges = []
 calls = []
 types = []
+skipped = []
 file_set = set(files)
 def local_module_file(rel, module, level):
     if not module and not level:
@@ -149,7 +151,7 @@ def find_spec_no_import(mod):
     # which executes the repository's __init__.py at index time. Walk the
     # dotted path with PathFinder instead: pure filesystem resolution, no
     # code from the indexed repo ever runs.
-    path = None
+    path = search_path
     spec = None
     for part in mod.split("."):
         try:
@@ -243,28 +245,27 @@ for rel in (only if only is not None else files):
                 # Calls are resolved by the graph's receiver-aware resolver.
                 # A name-only match here is not native binding evidence.
             self.generic_visit(node)
-    Visitor().visit(tree)
-print(json.dumps({"edges": edges, "calls": calls, "types": types}))
+    try:
+        Visitor().visit(tree)
+    except RecursionError:
+        skipped.append(rel)
+print(json.dumps({"edges": edges, "calls": calls, "types": types, "skipped": skipped}))
 `)
 	cmd.Dir = req.Root
-	// PYTHONSAFEPATH=1 disables Python's implicit prepend of the `-c` working
-	// directory ('') to sys.path. Without it, cmd.Dir=req.Root means a repo
-	// that ships its own ast.py / json.py at the root SHADOWS this script's
-	// own stdlib imports (line "import ast, json, os, sys") and executes
-	// attacker code at index time. The script's later explicit
-	// sys.path.insert(root) for PathFinder resolution is unaffected — and
-	// PathFinder only resolves paths, it never imports/executes repo modules.
-	// appendEnv also scrubs grove's secrets from the subprocess environment.
-	env := []string{"GROVE_FILES=" + string(filesJSON), "PYTHONSAFEPATH=1"}
+	// PYTHONSAFEPATH=1 keeps the working directory off sys.path as well, for
+	// a Python whose -I does not. The environment is the scrubbed one. The
+	// file lists go in on standard input: Linux allows one environment
+	// variable 128 KB, about 2,900 file names.
 	only, scopedDirs := pythonScope(req)
-	if only != nil {
-		b, err := jsonMarshal(only)
-		if err != nil {
-			return Result{Diagnostics: []string{"failed to encode scoped file list: " + err.Error()}}
-		}
-		env = append(env, "GROVE_ONLY="+string(b))
+	input, err := jsonMarshal(struct {
+		Files []string `json:"files"`
+		Only  []string `json:"only"`
+	}{append([]string{}, req.Files...), only})
+	if err != nil {
+		return Result{Diagnostics: []string{"failed to encode file list: " + err.Error()}}
 	}
-	cmd.Env = appendEnv(env...)
+	cmd.Stdin = strings.NewReader(string(input))
+	cmd.Env = appendEnv("PYTHONSAFEPATH=1", "PYTHONIOENCODING=utf-8")
 	out, err := cmd.Output()
 	if err != nil {
 		return Result{Diagnostics: []string{name + " failed: " + err.Error()}}
@@ -289,6 +290,7 @@ print(json.dumps({"edges": edges, "calls": calls, "types": types}))
 			ToName      string `json:"toName"`
 			LocalImport bool   `json:"localImport"`
 		} `json:"types"`
+		Skipped []string `json:"skipped"`
 	}
 	if err := unmarshalJSON(out, &payload); err != nil {
 		return Result{Diagnostics: []string{"python resolver JSON decode failed: " + err.Error()}}
@@ -352,6 +354,9 @@ print(json.dumps({"edges": edges, "calls": calls, "types": types}))
 			name + " resolved " + itoa(len(payload.Calls)) + " native call candidate(s)",
 			name + " resolved " + itoa(len(payload.Types)) + " native type-use candidate(s)",
 		},
+	}
+	if len(payload.Skipped) > 0 {
+		res.Diagnostics = append(res.Diagnostics, name+" could not follow "+itoa(len(payload.Skipped))+" file(s) nested too deeply: "+strings.Join(payload.Skipped, ", "))
 	}
 	if scopedDirs != nil {
 		res.Partial = map[string][]string{"python": scopedDirs}

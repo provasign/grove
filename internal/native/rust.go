@@ -57,9 +57,26 @@ type cargoMetadata struct {
 	} `json:"resolve"`
 }
 
+// cargoMetadataCommand asks cargo what the workspace holds. cargo is
+// usually rustup's proxy, which runs the cargo that rust-toolchain.toml in
+// the working directory names, a path in the repository included, and cargo
+// itself reads .cargo/config.toml from there. Untrusted mode runs it from
+// a directory outside the repository, so neither is found.
+func cargoMetadataCommand(ctx context.Context, root string) *exec.Cmd {
+	args := []string{"metadata", "--format-version=1", "--no-deps", "--locked"}
+	dir := root
+	if untrustedMode(root) {
+		args = append(args, "--offline", "--manifest-path", filepath.Join(root, "Cargo.toml"))
+		dir = neutralNodeCWD()
+	}
+	cmd := exec.CommandContext(ctx, "cargo", args...)
+	cmd.Dir = dir
+	cmd.Env = cargoEnv(buildRunOf(withBuildOptions(ctx, root)))
+	return cmd
+}
+
 func (rustAnalyzer) Analyze(ctx context.Context, req Request) Result {
-	cmd := exec.CommandContext(ctx, "cargo", "metadata", "--format-version=1", "--no-deps", "--locked")
-	cmd.Dir = req.Root
+	cmd := cargoMetadataCommand(ctx, req.Root)
 	out, err := cmd.Output()
 	if err != nil {
 		return Result{Diagnostics: []string{"cargo metadata failed: " + err.Error()}}

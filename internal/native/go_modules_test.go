@@ -102,7 +102,7 @@ func TestGoCallIntoAForeignPackageStaysOutside(t *testing.T) {
 	}
 	own := core.SymbolRecord{ID: "infra/slugify/s.go::Slugify@1", FilePath: "infra/slugify/s.go", Language: "go", Kind: core.KindFunction, Name: "Slugify"}
 	dirs := map[string][]string{"example.com/top/infra/slugify": {"infra/slugify"}}
-	if edges := goCallSiteEdges([]core.SymbolRecord{caller}, []core.SymbolRecord{caller, own}, dirs); len(edges) != 0 {
+	if edges := goCallSiteEdges([]core.SymbolRecord{caller}, []core.SymbolRecord{caller, own}, dirs, nil); len(edges) != 0 {
 		t.Fatalf("a foreign package's function was taken for the project's: %+v", edges)
 	}
 }

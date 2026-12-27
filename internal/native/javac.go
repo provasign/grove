@@ -2310,10 +2310,10 @@ func javaWorkerEnabled() bool { return os.Getenv("GROVE_JAVA_WORKER") != "0" }
 func javaWorkerFor(root string, j *jdk) *residentWorker {
 	return residentWorkerFor("java\x00"+root+"\x00"+j.java, root, javaPayloadSentinel, func() *exec.Cmd {
 		// The single-file launcher compiles the resolver once at startup,
-		// so the source can live in a stable temp path for the worker.
-		src := filepath.Join(os.TempDir(), "grove-javac-resolver-"+shortHash(javacResolverSource)+".java")
-		if _, err := os.Stat(src); err != nil {
-			_ = os.WriteFile(src, []byte(javacResolverSource), 0o600)
+		// so the source can live in a stable path for the worker.
+		src, err := privateScript("grove-javac-resolver", ".java", javacResolverSource)
+		if err != nil {
+			src = filepath.Join(os.DevNull, "no-place-for-the-resolver") // the launch fails and is reported
 		}
 		cmd := exec.Command(j.java, "-Xss8m", src, "--serve")
 		cmd.Dir = os.TempDir()

@@ -7,6 +7,8 @@ import (
 	"strings"
 
 	"golang.org/x/mod/modfile"
+
+	"github.com/provasign/grove/internal/core"
 )
 
 // goModuleDirs places the repository's Go packages by the go.mod files in
@@ -80,6 +82,50 @@ func (m *goModuleDirs) dirOf(fromDir, imp string) string {
 		}
 	}
 	return ""
+}
+
+// matches reports whether dir is the package imp names in a file of fromDir:
+// the one of that file's own module when several modules have the name.
+func (m *goModuleDirs) matches(fromDir, dir, imp string, listed map[string][]string) bool {
+	if m != nil {
+		if own := m.dirOf(fromDir, imp); own != "" {
+			return own == dir
+		}
+	}
+	return goDirMatchesImport(dir, imp, listed)
+}
+
+// dropForeign removes the edges that lead from a file to another module's
+// package of a name its own module has. The type checker finds a package by
+// import path, and with a copy of a module in the repository the path names
+// two.
+func (m *goModuleDirs) dropForeign(edges []core.Edge) []core.Edge {
+	shared := map[string]string{} // package directory -> its import path, when several have it
+	for imp, dirs := range m.dirs {
+		if len(dirs) > 1 {
+			for _, d := range dirs {
+				shared[d] = imp
+			}
+		}
+	}
+	if len(shared) == 0 {
+		return edges
+	}
+	dirOfID := func(id string) string {
+		file, _, _ := strings.Cut(strings.TrimPrefix(id, "file:"), "::")
+		return packageDir(file)
+	}
+	kept := edges[:0]
+	for _, e := range edges {
+		from, to := dirOfID(e.From), dirOfID(e.To)
+		if imp, ok := shared[to]; ok && from != to {
+			if own := m.dirOf(from, imp); own != "" && own != to {
+				continue
+			}
+		}
+		kept = append(kept, e)
+	}
+	return kept
 }
 
 // extend adds the packages listed does not name, and returns the result.

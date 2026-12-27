@@ -512,7 +512,7 @@ type tomlPackage struct {
 func tomlPackages(data []byte) []tomlPackage {
 	var out []tomlPackage
 	var cur *tomlPackage
-	inPackage := false
+	inPackage, inSource := false, false
 	arrayKey := ""
 	for _, raw := range strings.Split(string(data), "\n") {
 		line := strings.TrimSpace(strings.TrimRight(raw, "\r"))
@@ -537,9 +537,18 @@ func tomlPackages(data []byte) []tomlPackage {
 		}
 		if strings.HasPrefix(line, "[") {
 			inPackage = line == "[[package]]"
+			// poetry.lock states where a package comes from in a table
+			// of its own.
+			inSource = line == "[package.source]" && cur != nil
 			if inPackage {
 				out = append(out, tomlPackage{fields: map[string]string{}, arrays: map[string][]string{}})
 				cur = &out[len(out)-1]
+			}
+			continue
+		}
+		if inSource {
+			if key, value, ok := strings.Cut(line, "="); ok {
+				cur.fields["source."+strings.TrimSpace(key)] = strings.TrimSpace(value)
 			}
 			continue
 		}
@@ -634,8 +643,11 @@ func resolvedComposer(dir, scope string) []Resolved {
 		return nil
 	}
 	type composerPkg struct {
-		Name     string `json:"name"`
-		Version  string `json:"version"`
+		Name    string `json:"name"`
+		Version string `json:"version"`
+		Dist    struct {
+			Type string `json:"type"`
+		} `json:"dist"`
 		Autoload struct {
 			PSR4 map[string]json.RawMessage `json:"psr-4"`
 			PSR0 map[string]json.RawMessage `json:"psr-0"`
@@ -668,8 +680,12 @@ func resolvedComposer(dir, scope string) []Resolved {
 				}
 			}
 			sort.Strings(provides)
-			out = append(out, Resolved{Scope: scope, Ecosystem: "composer", Name: p.Name, Version: strings.TrimPrefix(p.Version, "v"),
-				Evidence: evidence, Source: source, Direct: direct[p.Name], Dev: i == 1, Provides: provides, Note: note})
+			r := Resolved{Scope: scope, Ecosystem: "composer", Name: p.Name, Version: strings.TrimPrefix(p.Version, "v"),
+				Evidence: evidence, Source: source, Direct: direct[p.Name], Dev: i == 1, Provides: provides, Note: note}
+			if p.Dist.Type == "path" {
+				r.Local, r.Note = true, "built from a local directory"
+			}
+			out = append(out, r)
 		}
 	}
 	return out
@@ -689,11 +705,15 @@ func resolvedComposer(dir, scope string) []Resolved {
 func resolvedPython(dir, scope string, asIndexed bool) []Resolved {
 	direct := directNames(dir)["pypi"]
 	var out []Resolved
-	add := func(name, version, file string, ev string, dev bool) {
+	add := func(name, version, file string, ev string, dev bool) *Resolved {
 		n := normalizePyName(name)
 		out = append(out, Resolved{Scope: scope, Ecosystem: "pypi", Name: n, Version: version, Evidence: ev,
 			Source: joinScope(scope, file), Direct: direct[n], Dev: dev})
+		return &out[len(out)-1]
 	}
+	// local marks a package built from a directory or a file: its name is
+	// the project's own, and no registry or advisory service has it.
+	local := func(r *Resolved) { r.Local, r.Note = true, "built from a local directory or file" }
 	for _, file := range []string{"poetry.lock", "uv.lock"} {
 		data, err := os.ReadFile(filepath.Join(dir, file))
 		if err != nil {
@@ -704,8 +724,12 @@ func resolvedPython(dir, scope string, asIndexed bool) []Resolved {
 			if strings.Contains(src, "editable") || strings.Contains(src, "virtual") {
 				continue // the project itself, or a workspace member
 			}
-			add(tomlString(p.fields["name"]), tomlString(p.fields["version"]), file, EvidenceLocked,
+			r := add(tomlString(p.fields["name"]), tomlString(p.fields["version"]), file, EvidenceLocked,
 				tomlString(p.fields["category"]) == "dev")
+			kind := tomlString(p.fields["source.type"])
+			if kind == "directory" || kind == "file" || tomlField(src, "directory") != "" || tomlField(src, "path") != "" {
+				local(r)
+			}
 		}
 		break
 	}
@@ -716,12 +740,17 @@ func resolvedPython(dir, scope string, asIndexed bool) []Resolved {
 				for _, sec := range []string{"default", "develop"} {
 					var pk map[string]struct {
 						Version string `json:"version"`
+						Path    string `json:"path"`
+						File    string `json:"file"`
 					}
 					if json.Unmarshal(lock[sec], &pk) != nil {
 						continue
 					}
 					for n, p := range pk {
-						add(n, strings.TrimPrefix(p.Version, "=="), "Pipfile.lock", EvidenceLocked, sec == "develop")
+						r := add(n, strings.TrimPrefix(p.Version, "=="), "Pipfile.lock", EvidenceLocked, sec == "develop")
+						if p.Path != "" || p.File != "" && !strings.Contains(p.File, "://") || strings.HasPrefix(p.File, "file:") {
+							local(r)
+						}
 					}
 				}
 			}

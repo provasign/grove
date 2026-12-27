@@ -20,10 +20,9 @@ var tsScriptFile struct {
 	path string
 }
 
-// tsScriptEnv returns the GROVE_TS_SCRIPT variable naming a private temporary
-// copy of the resolver script: a random name with owner-only permissions,
-// never a predictable shared path another user could plant. It is written once
-// per process and again if a temp cleaner removed it under a long-lived engine.
+// tsScriptEnv returns the GROVE_TS_SCRIPT variable naming a private copy of
+// the resolver script (privateScript). It is looked for once per process and
+// written again if a cleaner removed it under a long-lived engine.
 func tsScriptEnv() (string, error) {
 	tsScriptFile.Lock()
 	defer tsScriptFile.Unlock()
@@ -32,19 +31,10 @@ func tsScriptEnv() (string, error) {
 			return "GROVE_TS_SCRIPT=" + tsScriptFile.path, nil
 		}
 	}
-	f, err := os.CreateTemp("", "grove-ts-*.js")
+	path, err := privateScript("grove-ts", ".js", tsScript)
 	if err != nil {
 		return "", err
 	}
-	if _, err := f.WriteString(tsScript); err != nil {
-		f.Close()
-		os.Remove(f.Name())
-		return "", err
-	}
-	if err := f.Close(); err != nil {
-		os.Remove(f.Name())
-		return "", err
-	}
-	tsScriptFile.path = f.Name()
+	tsScriptFile.path = path
 	return "GROVE_TS_SCRIPT=" + tsScriptFile.path, nil
 }

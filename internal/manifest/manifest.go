@@ -95,6 +95,10 @@ func Scan(root string) Result {
 		kept = append(kept, q)
 	}
 	r.Requires = kept
+	for i := range kept {
+		q := &kept[i]
+		q.Version, q.Evidence = redactURLs(q.Version), redactURLs(q.Evidence)
+	}
 	sort.SliceStable(r.Requires, func(i, j int) bool {
 		a, b := r.Requires[i], r.Requires[j]
 		if a.Ecosystem != b.Ecosystem {

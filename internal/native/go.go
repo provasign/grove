@@ -375,13 +375,13 @@ func (goAnalyzer) Analyze(ctx context.Context, req Request) Result {
 	if exportDiag != "" {
 		semanticDiagnostics = append(semanticDiagnostics, exportDiag)
 	}
-	edges = append(edges, semanticEdges...)
+	edges = append(edges, modules.dropForeign(semanticEdges)...)
 	// The two passes below read source text, so they reach the packages of
 	// nested modules, which the type-checked pass above has no listing for.
 	projectDirs := modules.extend(pkgDirsByImport)
-	callSiteEdges := goCallSiteEdges(semSymbols, req.Symbols, projectDirs)
+	callSiteEdges := goCallSiteEdges(semSymbols, req.Symbols, projectDirs, modules)
 	edges = append(edges, callSiteEdges...)
-	typeUseEdges := goTypeUseEdges(ctx, semSymbols, req.Symbols, projectDirs)
+	typeUseEdges := goTypeUseEdges(ctx, semSymbols, req.Symbols, projectDirs, modules)
 	edges = append(edges, typeUseEdges...)
 
 	head := []string{"go list resolved " + itoa(len(pkgs)) + " package(s)"}
@@ -2014,7 +2014,7 @@ func lastPathSegment(path string) string {
 
 // goCallSiteEdges resolves call sites for callers against the FULL symbol
 // index — callers may be scoped to changed packages, targets live anywhere.
-func goCallSiteEdges(callers, all []core.SymbolRecord, pkgDirsByImport map[string][]string) []core.Edge {
+func goCallSiteEdges(callers, all []core.SymbolRecord, pkgDirsByImport map[string][]string, modules *goModuleDirs) []core.Edge {
 	idx := newGoNativeIndex(all)
 	var edges []core.Edge
 	seen := map[string]bool{}
@@ -2041,7 +2041,7 @@ func goCallSiteEdges(callers, all []core.SymbolRecord, pkgDirsByImport map[strin
 					continue
 				}
 				for _, symbol := range idx.funcsByName[name] {
-					if goDirMatchesImport(packageDir(symbol.FilePath), imp, pkgDirsByImport) {
+					if modules.matches(packageDir(caller.FilePath), packageDir(symbol.FilePath), imp, pkgDirsByImport) {
 						targets = append(targets, symbol)
 					}
 				}
@@ -2112,7 +2112,7 @@ func goDirMatchesImport(dir, imp string, pkgDirsByImport map[string][]string) bo
 	return false
 }
 
-func goImportScope(caller core.SymbolRecord, idx *goNativeIndex, pkgDirsByImport map[string][]string) map[string]bool {
+func goImportScope(caller core.SymbolRecord, idx *goNativeIndex, pkgDirsByImport map[string][]string, modules *goModuleDirs) map[string]bool {
 	scope := map[string]bool{caller.FilePath: true}
 	for _, file := range idx.filesByDir[packageDir(caller.FilePath)] {
 		scope[file] = true
@@ -2122,7 +2122,7 @@ func goImportScope(caller core.SymbolRecord, idx *goNativeIndex, pkgDirsByImport
 			imp = path
 		}
 		for dir, files := range idx.filesByDir {
-			if !goDirMatchesImport(dir, imp, pkgDirsByImport) {
+			if !modules.matches(packageDir(caller.FilePath), dir, imp, pkgDirsByImport) {
 				continue
 			}
 			for _, file := range files {
@@ -2145,7 +2145,7 @@ var goQualifiedIdentRe = regexp.MustCompile(`\b([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-
 // goTypeUseEdges resolves type references for callers against the FULL
 // symbol index — callers may be scoped to changed packages, but their
 // targets live anywhere in the repo.
-func goTypeUseEdges(ctx context.Context, callers, all []core.SymbolRecord, pkgDirsByImport map[string][]string) []core.Edge {
+func goTypeUseEdges(ctx context.Context, callers, all []core.SymbolRecord, pkgDirsByImport map[string][]string, modules *goModuleDirs) []core.Edge {
 	idx := newGoNativeIndex(all)
 	if len(idx.typesByName) == 0 {
 		return nil
@@ -2156,7 +2156,7 @@ func goTypeUseEdges(ctx context.Context, callers, all []core.SymbolRecord, pkgDi
 		if caller.Language != "go" || !callableKind(caller.Kind) || caller.RawText == "" {
 			continue
 		}
-		scope := goImportScope(caller, idx, pkgDirsByImport)
+		scope := goImportScope(caller, idx, pkgDirsByImport, modules)
 		stripped := maskCode("go", caller.RawText)
 		emit := func(target core.SymbolRecord) {
 			if target.ID == caller.ID {
@@ -2175,7 +2175,7 @@ func goTypeUseEdges(ctx context.Context, callers, all []core.SymbolRecord, pkgDi
 				continue
 			}
 			for _, target := range idx.typesByName[match[2]] {
-				if goDirMatchesImport(packageDir(target.FilePath), imp, pkgDirsByImport) {
+				if modules.matches(packageDir(caller.FilePath), packageDir(target.FilePath), imp, pkgDirsByImport) {
 					emit(target)
 				}
 			}
@@ -2713,10 +2713,13 @@ func groupFieldStores(stores []core.Edge) []core.Edge {
 func goFileImportEdges(root string, files []string, pkgs []goListPackage, pkgByImport map[string]goListPackage, modules *goModuleDirs) []core.Edge {
 	libraryFiles := func(fromDir, imp string) []string {
 		pkg, listed := pkgByImport[imp]
-		if !listed {
-			if dir := modules.dirOf(fromDir, imp); dir != "" {
+		if dir := modules.dirOf(fromDir, imp); dir != "" {
+			// A nested copy of a module keeps its name: its files import
+			// their own packages, not the root's of that name.
+			if own, ok := relFile(root, pkg.Dir); !listed || !ok || own != dir {
 				return modules.files[dir]
 			}
+		} else if !listed {
 			return nil
 		}
 		var out []string

@@ -104,7 +104,7 @@ func (w *rustLSP) alive() bool {
 func (w *rustLSP) start() error {
 	cmd := exec.Command(w.bin)
 	cmd.Dir = w.root
-	cmd.Env = append(os.Environ(), "CARGO_TARGET_DIR="+rustAnalyzerTargetDir(w.root))
+	cmd.Env = cargoEnv(buildRunOf(withBuildOptions(context.Background(), w.root)), "CARGO_TARGET_DIR="+rustAnalyzerTargetDir(w.root))
 	w.errText = &limitedBuffer{buf: &bytes.Buffer{}, max: 8 << 10}
 	cmd.Stderr = w.errText
 	cmd.WaitDelay = 2 * time.Second // see residentWorker.startLocked

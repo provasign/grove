@@ -99,6 +99,15 @@ func ScanGraphRepository(root string) ([]GraphEdge, []GraphGap) {
 		g.vcpkgGraph(dir, scope)
 	}
 	g.coverResolved()
+	for i := range g.edges {
+		e := &g.edges[i]
+		redactNode(&e.From)
+		redactNode(&e.To)
+		e.Note = redactURLs(e.Note)
+	}
+	for i := range g.gaps {
+		g.gaps[i].Reason = redactURLs(g.gaps[i].Reason)
+	}
 	sort.SliceStable(g.edges, func(i, j int) bool {
 		a, b := g.edges[i], g.edges[j]
 		if a.Scope != b.Scope {

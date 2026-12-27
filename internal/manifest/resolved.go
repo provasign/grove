@@ -188,6 +188,9 @@ func scanResolved(root string, followWork bool) []Resolved {
 	if !followWork {
 		out = dropNamedOwn(out, own)
 	}
+	for i := range out {
+		redactResolved(&out[i])
+	}
 	sort.SliceStable(out, func(i, j int) bool {
 		a, b := out[i], out[j]
 		if a.Scope != b.Scope {

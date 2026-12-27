@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+## v0.74.3 - 2026-12-27
+
+Security fixes from a review of the whole engine. Update if you index repositories you do not trust, or share what Grove reads of their dependencies.
+
+- **Untrusted mode runs no Python file of the repository** (`internal/native/python.go`). The repository was on `sys.path`, and the interpreter imports more of its library while it works: a source line with an invalid escape made it load `tokenize.py` or `linecache.py` from the repository. Python 3.12 and later. The repository is now only searched for files.
+- **Untrusted mode does not start the cargo a repository chooses** (`cargoMetadataCommand`). rustup's cargo obeys `rust-toolchain.toml` in its working directory, which can name a program in the repository. It now starts elsewhere.
+- **cargo and rust-analyzer get no secrets** (`cargoEnv`). Both had the whole environment, and rust-analyzer runs build scripts and proc macros. They get what the tools need, `CARGO_*` and `RUSTUP_*` without tokens, and what `Config.BuildEnv` or `GROVE_BUILD_ENV` names. A crate whose build script needs another variable (`DATABASE_URL`) needs it named there.
+- **The javac helper is no longer read from a predictable name in the shared temporary directory** (`privateScript`), where another user of the machine could put a program. It and the TypeScript helper are kept in the user's cache directory and checked before use, so a run leaves no file behind.
+- **No credentials in dependency data** (`internal/manifest/redact.go`). A user name, password or credential parameter in a dependency's URL is dropped from versions, notes and qualifiers, which go into bills of materials.
+- **Packages built from a directory or a file are marked local** for uv, Poetry, Pipenv and Composer lockfiles, as they were for npm, pnpm, Yarn and Go, so nothing asks a public service about them.
+- **The Python pass takes any number of files**: the list went through one environment variable, which Linux limits to about 2,900 names. One expression nested too deeply costs that file, and no longer the pass.
+- **A copy of a Go module kept in the repository under the same name uses its own packages**, not the original's. v0.74.2 linked its imports to the original.
+- **ResolverVersion bumped (v79)**: an existing index rebuilds once.
+
 ## v0.74.2 - 2026-12-27
 
 - **Go imports are linked in every module of a repository** (`internal/native/go_modules.go`). Import edges came from `go list ./...`, which names one module's packages for one platform. A nested module's files, and those the build tags leave out, had none. The `go.mod` files now say which directory an import names. On Grafana (46 nested modules) the import edges between production packages went from 60,412 to 84,405.

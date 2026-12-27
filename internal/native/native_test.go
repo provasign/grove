@@ -1215,9 +1215,9 @@ func TestGoCallSiteEdgesResolveImportedCalls(t *testing.T) {
 		Language: "go", Kind: core.KindStruct, Name: "User",
 	}
 	pkgDirs := map[string][]string{"example.com/app/auth": {"auth"}}
-	edges := goCallSiteEdges([]core.SymbolRecord{caller, callee, user}, []core.SymbolRecord{caller, callee, user}, pkgDirs)
+	edges := goCallSiteEdges([]core.SymbolRecord{caller, callee, user}, []core.SymbolRecord{caller, callee, user}, pkgDirs, nil)
 	assertNativeEdge(t, edges, caller.ID, callee.ID, core.EdgeCalls)
-	typeEdges := goTypeUseEdges(context.Background(), []core.SymbolRecord{caller, callee, user}, []core.SymbolRecord{caller, callee, user}, pkgDirs)
+	typeEdges := goTypeUseEdges(context.Background(), []core.SymbolRecord{caller, callee, user}, []core.SymbolRecord{caller, callee, user}, pkgDirs, nil)
 	assertNativeEdge(t, typeEdges, caller.ID, user.ID, core.EdgeUsesType)
 }
 
@@ -1240,7 +1240,7 @@ func TestGoCallSiteEdgesPreferExactImportedPackage(t *testing.T) {
 		"example.com/app/auth":  {"auth"},
 		"example.com/app/other": {"other"},
 	}
-	edges := goCallSiteEdges([]core.SymbolRecord{caller, authLogin, otherLogin}, []core.SymbolRecord{caller, authLogin, otherLogin}, pkgDirs)
+	edges := goCallSiteEdges([]core.SymbolRecord{caller, authLogin, otherLogin}, []core.SymbolRecord{caller, authLogin, otherLogin}, pkgDirs, nil)
 	if len(edges) != 1 {
 		t.Fatalf("expected one edge, got %#v", edges)
 	}
@@ -1258,8 +1258,8 @@ func TestGoCallSiteEdgesHonorImportAliasMetadata(t *testing.T) {
 	user := core.SymbolRecord{ID: "auth/user.go::User@1", FilePath: "auth/user.go", Language: "go", Kind: core.KindStruct, Name: "User"}
 	all := []core.SymbolRecord{caller, login, user}
 	pkgDirs := map[string][]string{"example.com/app/auth": {"auth"}}
-	assertNativeEdge(t, goCallSiteEdges([]core.SymbolRecord{caller}, all, pkgDirs), caller.ID, login.ID, core.EdgeCalls)
-	assertNativeEdge(t, goTypeUseEdges(context.Background(), []core.SymbolRecord{caller}, all, pkgDirs), caller.ID, user.ID, core.EdgeUsesType)
+	assertNativeEdge(t, goCallSiteEdges([]core.SymbolRecord{caller}, all, pkgDirs, nil), caller.ID, login.ID, core.EdgeCalls)
+	assertNativeEdge(t, goTypeUseEdges(context.Background(), []core.SymbolRecord{caller}, all, pkgDirs, nil), caller.ID, user.ID, core.EdgeUsesType)
 }
 
 func TestGoTypeUseEdgesPreferExactImportedPackage(t *testing.T) {
@@ -1278,7 +1278,7 @@ func TestGoTypeUseEdgesPreferExactImportedPackage(t *testing.T) {
 		Language: "go", Kind: core.KindStruct, Name: "User",
 	}
 	pkgDirs := map[string][]string{"example.com/app/foo/models": {"foo/models"}}
-	edges := goTypeUseEdges(context.Background(), []core.SymbolRecord{caller}, []core.SymbolRecord{caller, wanted, wrong}, pkgDirs)
+	edges := goTypeUseEdges(context.Background(), []core.SymbolRecord{caller}, []core.SymbolRecord{caller, wanted, wrong}, pkgDirs, nil)
 	if len(edges) != 1 {
 		t.Fatalf("expected one exact-package type edge, got %#v", edges)
 	}
