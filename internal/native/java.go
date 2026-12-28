@@ -46,12 +46,12 @@ func (javaAnalyzer) Analyze(ctx context.Context, req Request) Result {
 	// reference and field access -- overloads included. An incremental run
 	// attributes only the affected packages; the text pass below follows the
 	// same scope so every other package's stored edges carry forward whole.
-	javacEdges, javacDiags, scopedDirs, declared := javacResolveScoped(ctx, req)
-	if req.ChangedFiles != nil && javacEdges == nil && javacFailed(javacDiags) {
+	javacEdges, javacDiags, scopedDirs, declared, failure := javacResolveScoped(ctx, req)
+	if req.ChangedFiles != nil && failure != "" {
 		// An incremental run whose javac pass failed reports nothing, so the
 		// indexer carries every stored Java edge forward instead of replacing
 		// them with the text pass alone.
-		return Result{Diagnostics: append([]string{"project tooling detected"}, javacDiags...)}
+		return Result{Failed: failure, NoTool: failure == noJDKReason, Diagnostics: append(diags, javacDiags...)}
 	}
 	semanticSymbols := req.Symbols
 	if len(declared) > 0 {
@@ -81,19 +81,17 @@ func (javaAnalyzer) Analyze(ctx context.Context, req Request) Result {
 	if scopedDirs != nil {
 		res.Partial = map[string][]string{"java": scopedDirs}
 	}
+	if failure != "" {
+		// A full run: what the text pass found, beside the compiler's edges
+		// of an earlier run, and another full run when one is due.
+		res.Unfinished, res.NoTool = failure, failure == noJDKReason
+		res.Partial = map[string][]string{"java": {}}
+	}
 	return res
 }
 
-// javacFailed: the javac pass did not run to completion (killed, crashed),
-// as opposed to running with compile errors tolerated.
-func javacFailed(diags []string) bool {
-	for _, d := range diags {
-		if strings.HasPrefix(d, "javac resolver failed") {
-			return true
-		}
-	}
-	return false
-}
+// noJDKReason is the failure of a Java pass that found no JDK.
+const noJDKReason = "no JDK 11+ found"
 
 type javaIndex struct {
 	typesByName  map[string][]core.SymbolRecord

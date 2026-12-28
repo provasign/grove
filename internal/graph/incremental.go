@@ -124,6 +124,9 @@ func BuildEdgesDeltaMetaWith(prevEdges []core.Edge, prevSymbols, symbols []core.
 	collectNames(symbols, semanticNew)
 
 	affected, ok := affectedCallers(idx, symbols, changedSemFiles, nameDelta)
+	for id := range reachedThroughRemoved(prevSymbols, symbols, changedFiles) {
+		affected[id] = true
+	}
 	for id := range semanticNew {
 		affected[id] = true
 	}
@@ -223,7 +226,7 @@ func BuildEdgesDeltaMetaWith(prevEdges []core.Edge, prevSymbols, symbols []core.
 
 	var prevCalls []core.Edge
 	for _, e := range prevEdges {
-		if e.Type != core.EdgeCalls && !resolverMarker(idx, e) && e.Reason != core.ReasonMemberRef {
+		if e.Type != core.EdgeCalls && !resolverMarker(e) && e.Reason != core.ReasonMemberRef {
 			continue // member refs come from the call pass (tsMemberRefEdges)
 		}
 		if e.Type == core.EdgeCalls && (e.Reason == core.ReasonFuncField ||
@@ -733,6 +736,48 @@ func affectedCallers(idx *edgeIndex, symbols []core.SymbolRecord, changedFiles m
 	return affected, true
 }
 
+// reachedThroughRemoved returns the callers that had a removed file in scope.
+// The scope rule above asks the current index, where a removed file is in
+// nobody's scope any more: an importer kept the calls it had resolved
+// through a deleted barrel file (export * from './util').
+func reachedThroughRemoved(prevSymbols, symbols []core.SymbolRecord, changedFiles map[string]bool) map[string]bool {
+	removed := map[string]bool{}
+	for i := range prevSymbols {
+		if f := prevSymbols[i].FilePath; changedFiles[f] {
+			removed[f] = true
+		}
+	}
+	for i := range symbols {
+		delete(removed, symbols[i].FilePath)
+	}
+	if len(removed) == 0 {
+		return nil
+	}
+	before := newEdgeIndex(prevSymbols)
+	reached := map[string]bool{} // file -> it had a removed file in scope
+	out := map[string]bool{}
+	for i := range symbols {
+		f := symbols[i].FilePath
+		hit, known := reached[f]
+		if !known {
+			if _, existed := before.byFile[f]; existed {
+				scope := before.importedFiles(f)
+				for r := range removed {
+					if _, ok := scope[r]; ok {
+						hit = true
+						break
+					}
+				}
+			}
+			reached[f] = hit
+		}
+		if hit {
+			out[symbols[i].ID] = true
+		}
+	}
+	return out
+}
+
 // dottedTextTouchesNames reports whether any segment of a dotted chain in
 // text (`a.b.c`) is in the lowercased name-delta set.
 func dottedTextTouchesNames(text string, nameDelta map[string]bool) bool {
@@ -817,18 +862,9 @@ func scopedCalls(idx *edgeIndex, symbols []core.SymbolRecord, sat *interfaceSati
 }
 
 // resolverMarker reports a marker the call pass itself emits per owner
-// (Python function-value flow, pyvalueflow.go): carried for unaffected
-// owners exactly like their calls. Go's markers come from the native
-// analyzer and travel with its rows.
-func resolverMarker(idx *edgeIndex, e core.Edge) bool {
-	switch e.Type {
-	case core.EdgeFuncFieldStore, core.EdgeFuncFieldCall, core.EdgeFuncSlotFlow, core.EdgeExternalRef, core.EdgeCapabilityRef, core.EdgeExternalCopy, core.EdgeCapabilityArg:
-	default:
-		return false
-	}
-	if e.Source == core.EvidenceSourceNative {
-		return false
-	}
-	path, _, _ := strings.Cut(e.From, "::")
-	return strings.HasSuffix(path, ".py") || strings.HasSuffix(path, ".pyi")
+// (Python function-value flow, pyvalueflow.go; library references in Rust,
+// Kotlin, PHP and C#, importrefs.go): carried for unaffected owners exactly
+// like their calls. A native analyzer's markers travel with its rows.
+func resolverMarker(e core.Edge) bool {
+	return core.IsMarkerEdge(e.Type) && e.Source != core.EvidenceSourceNative
 }

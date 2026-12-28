@@ -53,7 +53,7 @@ func csharpLocalTypes(idx *edgeIndex, symbol *core.SymbolRecord) map[string]stri
 				for _, cls := range csharpTypeFragments(idx, className, dirOf(symbol.FilePath)) {
 					// Top-level members only (classBody): a method's local
 					// `Foo helper = ...` or a commented-out field is not one.
-					for _, m := range csharpFieldRe.FindAllStringSubmatch(classBody(idx, cls), -1) {
+					for _, m := range classMatches(idx, csharpFieldRe, cls) {
 						if t := csBareType(m[1]); t != "" && csTypedLocal(idx, t) {
 							if _, exists := out[m[2]]; !exists {
 								out[m[2]] = t
@@ -1016,7 +1016,7 @@ func csharpTypeFragments(idx *edgeIndex, className, preferDir string) []*core.Sy
 		return nil
 	}
 	first := candidates[0]
-	if !csharpIsPartial(first) {
+	if !csharpIsPartial(idx, first) {
 		return []*core.SymbolRecord{first}
 	}
 	// Partial declarations form one type even when source generators place
@@ -1024,7 +1024,7 @@ func csharpTypeFragments(idx *edgeIndex, className, preferDir string) []*core.Sy
 	// proven partial, collect every partial fragment of that name.
 	out := make([]*core.SymbolRecord, 0, len(fallback))
 	for _, cand := range fallback {
-		if csharpIsPartial(cand) {
+		if csharpIsPartial(idx, cand) {
 			out = append(out, cand)
 		}
 	}
@@ -1035,8 +1035,10 @@ func csharpTypeFragments(idx *edgeIndex, className, preferDir string) []*core.Sy
 // matches, never a concatenation: `Signature + "\n" + RawText` copied the
 // whole class body per call, and this runs per symbol per local type —
 // 42% of the resolve-phase heap on a 4,800-file C# corpus.
-func csharpIsPartial(s *core.SymbolRecord) bool {
-	return csharpPartialRe.MatchString(s.Signature) || csharpPartialRe.MatchString(s.RawText)
+func csharpIsPartial(idx *edgeIndex, s *core.SymbolRecord) bool {
+	return memoized(idx, csharpPartialRe, s.ID, func() bool {
+		return csharpPartialRe.MatchString(s.Signature) || csharpPartialRe.MatchString(s.RawText)
+	})
 }
 
 func csharpBaseList(text string) []string {

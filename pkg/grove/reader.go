@@ -550,10 +550,15 @@ type IndexState struct {
 	Finished string // RFC 3339 time the last run finished; "" while one is running
 	Linked   string // LinkedDigest of the linked repositories the last run was given
 	Resolver string // resolver version that wrote the edges
+	// Unfinished: the last run is still going, failed, or was cut short, so
+	// callers and imports may be missing. The next Index puts it right.
+	Unfinished bool
 	// NativeComplete names the compiler passes that have completed on this
 	// index ("go", "java", "js-ts", ...). A language whose pass has not run
 	// was resolved by name only, and holds no compiler-resolved external
-	// references: their absence then means "not analysed", not "none".
+	// references: their absence then means "not analysed", not "none". One
+	// that has not got through the latest changes (it failed, or ran out of
+	// time) is left out until it has.
 	NativeComplete []string
 	// Languages names the languages of the indexed files ("go", "java",
 	// "kotlin", ...), sorted.
@@ -596,8 +601,14 @@ func (r *Reader) State(ctx context.Context) IndexState {
 	st.Resolver, _, _ = r.st.GetMeta(ctx, "resolver-version")
 	if raw, ok, _ := r.st.GetMeta(ctx, core.MetaNativeComplete); ok && raw != "" {
 		_ = json.Unmarshal([]byte(raw), &st.NativeComplete)
+		if owes := index.NativeOwing(ctx, r.st); len(owes) > 0 {
+			st.NativeComplete = slices.DeleteFunc(st.NativeComplete, func(name string) bool { return owes[name] })
+		}
 	}
 	st.Languages, _ = r.st.IndexedLanguages(ctx)
+	left, err := index.Unfinished(ctx, r.st)
+	phase, _, _ := r.st.GetMeta(ctx, core.MetaIndexPhase)
+	st.Unfinished = err != nil || left || st.Finished == "" || strings.HasPrefix(phase, "failed")
 	return st
 }
 

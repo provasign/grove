@@ -3,7 +3,10 @@
 package native
 
 import (
+	"os"
 	"os/exec"
+	"path/filepath"
+	"strings"
 	"syscall"
 )
 
@@ -24,4 +27,38 @@ func killProcessTree(cmd *exec.Cmd) {
 	}
 	_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 	_ = cmd.Process.Kill()
+}
+
+// killWithChildren kills the processes pid started. The list is read before
+// pid itself is killed: afterwards its children have another parent.
+func killWithChildren(pid int) {
+	for _, child := range descendants(processTable(), pid) {
+		_ = syscall.Kill(child, syscall.SIGKILL)
+	}
+}
+
+// processTable is every process as a "pid ppid" line, from /proc where there
+// is one (a container may have no ps) and from ps otherwise.
+func processTable() string {
+	if stats, _ := filepath.Glob("/proc/[0-9]*/stat"); len(stats) > 0 {
+		var b strings.Builder
+		for _, f := range stats {
+			data, err := os.ReadFile(f)
+			if err != nil {
+				continue
+			}
+			// "pid (name) state ppid ...", and the name may hold anything.
+			text := string(data)
+			end := strings.LastIndexByte(text, ')')
+			if end < 0 {
+				continue
+			}
+			if after := strings.Fields(text[end+1:]); len(after) > 1 {
+				b.WriteString(filepath.Base(filepath.Dir(f)) + " " + after[1] + "\n")
+			}
+		}
+		return b.String()
+	}
+	out, _ := exec.Command("ps", "-A", "-o", "pid=,ppid=").Output()
+	return string(out)
 }

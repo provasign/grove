@@ -541,6 +541,22 @@ func tsLocalTypesAt(localTypes map[string]string, callee string, rel int) map[st
 	return out
 }
 
+// tsModuleVariableTypes types a file's module-level variables.
+func tsModuleVariableTypes(idx *edgeIndex, file string) map[string]string {
+	return memoized(idx, "ts-module-variables", file, func() map[string]string {
+		out := map[string]string{}
+		for _, v := range idx.byFile[file] {
+			if v.ParentSymbol != "" || (v.Kind != core.KindVariable && v.Kind != core.KindConst) {
+				continue
+			}
+			if name, typ := tsDeclaredType(idx, v.FilePath, v.Signature); name == v.Name && typ != "" {
+				out[name] = typ
+			}
+		}
+		return out
+	})
+}
+
 // tsLocalTypes infers identifier → type name for one TS/JS callable.
 func tsLocalTypes(idx *edgeIndex, symbol *core.SymbolRecord) map[string]string {
 	out := map[string]string{}
@@ -549,13 +565,8 @@ func tsLocalTypes(idx *edgeIndex, symbol *core.SymbolRecord) map[string]string {
 	// `const pending = new WeakMap()` makes pending.get(o) a WeakMap call,
 	// not the repository's only get (zod rewriteKeyNames, 2026-10-14).
 	if idx != nil {
-		for _, v := range idx.byFile[symbol.FilePath] {
-			if v.ParentSymbol != "" || (v.Kind != core.KindVariable && v.Kind != core.KindConst) {
-				continue
-			}
-			if name, typ := tsDeclaredType(idx, v.FilePath, v.Signature); name == v.Name && typ != "" {
-				out[name] = typ
-			}
+		for name, typ := range tsModuleVariableTypes(idx, symbol.FilePath) {
+			out[name] = typ
 		}
 	}
 
@@ -662,7 +673,7 @@ func tsCollectionFieldElementTypes(idx *edgeIndex, className, preferFile string)
 		}
 		// Top-level members only (classBody): a comment or a method-local
 		// `items: Set<Bar>` is not the field's declaration.
-		for _, match := range tsCollectionFieldRe.FindAllStringSubmatch(classBody(idx, cand), -1) {
+		for _, match := range classMatches(idx, tsCollectionFieldRe, cand) {
 			out[match[1]] = tsAliasType(idx, cand.FilePath, match[2])
 		}
 		break
@@ -931,7 +942,7 @@ func csClassFieldTypes(idx *edgeIndex, className, preferFile string, out map[str
 				if file == "" {
 					file = frag.FilePath
 				}
-				for _, m := range csharpFieldRe.FindAllStringSubmatch(classBody(idx, frag), -1) {
+				for _, m := range classMatches(idx, csharpFieldRe, frag) {
 					if t := csBareType(m[1]); t != "" && csTypedLocal(idx, t) {
 						if _, exists := out[m[2]]; !exists {
 							out[m[2]] = t

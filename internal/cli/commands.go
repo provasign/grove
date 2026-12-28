@@ -572,13 +572,17 @@ func indexRootFull(engine *parser.Engine, codeGraph *graph.CodeGraph, root strin
 	// exactly where re-resolving every caller on every edit is felt.
 	if os.Getenv("GROVE_INCREMENTAL") != "0" && codeGraph != nil && opts.PrevEdges == nil {
 		opts.PrevSymbols, opts.PrevEdges = codeGraph.BaselineRef()
+		opts.PrevGeneration = codeGraph.Generation()
 	}
 	indexedGraph, result, err := idx.IndexWithOptions(context.Background(), root, opts)
 	if err != nil {
 		return nil, err
 	}
-	symbols, edges := indexedGraph.Snapshot()
-	codeGraph.ReplaceWithStoredEdges(symbols, edges, result.FilesSeen)
+	// EdgesSnapshot, not Snapshot's edges: the next run's baseline needs the
+	// marker records too.
+	symbols, _ := indexedGraph.Snapshot()
+	codeGraph.ReplaceWithStoredEdges(symbols, indexedGraph.EdgesSnapshot(), result.FilesSeen)
+	codeGraph.SetGeneration(indexedGraph.Generation())
 	return result, nil
 }
 

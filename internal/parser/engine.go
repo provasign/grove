@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/provasign/astkit/textmask"
 	"github.com/provasign/grove/internal/core"
@@ -120,8 +121,44 @@ func (e *Engine) ExtractContent(relPath string, content []byte) ([]core.SymbolRe
 			Imports:       append([]string(nil), imports...),
 		})
 	}
+	if !utf8.ValidString(src) {
+		validText(symbols)
+	}
 	ensureUniqueIDs(symbols)
 	return symbols, nil
+}
+
+// validText replaces the bytes of a file that is not UTF-8 (Latin-1, say)
+// in the text its symbols carry, one replacement character a byte, as the
+// store does when it writes them. Resolution builds patterns from names, and
+// a pattern with a bad byte crashed the process when the symbols came
+// straight from here (a change-impact preview).
+func validText(symbols []core.SymbolRecord) {
+	fix := func(s *string) {
+		if !utf8.ValidString(*s) {
+			*s = string([]rune(*s))
+		}
+	}
+	list := func(l []string) {
+		for i := range l {
+			fix(&l[i])
+		}
+	}
+	for i := range symbols {
+		s := &symbols[i]
+		for _, f := range []*string{&s.ID, &s.Name, &s.QualifiedName, &s.Signature, &s.Docstring, &s.RawText, &s.ParentSymbol} {
+			fix(f)
+		}
+		for _, l := range [][]string{s.Imports, s.Modifiers, s.TypeParameters, s.Annotations} {
+			list(l)
+		}
+		for _, sites := range [][]core.CallSite{s.CallSites, s.AttrSites} {
+			for j := range sites {
+				fix(&sites[j].Callee)
+				list(sites[j].Args)
+			}
+		}
+	}
 }
 
 // ensureUniqueIDs disambiguates duplicate symbol IDs within one file. Parent

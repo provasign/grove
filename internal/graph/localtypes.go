@@ -56,7 +56,7 @@ func goLocalTypes(idx *edgeIndex, symbol *core.SymbolRecord) map[string]string {
 		if t := findTypeSymbol(idx, symbol); t != nil {
 			// Top-level struct fields only (classBody): a commented-out
 			// field or a nested anonymous struct's field is not one.
-			for _, m := range goStructFieldRe.FindAllStringSubmatch(classBody(idx, t), -1) {
+			for _, m := range classMatches(idx, goStructFieldRe, t) {
 				if typ := m[2]; !goTypeBlocklist[typ] && !goTypeBlocklist[m[1]] {
 					out[m[1]] = typ
 				}
@@ -330,6 +330,36 @@ func classBody(idx *edgeIndex, cls *core.SymbolRecord) string {
 		idx.classBodies.Store(cls.ID, body)
 	}
 	return body
+}
+
+type memoKey struct {
+	what any // the function or pattern the value belongs to
+	of   string
+}
+
+// memoized returns the value compute gives for (what, of), computed once per
+// index. The value is shared: callers only read it.
+func memoized[T any](idx *edgeIndex, what any, of string, compute func() T) T {
+	if idx == nil || of == "" {
+		return compute()
+	}
+	k := memoKey{what, of}
+	if v, ok := idx.memo.Load(k); ok {
+		return v.(T)
+	}
+	v := compute()
+	idx.memo.Store(k, v)
+	return v
+}
+
+// classMatches is re's submatches in the class's own body (classBody).
+func classMatches(idx *edgeIndex, re *regexp.Regexp, cls *core.SymbolRecord) [][]string {
+	if cls == nil {
+		return nil
+	}
+	return memoized(idx, re, cls.ID, func() [][]string {
+		return re.FindAllStringSubmatch(classBody(idx, cls), -1)
+	})
 }
 
 // maskedSymbolLines returns s.RawText masked (maskCode) and split into lines,

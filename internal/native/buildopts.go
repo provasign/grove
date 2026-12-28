@@ -197,6 +197,18 @@ func (r buildRun) passes(name string) bool {
 	return false
 }
 
+// passed lists the variables that are set and that PassEnv lets through.
+func (r buildRun) passed() []string {
+	var out []string
+	for _, kv := range os.Environ() {
+		if name, value, ok := strings.Cut(kv, "="); ok && value != "" && !envAllowlist[name] && r.passes(name) {
+			out = append(out, name)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
 var settingsEnvVar = regexp.MustCompile(`\$\{env\.([A-Za-z_][A-Za-z0-9_]*)\}`)
 
 // settingsEnv lists the variables the Maven settings files of this run

@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	_ "modernc.org/sqlite"
 )
@@ -79,7 +80,7 @@ func TestDeferredSpliceCheckHealsBeforeNextIndex(t *testing.T) {
 		t.Fatalf("diverged store was not healed and reported before the next index: %v", res.Native)
 	}
 	eng.indexMu.Lock()
-	eng.runPendingCheck(ctx)
+	eng.runPendingCheck(ctx, waiting(t, time.Second))
 	note := eng.spliceNote
 	eng.indexMu.Unlock()
 	if note != "" {

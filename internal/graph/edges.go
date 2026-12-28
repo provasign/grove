@@ -84,6 +84,10 @@ type edgeIndex struct {
 	// (phpClassTraitRules) under a "php-traits\x00" key prefix.
 	classBodies sync.Map
 	maskedLines sync.Map
+	// memo holds what the type inference reads off a class or a file for
+	// each of its methods alike (memoized): computed per method, a class of
+	// n methods cost n times its own size.
+	memo sync.Map // memoKey -> value
 	// tsPropMembers memoizes tspropertytypes.go lookups, each a function of
 	// the index alone: member targets ("m\x00prop\x00member"), property
 	// declarations ("d\x00prop"), masked type bodies ("b\x00id").
@@ -955,47 +959,70 @@ func creationSite(symbol *core.SymbolRecord, body string, cs core.CallSite) bool
 	if off < 0 {
 		return false
 	}
-	lines := strings.Split(body, "\n")
-	if off >= len(lines) {
+	line, ok := lineAt(body, off)
+	if !ok || !strings.Contains(line, "new") {
 		return false
 	}
-	return localFnRes.get(`\bnew\s+(?:[\w.]+\.)?` + regexp.QuoteMeta(cs.Callee) + `\s*[(<{]`).MatchString(lines[off])
+	return localFnRes.get(`\bnew\s+(?:[\w.]+\.)?` + regexp.QuoteMeta(cs.Callee) + `\s*[(<{]`).MatchString(line)
 }
 
-// declaresLocalFunction reports whether the caller's body declares a nested
-// function named name: JS/TS `function name(`, Python `def name(`, Go
-// `name := func`, Rust `fn name(`. The declaration line of the caller
-// itself (which also matches `def name(` when the caller IS name) is
-// excluded by requiring the match to start after the first line. body is the
-// caller's masked RawText (maskCode): a `def name(` in a docstring example, a
-// comment or a template literal declares nothing.
-func declaresLocalFunction(symbol *core.SymbolRecord, body, name string) bool {
-	if body == "" || name == "" {
-		return false
+// lineAt returns line n (from 0) of text.
+func lineAt(text string, n int) (string, bool) {
+	for ; n > 0; n-- {
+		i := strings.IndexByte(text, '\n')
+		if i < 0 {
+			return "", false
+		}
+		text = text[i+1:]
 	}
+	if i := strings.IndexByte(text, '\n'); i >= 0 {
+		text = text[:i]
+	}
+	return text, true
+}
+
+// localFunctionNames returns the names of the functions declared inside the
+// caller's body: JS/TS `function name(` and `const name =`, Python
+// `def name(`, Go `name := func`, Rust `fn name(`. The caller's own
+// declaration (which also matches `def name(`) is excluded by starting after
+// the first line. body is the caller's masked RawText (maskCode): a
+// `def name(` in a docstring example, a comment or a template literal
+// declares nothing. The body is read once per caller: a pattern per callee,
+// each run over the whole body, took 41 seconds on a generated function of
+// 16,000 calls.
+func localFunctionNames(symbol *core.SymbolRecord, body string) map[string]bool {
+	re := localFunctionRes[symbol.Language]
 	nl := strings.IndexByte(body, '\n')
-	if nl < 0 {
-		return false
+	if re == nil || nl < 0 {
+		return nil
 	}
-	body = body[nl+1:]
-	var pat string
-	switch symbol.Language {
-	case "javascript", "typescript", "tsx":
-		pat = `(?m)^\s*(?:(?:async\s+)?function\*?\s+` + regexp.QuoteMeta(name) + `\s*\(|(?:const|let|var)\s+` + regexp.QuoteMeta(name) + `\s*=)`
-	case "python":
-		pat = `(?m)^\s*(?:async\s+)?def\s+` + regexp.QuoteMeta(name) + `\s*\(`
-	case "go":
-		pat = `(?m)^\s*` + regexp.QuoteMeta(name) + `\s*:=\s*func\b`
-	case "rust":
-		pat = `(?m)^\s*fn\s+` + regexp.QuoteMeta(name) + `\s*[(<]`
-	default:
-		return false
+	var out map[string]bool
+	for _, m := range re.FindAllStringSubmatch(body[nl+1:], -1) {
+		for _, name := range m[1:] {
+			if name == "" {
+				continue
+			}
+			if out == nil {
+				out = map[string]bool{}
+			}
+			out[name] = true
+		}
 	}
-	re := localFnRes.get(pat)
-	return re.MatchString(body)
+	return out
 }
 
-// localFnRes caches the per-name regexps declaresLocalFunction builds.
+var localFunctionRes = func() map[string]*regexp.Regexp {
+	const name = `([^\s()<>{}\[\]=:;,.]+)`
+	js := regexp.MustCompile(`(?m)^\s*(?:(?:async\s+)?function\*?\s+` + name + `\s*\(|(?:const|let|var)\s+` + name + `\s*=)`)
+	return map[string]*regexp.Regexp{
+		"javascript": js, "typescript": js, "tsx": js,
+		"python": regexp.MustCompile(`(?m)^\s*(?:async\s+)?def\s+` + name + `\s*\(`),
+		"go":     regexp.MustCompile(`(?m)^\s*` + name + `\s*:=\s*func\b`),
+		"rust":   regexp.MustCompile(`(?m)^\s*fn\s+` + name + `\s*[(<]`),
+	}
+}()
+
+// localFnRes caches the regexps built from a name in the source.
 var localFnRes = &regexpCache{m: map[string]*regexp.Regexp{}}
 
 type regexpCache struct {
@@ -1003,16 +1030,32 @@ type regexpCache struct {
 	m  map[string]*regexp.Regexp
 }
 
+// regexpCacheMax bounds the cache: a server that lives for days sees the
+// names of every repository state it indexed.
+const regexpCacheMax = 20000
+
+// get compiles pat, or returns the cached result. A name from a file that is
+// not UTF-8 is not a valid pattern; its bad bytes are written as the
+// replacement character, which is what the regexp package reads them as in
+// the text.
 func (c *regexpCache) get(pat string) *regexp.Regexp {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if re, ok := c.m[pat]; ok {
 		return re
 	}
-	re := regexp.MustCompile(pat)
+	re, err := regexp.Compile(strings.ToValidUTF8(pat, "\uFFFD"))
+	if err != nil {
+		re = matchesNothing
+	}
+	if len(c.m) >= regexpCacheMax {
+		clear(c.m)
+	}
 	c.m[pat] = re
 	return re
 }
+
+var matchesNothing = regexp.MustCompile(`[^\s\S]`)
 
 // traceCalls (GROVE_TRACE_CALLS=1) prints each call site's candidate set
 // to stderr — the first question in every resolution bug is "did the
@@ -2749,6 +2792,14 @@ func resolveSymbolCallEdges(idx *edgeIndex, symbol core.SymbolRecord, sat *inter
 			}
 			return *maskedBody
 		}
+		var localFns map[string]bool
+		localFnsRead := false
+		declaresLocalFunction := func(name string) bool {
+			if !localFnsRead {
+				localFns, localFnsRead = localFunctionNames(&symbol, codeBody()), true
+			}
+			return localFns[name]
+		}
 		var ktShapeCache map[string]string
 		var ktReceiverScopes []ktReceiverScope
 		ktScopesDone := false
@@ -2965,7 +3016,7 @@ func resolveSymbolCallEdges(idx *edgeIndex, symbol core.SymbolRecord, sat *inter
 				// constructor in scope.
 				continue
 			}
-			localDefinition := qualifier == "" && symbol.Name != "<top-level>" && declaresLocalFunction(&symbol, codeBody(), calleeName)
+			localDefinition := qualifier == "" && symbol.Name != "<top-level>" && declaresLocalFunction(calleeName)
 			if localDefinition && tsFamilyLang(symbol.Language) {
 				// A nested `function run(i)` is indexed as a local symbol:
 				// the bare call binds the innermost one in scope.

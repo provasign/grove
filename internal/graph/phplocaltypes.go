@@ -206,7 +206,7 @@ func phpLocalTypes(idx *edgeIndex, symbol *core.SymbolRecord) map[string]string 
 					}
 					// Top-level members only (classBody): a commented-out
 					// property is not one.
-					for _, m := range phpPropertyRe.FindAllStringSubmatch(classBody(idx, cls), -1) {
+					for _, m := range classMatches(idx, phpPropertyRe, cls) {
 						if t := phpBareType(m[1]); t != "" {
 							if _, exists := out[m[2]]; !exists {
 								out[m[2]] = t

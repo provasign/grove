@@ -52,7 +52,7 @@ func cFamilyLocalTypes(idx *edgeIndex, symbol *core.SymbolRecord) map[string]str
 					}
 					// Top-level members only (classBody): an inline method's
 					// local or a commented-out declaration is not a field.
-					for _, m := range cppLocalDeclRe.FindAllStringSubmatch(classBody(idx, cls), -1) {
+					for _, m := range classMatches(idx, cppLocalDeclRe, cls) {
 						if t := cFamilyBareType(m[1]); t != "" {
 							if _, exists := out[m[2]]; !exists {
 								record(m[2], t)

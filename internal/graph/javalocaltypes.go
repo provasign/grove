@@ -77,24 +77,33 @@ func javaIndexedFieldType(raw string) string {
 // (classBody) then fills names with no field symbol; a method-local or a
 // commented-out declaration is never at that level.
 func javaClassFields(idx *edgeIndex, cls *core.SymbolRecord, className string, out map[string]string) {
-	if idx != nil {
-		for _, f := range idx.byFile[cls.FilePath] {
-			if f.Kind != core.KindField || (f.ParentSymbol != className && f.ParentSymbol != cls.Name && f.ParentSymbol != cls.QualifiedName) {
-				continue
-			}
-			if _, exists := out[f.Name]; exists {
-				continue
-			}
-			if t := javaBareType(javaIndexedFieldType(f.RawText)); t != "" {
-				out[f.Name] = t
+	fields := memoized(idx, "java-fields\x00"+className, cls.ID, func() map[string]string {
+		own := map[string]string{}
+		if idx != nil {
+			for _, f := range idx.byFile[cls.FilePath] {
+				if f.Kind != core.KindField || (f.ParentSymbol != className && f.ParentSymbol != cls.Name && f.ParentSymbol != cls.QualifiedName) {
+					continue
+				}
+				if _, exists := own[f.Name]; exists {
+					continue
+				}
+				if t := javaBareType(javaIndexedFieldType(f.RawText)); t != "" {
+					own[f.Name] = t
+				}
 			}
 		}
-	}
-	for _, m := range javaFieldRe.FindAllStringSubmatch(classBody(idx, cls), -1) {
-		if t := javaBareType(m[1]); t != "" {
-			if _, exists := out[m[2]]; !exists {
-				out[m[2]] = t
+		for _, m := range javaFieldRe.FindAllStringSubmatch(classBody(idx, cls), -1) {
+			if t := javaBareType(m[1]); t != "" {
+				if _, exists := own[m[2]]; !exists {
+					own[m[2]] = t
+				}
 			}
+		}
+		return own
+	})
+	for name, t := range fields {
+		if _, exists := out[name]; !exists {
+			out[name] = t
 		}
 	}
 }

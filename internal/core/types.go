@@ -167,8 +167,9 @@ type Edge struct {
 	Source     EvidenceSource `json:"source,omitempty"`
 	// Lines: the caller's call positions a compiler resolved to this
 	// target, "line:col" of the called name, comma-separated and ascending
-	// ("127:9,140:13"). Only native call edges set it (javac); a string keeps
-	// Edge comparable.
+	// ("127:9,140:13"). Marker records keep what they record here, and a
+	// used-as edge the package directories with the use (ReasonUsedAs). A
+	// string keeps Edge comparable.
 	Lines string `json:"lines,omitempty"`
 	// Reason is the resolver mechanism that produced the edge — the "why".
 	// Source names the extraction layer (astkit/heuristic/regex/native);

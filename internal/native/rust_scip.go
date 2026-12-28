@@ -49,11 +49,26 @@ import (
 // 'rust-analyzer' in official toolchain"), so each candidate must answer
 // --version.
 func rustAnalyzerBin() (string, string) {
+	if isFalse(os.Getenv("GROVE_RUST_ANALYZER")) {
+		return "", "disabled by GROVE_RUST_ANALYZER"
+	}
+	if value := strings.TrimSpace(os.Getenv("GROVE_RUST_ANALYZER")); value != "" {
+		return value, ""
+	}
+	for _, path := range rustAnalyzerCandidates() {
+		if fileExists(path) && rustAnalyzerRuns(path) {
+			return path, ""
+		}
+	}
+	return "", "rust-analyzer not found (PATH, ~/.cargo/bin, editor extensions)"
+}
+
+func rustAnalyzerCandidates() []string {
 	if value := strings.TrimSpace(os.Getenv("GROVE_RUST_ANALYZER")); value != "" {
 		if isFalse(value) {
-			return "", "disabled by GROVE_RUST_ANALYZER"
+			return nil
 		}
-		return value, ""
+		return []string{value}
 	}
 	exe := "rust-analyzer"
 	if runtime.GOOS == "windows" {
@@ -71,12 +86,40 @@ func rustAnalyzerBin() (string, string) {
 			candidates = append(candidates, matches...)
 		}
 	}
-	for _, path := range candidates {
-		if fileExists(path) && rustAnalyzerRuns(path) {
-			return path, ""
+	return candidates
+}
+
+// RustAnalyzerInput is the pseudo-name of rust-analyzer among the compiler
+// inputs. The Rust pass is useful without it, so it counts as done, and
+// installing it has to make the pass due again.
+const RustAnalyzerInput = "@rust-analyzer"
+
+// RustAnalyzerInstalled reports a rust-analyzer the Rust pass of root would
+// run, going by the files alone. rustup's proxy is always there; the
+// component is in a toolchain.
+func RustAnalyzerInstalled(root string) bool {
+	if !anyFile(root, "Cargo.toml") || untrustedMode(root) {
+		return false
+	}
+	for _, path := range rustAnalyzerCandidates() {
+		if real, err := filepath.EvalSymlinks(path); err == nil && strings.TrimSuffix(filepath.Base(real), ".exe") != "rustup" && !insideCargoBin(path) {
+			return true
 		}
 	}
-	return "", "rust-analyzer not found (PATH, ~/.cargo/bin, editor extensions)"
+	home := os.Getenv("RUSTUP_HOME")
+	if home == "" {
+		if h, err := os.UserHomeDir(); err == nil {
+			home = filepath.Join(h, ".rustup")
+		}
+	}
+	found, _ := filepath.Glob(filepath.Join(home, "toolchains", "*", "bin", "rust-analyzer*"))
+	return len(found) > 0
+}
+
+// insideCargoBin: rustup's proxies are hard links there, so a file in it
+// says nothing of the component.
+func insideCargoBin(path string) bool {
+	return filepath.Base(filepath.Dir(path)) == "bin" && filepath.Base(filepath.Dir(filepath.Dir(path))) == ".cargo"
 }
 
 var rustAnalyzerRunnable sync.Map // path -> bool
@@ -193,9 +236,38 @@ type rustScipCacheFile struct {
 	Edges   []rustCachedEdge `json:"edges"`
 	// Declared lists the files holding compiler-declared symbols.
 	Declared []string `json:"declared"`
+	// Scope is what each file says about the crate's shape (rustScopeLines),
+	// for the files that say something.
+	Scope map[string]string `json:"scope,omitempty"`
 }
 
-const rustScipCacheVersion = "3"
+const rustScipCacheVersion = "4"
+
+var rustScopeLine = regexp.MustCompile(`(?m)^[ \t]*(?:(?:pub(?:\s*\([^)]*\))?\s+)?(?:mod\s+\w+\s*;|extern\s+crate\b[^;]*;)|pub(?:\s*\([^)]*\))?\s+use\b[^;]*;)`)
+
+// rustScopeLines are the declarations of a file that decide which other
+// files belong to the crate and what they can name: mod x; pub use a::b;
+// extern crate. With one of them gone, calls in files nobody edited no
+// longer resolve.
+func rustScopeLines(root, file string) string {
+	content, err := osReadFile(filepath.Join(root, filepath.FromSlash(file)))
+	if err != nil {
+		return ""
+	}
+	return strings.Join(strings.Fields(strings.Join(rustScopeLine.FindAllString(maskCode("rust", string(content)), -1), " ")), " ")
+}
+
+func rustScopes(root string, files []string) map[string]string {
+	out := map[string]string{}
+	for _, f := range files {
+		if strings.HasSuffix(f, ".rs") {
+			if lines := rustScopeLines(root, f); lines != "" {
+				out[f] = lines
+			}
+		}
+	}
+	return out
+}
 
 func rustScipCachePath(root string) string {
 	return filepath.Join(rustAnalyzerTargetDir(root), "grove-edges.json")
@@ -203,9 +275,9 @@ func rustScipCachePath(root string) string {
 
 // saveRustScipCache records the edges of a rust-analyzer run and the files
 // holding compiler-declared symbols.
-func saveRustScipCache(root string, symbols []core.SymbolRecord, edges []core.Edge) error {
+func saveRustScipCache(root string, symbols []core.SymbolRecord, edges []core.Edge, scope map[string]string) error {
 	byID := make(map[string]*core.SymbolRecord, len(symbols))
-	file := rustScipCacheFile{Version: rustScipCacheVersion}
+	file := rustScipCacheFile{Version: rustScipCacheVersion, Scope: scope}
 	for i := range symbols {
 		s := &symbols[i]
 		byID[s.ID] = s
@@ -307,7 +379,7 @@ func runRustAnalyzerScip(ctx context.Context, bin, root string) ([]byte, error) 
 	}
 	defer os.RemoveAll(tmp)
 	out := filepath.Join(tmp, "index.scip")
-	cmd := exec.CommandContext(ctx, bin, "scip", root, "--output", out)
+	cmd := oneShot(ctx, bin, "scip", root, "--output", out)
 	cmd.Dir = root
 	cmd.Env = cargoEnv(buildRunOf(withBuildOptions(ctx, root)), "CARGO_TARGET_DIR="+rustAnalyzerTargetDir(root))
 	if log, err := cmd.CombinedOutput(); err != nil {

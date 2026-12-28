@@ -4,6 +4,9 @@ import (
 	"go/ast"
 	"go/token"
 	"go/types"
+	"slices"
+	"sort"
+	"strings"
 
 	"github.com/provasign/grove/internal/core"
 )
@@ -65,7 +68,7 @@ func goClaimedImplements(files []*ast.File, info *types.Info, currentDir string,
 		}
 		seen[key] = true
 		edges = append(edges, core.Edge{From: from.ID, To: to.ID, Type: core.EdgeImplements,
-			Confidence: 0.9, Source: core.EvidenceSourceNative, Reason: core.ReasonUsedAs})
+			Confidence: 0.9, Source: core.EvidenceSourceNative, Reason: core.ReasonUsedAs, Lines: currentDir})
 	}
 
 	var walk func(node ast.Node, results *types.Tuple)
@@ -174,6 +177,37 @@ func goClaimedImplements(files []*ast.File, info *types.Info, currentDir string,
 		walk(f, nil)
 	}
 	return edges
+}
+
+// MergeClaims joins the used-as edges of one type and interface into one
+// that names every package directory with such a use (Edge.Lines): the edge
+// starts at the type, wherever that is, but it stands only as long as one of
+// those packages still has the use.
+func MergeClaims(edges []core.Edge) []core.Edge {
+	at := map[[2]string]int{}
+	out := edges[:0]
+	for _, e := range edges {
+		if e.Reason != core.ReasonUsedAs {
+			out = append(out, e)
+			continue
+		}
+		k := [2]string{e.From, e.To}
+		i, dup := at[k]
+		if !dup {
+			at[k] = len(out)
+			out = append(out, e)
+			continue
+		}
+		dirs := strings.Split(out[i].Lines, ",")
+		for _, d := range strings.Split(e.Lines, ",") {
+			if !slices.Contains(dirs, d) {
+				dirs = append(dirs, d)
+			}
+		}
+		sort.Strings(dirs)
+		out[i].Lines = strings.Join(dirs, ",")
+	}
+	return out
 }
 
 // compositeValue is the value of a keyed element, or the element itself.

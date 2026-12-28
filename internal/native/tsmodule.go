@@ -29,7 +29,7 @@ var tsExternal struct {
 
 // tsExternalModule is the directory of a typescript package with a
 // JavaScript API outside the repository, or "".
-func tsExternalModule() string {
+func tsExternalModule(root string) string {
 	if dir := os.Getenv("GROVE_TYPESCRIPT"); dir != "" {
 		for _, d := range []string{dir, filepath.Join(dir, "typescript")} {
 			if tsUsableModule(d) {
@@ -44,7 +44,7 @@ func tsExternalModule() string {
 		tsExternal.done = true
 		if commandExists("npm") {
 			cmd := exec.Command("npm", "root", "-g")
-			cmd.Dir = neutralNodeCWD()
+			cmd.Dir = neutralNodeCWD(root)
 			cmd.Env = scrubbedEnv()
 			if out, err := cmd.Output(); err == nil {
 				tsExternal.npm = strings.TrimSpace(string(out))
@@ -74,7 +74,7 @@ func tsUsableModule(dir string) bool {
 func tsModuleFor(root string) (module string, ok bool, reason string) {
 	cwd := root
 	if untrustedMode(root) {
-		cwd = neutralNodeCWD()
+		cwd = neutralNodeCWD(root)
 	}
 	cmd := exec.Command("node", "-e", "process.stdout.write(require.resolve('typescript'))")
 	cmd.Dir = cwd
@@ -88,7 +88,7 @@ func tsModuleFor(root string) (module string, ok bool, reason string) {
 			return "", true, ""
 		}
 	}
-	if ext := tsExternalModule(); ext != "" {
+	if ext := tsExternalModule(root); ext != "" {
 		return ext, true, ""
 	}
 	switch {

@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+## v0.74.5 - 2026-12-27
+
+An index could stay wrong until `--force`: a run that was stopped, a second process, or a compiler that failed left callers out, and nothing said so. Update if you keep an MCP server running or index large repositories.
+
+- **An index run that stops halfway is finished by the next one** (`internal/index/unfinished.go`). A run replaces the changed files first and writes the edges last. Stopped in between (Ctrl-C, a caller's timeout), it left files without edges that no longer counted as changed. What a run is about to replace is now noted before it starts, and the next run works through those files again, only those. `IndexNeedsRefresh`, `CheckIntegrity` and `Reader.State` say when an index is unfinished, and `Reader.State` names the last commit that was indexed to the end.
+- **A long-lived engine notices what another process indexed** (`Indexer.Generation`). It went on answering from its own older graph, and its next index wrote the older edges back over the other's. The store now carries a number that every write changes.
+- **A long-lived engine keeps Python callbacks and library references.** The first edit of any file dropped every record of a function stored in one place and called in another, in memory and in the store. The same was true of library references in PHP, Rust, Kotlin and C#.
+- **A compiler pass that fails or runs out of time is made up for.** After the first full pass, a later failure counted as done, and the files changed in that run kept no compiler edges. They are now remembered per compiler and included in its next pass, which gets twice the time after a timeout. With no change to index, a run says what is still missing and tries again when it is due. A repository where a compiler finds nothing to resolve counts as done; it was tried again for as long as the index lived.
+- **A compiler that is missing for a while, or turned off, is made up for too.** An edit, a forced run or an upgrade without `go` or a JDK on `PATH`, or with native analysis disabled, left the index without those compiler edges after the tool was back. Installing rust-analyzer now runs the Rust pass again.
+- **Stale edges are gone after** a deleted TypeScript file that re-exported others, a nested `go.mod` added or removed, a deleted file others import, a Rust module or re-export taken out of `lib.rs`, and a Go type no longer passed as an interface it does not satisfy.
+- **A TypeScript type declared in several tests of one file keeps its uses** when the file is checked again.
+- **A call through a library interface is kept when a weaker guess for it is dropped**: gin's `w.Header()` on an `http.ResponseWriter` reaches the types that implement it. The full index lacked these; an incremental one had them.
+- **Go repositories that keep every module below the root are linked** (`services/a/go.mod`, no `go.mod` at the top). Their imports and calls had no compiler-side edges at all. They are resolved from source and the module files, without the type checker, and the index says so. Calls resolved this way now carry their positions.
+- **A build tool stops at its deadline with everything it started.** A Gradle wrapper that starts Gradle as a child held the index for as long as that child ran.
+- **A Maven or Gradle classpath that was only partly resolved is asked for again** by `--force`, and when `GROVE_BUILD_ENV` names another variable. The partial one was kept until a build file changed. Asked again, the build may use the network even where the local repository has a part, and a worse answer does not replace a better one. Every `*.gradle`, `*.gradle.kts`, `*.versions.toml` and lock file, and the code in `buildSrc` and `build-logic`, now counts as a build file.
+- **Generated files no longer take time by the square of their size** in Go, C#, C++, PHP, Java and JavaScript. One function with 16,000 calls took 41 seconds and takes under one.
+- **Lowering the edge confidence floor brings the edges back** that the old floor kept out.
+- **A file that is not UTF-8 cannot crash a change preview.**
+- **The TypeScript pass of a one-time run takes any number of files.** The list went through an environment variable, which Linux limits to about 2,900 names.
+- **Untrusted mode with `TMPDIR` inside the repository** no longer finds the repository's own `typescript`.
+- **ResolverVersion bumped (v80)**: an existing index rebuilds once, which also repairs one damaged by the above.
+
 ## v0.74.4 - 2026-12-27
 
 A bill of materials for a Python project left packages out and did not say so.

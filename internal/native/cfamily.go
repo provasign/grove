@@ -36,11 +36,11 @@ func (cFamilyAnalyzer) Analyze(ctx context.Context, req Request) Result {
 	_ = ctx
 	data, err := osReadFile(filepath.Join(req.Root, "compile_commands.json"))
 	if err != nil {
-		return Result{Diagnostics: []string{"compile_commands.json read failed: " + err.Error()}}
+		return failed("compile_commands.json read failed: " + err.Error())
 	}
 	var commands []compileCommand
 	if err := json.Unmarshal(data, &commands); err != nil {
-		return Result{Diagnostics: []string{"compile_commands.json decode failed: " + err.Error()}}
+		return failed("compile_commands.json decode failed: " + err.Error())
 	}
 	includeDirs := cIncludeDirs(req.Root, commands)
 	fileScope := fileSet(req.Files)

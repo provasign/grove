@@ -196,7 +196,7 @@ func TestRustScipCacheFollowsEditedTargets(t *testing.T) {
 	stop := core.SymbolRecord{ID: "src/util.rs::Tool.stop@a", FilePath: "src/util.rs", Language: "rust", Kind: core.KindMethod, Name: "stop", QualifiedName: "Tool.stop", Span: core.LineRange{Start: 4, End: 4}}
 	if err := saveRustScipCache(root, []core.SymbolRecord{gen, run, stop}, []core.Edge{
 		symbolEdge(gen, run, core.EdgeCalls, 0.98), symbolEdge(gen, stop, core.EdgeCalls, 0.98),
-	}); err != nil {
+	}, nil); err != nil {
 		t.Fatal(err)
 	}
 	edited := run

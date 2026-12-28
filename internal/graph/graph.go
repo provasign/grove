@@ -25,7 +25,11 @@ type CodeGraph struct {
 	mu           sync.RWMutex
 	symbols      map[string]core.SymbolRecord
 	edges        []core.Edge
+	all          []core.Edge // edges, then markers (setEdges)
 	filesIndexed int
+	// generation names the store state this graph was made from
+	// (SetGeneration); another process may have changed the store since.
+	generation string
 
 	// inbound maps node ID → indices into edges whose To is that node, so
 	// BFS traversals (Impact, TestsFor) are O(V+E) instead of scanning the
@@ -158,11 +162,9 @@ func (g *CodeGraph) install(symbols []core.SymbolRecord, edges []core.Edge, file
 			}
 			kept = append(kept, e)
 		}
-		edges = kept
-		g.markers = markers
 		g.contracts = contracts
+		g.setEdges(kept, markers)
 	}
-	g.edges = edges
 	g.filesIndexed = filesIndexed
 	// inbound and outbound key disjoint fields, so the two index builds are
 	// independent — build them concurrently (2x on the multi-million-edge
@@ -185,6 +187,34 @@ func (g *CodeGraph) install(symbols []core.SymbolRecord, edges []core.Edge, file
 	}()
 	wg.Wait()
 
+}
+
+// setEdges installs the graph's edges and marker records in one array, the
+// markers after the edges: the graph is traversed by the first part alone,
+// and the next incremental build reads the whole without a copy
+// (BaselineRef). edges and markers come from one slice filtered in place, so
+// its array has room for both. Callers hold g.mu.
+func (g *CodeGraph) setEdges(edges, markers []core.Edge) {
+	n := len(edges)
+	all := append(edges, markers...)
+	g.all = all
+	g.edges = all[:n:n]
+	g.markers = all[n:]
+}
+
+// SetGeneration records which state of the store the graph was made from
+// (see index.Indexer.Generation).
+func (g *CodeGraph) SetGeneration(gen string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.generation = gen
+}
+
+// Generation is what SetGeneration recorded, "" when nothing was.
+func (g *CodeGraph) Generation() string {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	return g.generation
 }
 
 // idsNamed returns the IDs of every symbol whose Name is exactly name, in
@@ -368,11 +398,18 @@ func mergeEdges(base, enriched []core.Edge) []core.Edge {
 		return set.static
 	}
 	out := make([]core.Edge, 0, len(ordered))
+	// joined: what the markers say where a guess for the same pair exists.
+	// The guess stands for both, unless it is dropped below: gin's
+	// w.Header() on an http.ResponseWriter reaches the test's mockWriter,
+	// and with the guess went the edge.
+	joined := map[key]core.Edge{}
 	for _, e := range append(funcFieldEdges(byKey, ordered), externalIfaceEdges(byKey, ordered)...) {
 		k := key{from: e.From, to: e.To, typ: e.Type}
 		if _, exists := byKey[k]; !exists {
 			byKey[k] = e
 			out = append(out, e)
+		} else if _, dup := joined[k]; !dup {
+			joined[k] = e
 		}
 	}
 	for _, k := range ordered {
@@ -383,6 +420,9 @@ func mergeEdges(base, enriched []core.Edge) []core.Edge {
 		// Handle::try_current callers) has only the parser's resolution;
 		// dropping every guess in an analyzed file lost those callers.
 		if e.Type == core.EdgeCalls && e.Source != core.EvidenceSourceNative && superseded(e) {
+			if j, ok := joined[k]; ok {
+				out = append(out, j)
+			}
 			continue
 		}
 		if e.Type == core.EdgeUsesType && e.Source != core.EvidenceSourceNative && typeRuledOut(e) {
@@ -889,7 +929,7 @@ func (g *CodeGraph) DropBelowConfidence(min float64) int {
 	if dropped == 0 {
 		return 0
 	}
-	g.edges = kept
+	g.setEdges(kept, g.markers)
 	g.inbound = make(map[string][]int, len(g.edges))
 	g.outbound = make(map[string][]int, len(g.edges))
 	for i := range g.edges {
@@ -899,12 +939,6 @@ func (g *CodeGraph) DropBelowConfidence(min float64) int {
 	return dropped
 }
 
-// BaselineRef returns the live symbol and edge slices WITHOUT copying, for
-// read-only baseline use by incremental edge construction (deep-copying a
-// 6M-edge monorepo graph doubles peak heap and its GC cost dwarfs the delta
-// itself). The caller must treat both slices as immutable and drop them as
-// soon as the delta completes. Symbols are materialized from the map (order
-// is irrelevant to the delta path, which indexes by ID and file).
 // SortBaselineSymbols orders symbols the way BaselineRef returns them, for
 // callers that build an incremental baseline from the store instead of a
 // resident graph.
@@ -912,6 +946,17 @@ func SortBaselineSymbols(symbols []core.SymbolRecord) {
 	sort.Slice(symbols, func(i, j int) bool { return lessSymbols(&symbols[i], &symbols[j]) })
 }
 
+// BaselineRef returns the live symbol and edge slices WITHOUT copying, for
+// read-only baseline use by incremental edge construction (deep-copying a
+// 6M-edge monorepo graph doubles peak heap and its GC cost dwarfs the delta
+// itself). The caller must treat both slices as immutable and drop them as
+// soon as the delta completes. Symbols are materialized from the map (order
+// is irrelevant to the delta path, which indexes by ID and file).
+//
+// The edges include the marker records, as the store's do: an incremental
+// build that saw none rebuilt the edges without them, and the store check
+// that follows then deleted them for good (every Python callback link, from
+// the first edit in a long-lived server).
 func (g *CodeGraph) BaselineRef() ([]core.SymbolRecord, []core.Edge) {
 	g.mu.RLock()
 	defer g.mu.RUnlock()
@@ -924,7 +969,7 @@ func (g *CodeGraph) BaselineRef() ([]core.SymbolRecord, []core.Edge) {
 	// baseline's order is an INPUT to the delta. Map order made that input
 	// vary run to run.
 	sort.Slice(symbols, func(i, j int) bool { return lessSymbols(&symbols[i], &symbols[j]) })
-	return symbols, g.edges
+	return symbols, g.all
 }
 
 func (g *CodeGraph) Snapshot() ([]core.SymbolRecord, []core.Edge) {

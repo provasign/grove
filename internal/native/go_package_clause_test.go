@@ -42,7 +42,7 @@ func TestGoEachPackageClauseIsTypeChecked(t *testing.T) {
 		sym("p.go", "Use", "", core.KindFunction, 7, 10),
 	}
 	for _, order := range [][]string{{"a_example_test.go", "p.go"}, {"p.go", "a_example_test.go"}} {
-		edges, _, _ := goSemanticEdges(context.Background(), root, order, parsed, nil, goDeps{})
+		edges, _, _, _ := goSemanticEdges(context.Background(), root, order, parsed, nil, goDeps{})
 		got := map[string]bool{}
 		for _, e := range edges {
 			if e.Type == core.EdgeCalls {

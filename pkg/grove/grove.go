@@ -176,6 +176,11 @@ type Engine struct {
 	// a query still in flight keeps the database locked (Windows:
 	// SQLITE_BUSY for the next opener).
 	bg sync.WaitGroup
+	// waitMu guards stopWaiting, which ends the background check's wait for
+	// another process's index run. That wait holds indexMu, and whoever
+	// wants indexMu has more to do than it.
+	waitMu      sync.Mutex
+	stopWaiting context.CancelFunc
 
 	mu    sync.RWMutex
 	graph *graph.CodeGraph
@@ -259,8 +264,13 @@ func (e *Engine) Close() error {
 	if e.store == nil {
 		return nil
 	}
-	e.indexMu.Lock()
-	e.runPendingCheck(context.Background())
+	e.lockIndex()
+	// Another process may be in the middle of an index: closing does not
+	// wait for it. What it writes makes this check pointless anyway.
+	waiting, stop := context.WithTimeout(context.Background(), closeCheckWait)
+	e.runPendingCheck(context.Background(), waiting)
+	stop()
+	e.pendingCheck = nil
 	if e.warmCancel != nil {
 		e.warmCancel()
 	}
@@ -270,20 +280,64 @@ func (e *Engine) Close() error {
 	return e.store.Close()
 }
 
-// runPendingCheck runs the deferred splice check, if any. Callers hold
-// indexMu. A failed check leaves the note for the next Index result; the
-// in-memory graph is unaffected either way.
-func (e *Engine) runPendingCheck(ctx context.Context) {
+// How long the deferred store check waits for another process's index run.
+const (
+	closeCheckWait    = 2 * time.Second
+	deferredCheckWait = 30 * time.Second
+)
+
+// checkInBackground runs the pending check when nobody else wants indexMu.
+func (e *Engine) checkInBackground() {
+	e.bg.Add(1)
+	go func() {
+		defer e.bg.Done()
+		e.indexMu.Lock()
+		defer e.indexMu.Unlock()
+		waiting, stop := context.WithTimeout(context.Background(), deferredCheckWait)
+		defer stop()
+		e.waitMu.Lock()
+		e.stopWaiting = stop
+		e.waitMu.Unlock()
+		e.runPendingCheck(context.Background(), waiting)
+	}()
+}
+
+// lockIndex takes indexMu, ending a background check's wait for the index
+// lock first. A check that has the lock runs to its end.
+func (e *Engine) lockIndex() {
+	for !e.indexMu.TryLock() {
+		e.waitMu.Lock()
+		if e.stopWaiting != nil {
+			e.stopWaiting()
+		}
+		e.waitMu.Unlock()
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// runPendingCheck runs the deferred splice check, if any, once it gets the
+// index lock; when another process still holds that as waiting ends, the check
+// stays pending. Callers hold indexMu. A failed check leaves the note for the next
+// Index result; the in-memory graph is unaffected either way.
+func (e *Engine) runPendingCheck(ctx, waiting context.Context) {
 	check := e.pendingCheck
 	if check == nil {
 		return
 	}
 	e.pendingCheck = nil
-	note, err := check(ctx)
+	note, err := check(ctx, waiting)
+	if errors.Is(err, index.ErrIndexBusy) {
+		e.pendingCheck = check
+		return
+	}
 	if err != nil {
 		note = "deferred edge splice check failed: " + err.Error()
 	}
 	if note != "" {
+		// The store was put right to match the graph in memory.
+		if g := e.residentGraph(); g != nil && err == nil {
+			g.SetGeneration(e.idx.Generation())
+		}
 		e.spliceNote = note
 		if os.Getenv("GROVE_TIMING") != "" {
 			fmt.Fprintf(os.Stderr, "[timing] splice-check: %s\n", note)
@@ -316,6 +370,12 @@ func (e *Engine) currentGraphContext(ctx context.Context) (*graph.CodeGraph, err
 	if e.graph != nil {
 		return e.graph, nil
 	}
+	// Read before the rows: a run that changes them meanwhile leaves the
+	// graph with an old generation, and the next Index drops it.
+	generation, err := index.StoredGeneration(ctx, e.store)
+	if err != nil {
+		return nil, fmt.Errorf("grove: graph rehydration failed: %w", err)
+	}
 	status, err := e.store.Status(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("grove: graph rehydration failed: %w", err)
@@ -343,6 +403,7 @@ func (e *Engine) currentGraphContext(ctx context.Context) (*graph.CodeGraph, err
 			g.ReplaceWithEdges(symbols, graph.CurrentNativeEdges(symbols, edges), 0)
 		}
 	}
+	g.SetGeneration(generation)
 	g.SetMemberScanner(e.memberScanner())
 	g.SetJSExportScanner(e.jsExportScanner())
 	e.graph = g
@@ -382,13 +443,13 @@ func (e *Engine) index(ctx context.Context, dir string, stillNeeded func(context
 	if dir == "" {
 		dir = e.root
 	}
-	e.indexMu.Lock()
+	e.lockIndex()
 	defer e.indexMu.Unlock()
-	e.runPendingCheck(ctx)
+	e.runPendingCheck(ctx, ctx)
 	// SkipNoopGraph: a no-change index returns a nil graph instead of
 	// reloading all stored symbols+edges. If a resident graph exists it is
-	// kept (set-equal to the store by the stored-edge invariant); if none
-	// exists yet, the first query rehydrates lazily via currentGraph.
+	// kept while it is still what is stored (its generation); if none
+	// exists, the next query rehydrates lazily via currentGraph.
 	resident := !e.cfg.OneShot
 	opts := index.Options{SkipNoopGraph: true, Force: e.force, Vacuum: e.cfg.VacuumAfterIndex, DeferSpliceCheck: resident, Resident: resident}
 	opts.StillNeeded = stillNeeded
@@ -399,16 +460,16 @@ func (e *Engine) index(ctx context.Context, dir string, stillNeeded func(context
 		// Incremental edge construction uses the resident graph as the
 		// previous-state baseline. Snapshot under the read lock; the
 		// indexer decides per-run whether the delta qualifies.
-		e.mu.RLock()
-		if e.graph != nil {
+		if g := e.residentGraph(); g != nil {
 			// Read-only baseline reference — no deep copy. The indexer only
 			// reads it, and a successful delta replaces e.graph wholesale.
-			opts.PrevSymbols, opts.PrevEdges = e.graph.BaselineRef()
+			opts.PrevSymbols, opts.PrevEdges = g.BaselineRef()
+			opts.PrevGeneration = g.Generation()
 		}
-		e.mu.RUnlock()
-		if opts.PrevEdges == nil && e.cfg.OneShot {
-			// No resident graph: the indexer loads the stored baseline only
-			// if this run has changes, before it overwrites them.
+		{
+			// No resident graph, or one another process has overtaken: the
+			// indexer loads the stored baseline only if this run has changes,
+			// before it overwrites them.
 			opts.PrevBaseline = func(ctx context.Context) ([]core.SymbolRecord, []core.Edge, error) {
 				symbols, err := e.store.AllSymbols(ctx)
 				if err != nil {
@@ -453,13 +514,7 @@ func (e *Engine) index(ctx context.Context, dir string, stillNeeded func(context
 	if check := e.idx.TakeSpliceCheck(); check != nil {
 		e.pendingCheck = check
 		if !e.holdPendingCheck {
-			e.bg.Add(1)
-			go func() {
-				defer e.bg.Done()
-				e.indexMu.Lock()
-				defer e.indexMu.Unlock()
-				e.runPendingCheck(context.Background())
-			}()
+			e.checkInBackground()
 		}
 	}
 	if err != nil {
@@ -471,8 +526,20 @@ func (e *Engine) index(ctx context.Context, dir string, stillNeeded func(context
 		e.mu.Lock()
 		e.graph = cg
 		e.mu.Unlock()
+	} else if g := e.residentGraph(); g != nil && g.Generation() != e.idx.Generation() {
+		// Nothing changed for this run because another process had indexed
+		// it already: the graph in memory is from before that.
+		e.mu.Lock()
+		e.graph = nil
+		e.mu.Unlock()
 	}
 	return result, nil
+}
+
+func (e *Engine) residentGraph() *graph.CodeGraph {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.graph
 }
 
 // Status reports the current persisted index summary.
@@ -481,7 +548,8 @@ func (e *Engine) Status(ctx context.Context) (Status, error) {
 }
 
 // IndexNeedsRefresh reports whether persisted graph data was built under older
-// extraction or resolution semantics, or an interrupted index left no edges.
+// extraction or resolution semantics, or an index run stopped before it was
+// done (while one is running it reads the same; IndexIfStale waits for it).
 // It does not walk source files; Index performs the one-time rebuild.
 func (e *Engine) IndexNeedsRefresh(ctx context.Context) (bool, error) {
 	status, err := e.store.Status(ctx)
@@ -490,6 +558,9 @@ func (e *Engine) IndexNeedsRefresh(ctx context.Context) (bool, error) {
 	}
 	if status.SymbolCount == 0 || status.EdgeCount == 0 {
 		return true, nil
+	}
+	if unfinished, err := index.Unfinished(ctx, e.store); err != nil || unfinished {
+		return unfinished, err
 	}
 	extractor, _, err := e.store.GetMeta(ctx, "extractor-version")
 	if err != nil {
@@ -533,6 +604,9 @@ type IntegrityReport struct {
 	WantExtractorVersion string `json:"wantExtractorVersion"`
 	ResolverVersion      string `json:"resolverVersion"`
 	WantResolverVersion  string `json:"wantResolverVersion"`
+	// Unfinished: a run that changed the index stopped before it was done,
+	// or is going on now. The next index finishes it.
+	Unfinished bool `json:"unfinished,omitempty"`
 }
 
 // Stale reports whether the index was built by a different engine version.
@@ -560,6 +634,9 @@ func CheckIntegrity(ctx context.Context, repoRoot string) (IntegrityReport, erro
 		return r, err
 	}
 	if r.ResolverVersion, _, err = st.GetMeta(ctx, "resolver-version"); err != nil {
+		return r, err
+	}
+	if r.Unfinished, err = index.Unfinished(ctx, st); err != nil {
 		return r, err
 	}
 	return r, nil

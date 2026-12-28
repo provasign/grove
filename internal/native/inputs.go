@@ -34,10 +34,11 @@ func CompilerInputAnalyzers(relPath string) []string {
 		return []string{"js-ts"}
 	case "pyproject.toml", "setup.cfg", "requirements.txt":
 		return []string{"python"}
-	case "pom.xml", "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts",
-		"gradle.properties", "libs.versions.toml", javaLinkedInput, javaBuildInput:
+	case javaLinkedInput:
 		return []string{"java"}
-	case "Cargo.toml", "Cargo.lock":
+	case javaBuildInput:
+		return []string{"java", "kotlin"}
+	case "Cargo.toml", "Cargo.lock", RustAnalyzerInput:
 		return []string{"rust"}
 	case "compile_commands.json":
 		return []string{"cfamily"}
@@ -52,7 +53,37 @@ func CompilerInputAnalyzers(relPath string) []string {
 	if strings.HasSuffix(base, ".csproj") {
 		return []string{"csharp"}
 	}
+	if jvmBuildFile(relPath) {
+		return []string{"java", "kotlin"} // both read the build's classpath
+	}
 	return nil
+}
+
+// jvmBuildFile reports a file of a Maven or Gradle build that can change its
+// classpath. A Gradle build is spread over scripts of any name (a project's
+// own core/spring-core.gradle, gradle/dependencies.gradle applied by the
+// others), version catalogs, lock files, and the code in buildSrc and
+// build-logic, where versions are often kept.
+func jvmBuildFile(relPath string) bool {
+	base := path.Base(relPath)
+	switch base {
+	case "pom.xml", "gradle.properties":
+		return true
+	}
+	for _, suffix := range []string{".gradle", ".gradle.kts", ".versions.toml", ".lockfile"} {
+		if strings.HasSuffix(base, suffix) {
+			return true
+		}
+	}
+	switch path.Ext(base) {
+	case ".kt", ".java", ".groovy", ".kts", ".properties":
+		for _, dir := range strings.Split(path.Dir(relPath), "/") {
+			if dir == "buildSrc" || dir == "build-logic" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // InvalidateResident stops the resident worker processes that hold compiler

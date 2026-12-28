@@ -134,7 +134,7 @@ func TestCompilerInputAnalyzers(t *testing.T) {
 	cases := map[string]string{
 		"go.mod": "go", "sub/go.sum": "go", "go.work": "go",
 		"tsconfig.json": "js-ts", "packages/x/tsconfig.build.json": "js-ts", "jsconfig.json": "js-ts", "web/package.json": "js-ts",
-		"pom.xml": "java", "app/build.gradle.kts": "java", "Cargo.toml": "rust", "compile_commands.json": "cfamily",
+		"pom.xml": "java,kotlin", "app/build.gradle.kts": "java,kotlin", "Cargo.toml": "rust", "compile_commands.json": "cfamily",
 		"src/App.csproj": "csharp", "composer.json": "php", "pyproject.toml": "python",
 		"README.md": "", "config.json": "", "main.go": "",
 	}

@@ -135,6 +135,7 @@ func (s *Server) callTool(name string, args map[string]any) (any, error) {
 		if os.Getenv("GROVE_INCREMENTAL") != "0" {
 			if prev := s.currentGraph(); prev != nil {
 				opts.PrevSymbols, opts.PrevEdges = prev.BaselineRef()
+				opts.PrevGeneration = prev.Generation()
 			}
 		}
 		codeGraph, result, err := index.New(s.parser, s.store).IndexWithOptions(context.Background(), root, opts)

@@ -224,6 +224,9 @@ func buildClasspathAt(ctx context.Context, j *jdk, root, tmp string) (string, st
 	}
 	modules := mavenModuleDirs(root)
 	out := filepath.Join(tmp, "cp.txt")
+	partial := func() (string, string, []JavaClasspathContext) {
+		return "", "Maven classpath not resolvable; external types unresolved", nil
+	}
 	for _, offline := range []bool{true, false} {
 		// Each module's classpath is printed under the header that names
 		// the module (no -q). A build whose log is silenced (-q in
@@ -260,7 +263,15 @@ func buildClasspathAt(ctx context.Context, j *jdk, root, tmp string) (string, st
 		}
 		if cp := normalizeClasspath(raw); cp != "" {
 			if runErr != nil && (anyFailedContext(contexts) || !collected) {
-				return cp, "Maven classpath resolved for some modules only; types from the rest are unresolved", contexts
+				const note = "Maven classpath resolved for some modules only; types from the rest are unresolved"
+				if offline && askOnline(ctx) {
+					partial = func() (string, string, []JavaClasspathContext) { return cp, note, contexts }
+					continue
+				}
+				if oldCP, oldNote, old := partial(); oldCP != "" && !betterClasspath(cp, contexts, oldCP, old) {
+					return oldCP, oldNote, old
+				}
+				return cp, note, contexts
 			}
 			return cp, "", contexts
 		}
@@ -271,7 +282,7 @@ func buildClasspathAt(ctx context.Context, j *jdk, root, tmp string) (string, st
 			return "", "", contexts
 		}
 	}
-	return "", "Maven classpath not resolvable; external types unresolved", nil
+	return partial()
 }
 
 var (
@@ -369,7 +380,7 @@ var (
 // are on the source path either way.
 func mavenCollectFailed(ctx context.Context, j *jdk, root string, offline bool, firstLog string, modules map[string]string, contexts []JavaClasspathContext) ([]JavaClasspathContext, bool) {
 	args := []string{"-B", "-fae", "dependency:collect", "-DoutputScope=true"}
-	cmd := exec.CommandContext(ctx, "mvn", mavenArgs(ctx, root, offline, args...)...)
+	cmd := oneShot(ctx, "mvn", mavenArgs(ctx, root, offline, args...)...)
 	cmd.Dir = root
 	cmd.Env = buildRunOf(ctx).buildEnv(j)
 	var log bytes.Buffer
@@ -567,12 +578,12 @@ func runMavenBuildClasspath(ctx context.Context, j *jdk, root string, offline bo
 		args = append([]string{"-q"}, args...)
 		args = append(args, "-Dmdep.outputFile="+outFile, "-Dmdep.appendOutput=true")
 	}
-	cmd := exec.CommandContext(ctx, "mvn", mavenArgs(ctx, root, offline, args...)...)
+	cmd := oneShot(ctx, "mvn", mavenArgs(ctx, root, offline, args...)...)
 	cmd.Dir = root
 	cmd.Env = buildRunOf(ctx).buildEnv(j)
 	var log bytes.Buffer
 	cmd.Stdout = &log
-	err := cmd.Run()
+	err := buildRunError(cmd.Run())
 	return log.String(), err
 }
 
@@ -1031,12 +1042,12 @@ func gradleClasspathWith(ctx context.Context, j *jdk, runner, root, script, out 
 		if offline {
 			args = append([]string{"--offline"}, args...)
 		}
-		cmd := exec.CommandContext(ctx, runner, args...)
+		cmd := oneShot(ctx, runner, args...)
 		cmd.Dir = root
 		cmd.Env = buildRunOf(ctx).buildEnv(j)
 		var stderr bytes.Buffer
 		cmd.Stderr = &stderr
-		runErr := cmd.Run()
+		runErr := buildRunError(cmd.Run())
 		if runErr != nil {
 			why = gradleErrorLine(stderr.String(), runErr)
 		}
@@ -1051,6 +1062,9 @@ func gradleClasspathWith(ctx context.Context, j *jdk, runner, root, script, out 
 		}
 		if cp := normalizeClasspath(string(b)); cp != "" {
 			if runErr != nil {
+				if offline && askOnline(ctx) {
+					continue // the online run has these too
+				}
 				return cp, "Gradle classpath resolved for some projects only; types from the rest are unresolved", true
 			}
 			return cp, "", true
@@ -1127,11 +1141,61 @@ func gradleErrorLine(stderr string, runErr error) string {
 // strip library types from an index that had them. Any pom.xml or Gradle
 // file change re-resolves.
 func javacClasspathCached(ctx context.Context, j *jdk, root, tmp string) (string, string) {
-	cp, note, _ := javacClasspathCachedContexts(ctx, j, root, tmp)
+	cp, note, _ := javacClasspathCachedContexts(ctx, j, root, tmp, false)
 	return cp, note
 }
 
-func javacClasspathCachedContexts(ctx context.Context, j *jdk, root, tmp string) (string, string, []JavaClasspathContext) {
+// classpathMemo is one index run's classpath: the Java pass and the Kotlin
+// pass of a run that asks again ask once.
+type classpathMemo struct {
+	asked    bool
+	cp, note string
+	contexts []JavaClasspathContext
+}
+
+type classpathMemoKey struct{}
+
+// askOnlineKey marks a run that repeats one with a partial answer: it asks
+// the build tool online also when the local repository resolves a part.
+type askOnlineKey struct{}
+
+func askOnline(ctx context.Context) bool { return ctx.Value(askOnlineKey{}) != nil }
+
+// betterClasspath reports whether a new answer of the build is at least as
+// good as the old one: no more modules failed, and with as many, no fewer
+// entries.
+func betterClasspath(cp string, contexts []JavaClasspathContext, oldCP string, old []JavaClasspathContext) bool {
+	failed := func(list []JavaClasspathContext) int {
+		dirs := map[string]bool{}
+		for _, c := range list {
+			if c.Failed != "" {
+				dirs[c.Dir] = true
+			}
+		}
+		return len(dirs)
+	}
+	entries := func(s string) int {
+		return len(strings.FieldsFunc(s, func(r rune) bool { return r == os.PathListSeparator }))
+	}
+	if a, b := failed(contexts), failed(old); a != b && cp != "" {
+		return a < b
+	}
+	return cp != "" && entries(cp) >= entries(oldCP)
+}
+
+func withClasspathMemo(ctx context.Context) context.Context {
+	return context.WithValue(ctx, classpathMemoKey{}, &classpathMemo{})
+}
+
+// again is a full pass: a cached answer that says some of it could not be
+// resolved is asked for again then, build files changed or not. What was
+// missing (a login, a network, a module nobody had installed) is not in them,
+// and the partial classpath stayed for good.
+func javacClasspathCachedContexts(ctx context.Context, j *jdk, root, tmp string, again bool) (string, string, []JavaClasspathContext) {
+	memo, _ := ctx.Value(classpathMemoKey{}).(*classpathMemo)
+	if memo != nil && memo.asked {
+		return memo.cp, memo.note, memo.contexts
+	}
 	key := buildFilesKey(root, j.home)
 	cachePath := filepath.Join(root, ".grove", "java-classpath.json")
 	// Format 2 adds per-context classpaths, 3 Maven's main and test
@@ -1144,6 +1208,7 @@ func javacClasspathCachedContexts(ctx context.Context, j *jdk, root, tmp string)
 	// build does not include, 11 Gradle source sets other than main and
 	// test; an older entry is gathered again.
 	const format = 11
+	usable := false
 	var cached struct {
 		Key, Classpath, Note string
 		Format               int
@@ -1160,9 +1225,23 @@ func javacClasspathCachedContexts(ctx context.Context, j *jdk, root, tmp string)
 				_ = os.WriteFile(cachePath, b, 0o644)
 			}
 		}
-		return cached.Classpath, cached.Note, cached.Contexts
+		usable = true
+		if !again || cached.Note == "" && !anyFailedContext(cached.Contexts) {
+			return cached.Classpath, cached.Note, cached.Contexts
+		}
+	}
+	if usable {
+		// What the local repository has did not do last time.
+		ctx = context.WithValue(ctx, askOnlineKey{}, true)
 	}
 	cp, note, contexts := javacClasspathContexts(ctx, j, root, tmp)
+	if usable && !betterClasspath(cp, contexts, cached.Classpath, cached.Contexts) {
+		// No better this time (no network, a repository that is down).
+		cp, note, contexts = cached.Classpath, cached.Note, cached.Contexts
+	}
+	if memo != nil {
+		*memo = classpathMemo{asked: true, cp: cp, note: note, contexts: contexts}
+	}
 	if key != "" && cp != "" {
 		cached.Key, cached.Classpath, cached.Note, cached.Format, cached.Contexts = key, cp, note, format, contexts
 		if b, err := json.Marshal(cached); err == nil {
@@ -1193,11 +1272,9 @@ func buildFilesKey(root, jdkHome string) string {
 			}
 			return nil
 		}
-		switch d.Name() {
-		case "pom.xml", "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts", "gradle.properties", "libs.versions.toml",
-			"gradle.lockfile", "settings-gradle.lockfile":
+		rel, _ := filepath.Rel(root, path)
+		if jvmBuildFile(filepath.ToSlash(rel)) {
 			if b, err := os.ReadFile(path); err == nil {
-				rel, _ := filepath.Rel(root, path)
 				h.Write([]byte(rel + "\x00"))
 				h.Write(b)
 				n++
@@ -1212,6 +1289,11 @@ func buildFilesKey(root, jdkHome string) string {
 	run := buildRunOf(withBuildOptions(context.Background(), root))
 	if cfg := projectBuildConfig(root) + strings.Join(run.mavenArgs(), "\x00"); cfg != "" {
 		h.Write([]byte("\x00config=" + cfg))
+	}
+	// Which variables the user lets the build read: the note of a failed
+	// login says to name one. The names, not the values.
+	if names := run.passed(); len(names) > 0 {
+		h.Write([]byte("\x00env=" + strings.Join(names, ",")))
 	}
 	return hex.EncodeToString(h.Sum(nil))
 }
@@ -1527,14 +1609,14 @@ func javaPackageOf(data []byte) string {
 }
 
 func javacResolve(ctx context.Context, req Request) ([]core.Edge, []string) {
-	edges, diags, _, _ := javacResolveScoped(ctx, req)
+	edges, diags, _, _, _ := javacResolveScoped(ctx, req)
 	return edges, diags
 }
 
 // javacResolveScoped also returns the package directories an incremental run
 // re-attributed (nil for a full run) and the compiler-declared symbols the
 // parser lacked.
-func javacResolveScoped(ctx context.Context, req Request) ([]core.Edge, []string, []string, []core.SymbolRecord) {
+func javacResolveScoped(ctx context.Context, req Request) (edges []core.Edge, diags, dirs []string, symbolsDeclared []core.SymbolRecord, failure string) {
 	j := findJDK()
 	if j == nil {
 		for _, f := range req.Files {
@@ -1545,7 +1627,7 @@ func javacResolveScoped(ctx context.Context, req Request) ([]core.Edge, []string
 				break
 			}
 		}
-		return nil, []string{"javac resolver skipped: no JDK 11+ found (JAVA_HOME, PATH, java_home, Homebrew openjdk); calls are name-resolved"}, nil, nil
+		return nil, []string{"javac resolver skipped: no JDK 11+ found (JAVA_HOME, PATH, java_home, Homebrew openjdk); calls are name-resolved"}, nil, nil, noJDKReason
 	}
 	var files []string
 	for _, f := range req.Files {
@@ -1558,7 +1640,7 @@ func javacResolveScoped(ctx context.Context, req Request) ([]core.Edge, []string
 		}
 	}
 	if len(files) == 0 {
-		return nil, nil, nil, nil
+		return nil, nil, nil, nil, ""
 	}
 	units, scopedDirs := javaScope(req, files)
 	if units == nil {
@@ -1566,17 +1648,17 @@ func javacResolveScoped(ctx context.Context, req Request) ([]core.Edge, []string
 	}
 	tmp, err := os.MkdirTemp("", "grove-javac-")
 	if err != nil {
-		return nil, []string{"javac resolver skipped: " + err.Error()}, nil, nil
+		return nil, []string{"javac resolver skipped: " + err.Error()}, nil, nil, "javac resolver skipped: " + err.Error()
 	}
 	defer os.RemoveAll(tmp)
 	src := filepath.Join(tmp, "GroveJavacResolver.java")
 	cpFile := filepath.Join(tmp, "classpath.txt")
-	cp, cpNote, cpContexts := javacClasspathCachedContexts(ctx, j, req.Root, tmp)
+	cp, cpNote, cpContexts := javacClasspathCachedContexts(ctx, j, req.Root, tmp, req.ChangedFiles == nil)
 	if err := os.WriteFile(src, []byte(javacResolverSource), 0o600); err != nil {
-		return nil, []string{"javac resolver skipped: " + err.Error()}, nil, nil
+		return nil, []string{"javac resolver skipped: " + err.Error()}, nil, nil, "javac resolver skipped: " + err.Error()
 	}
 	if err := os.WriteFile(cpFile, []byte(cp), 0o600); err != nil {
-		return nil, []string{"javac resolver skipped: " + err.Error()}, nil, nil
+		return nil, []string{"javac resolver skipped: " + err.Error()}, nil, nil, "javac resolver skipped: " + err.Error()
 	}
 	// Linked repositories' sources: a dependency checked out beside this
 	// project is read from there when its jar is not on the classpath.
@@ -1616,13 +1698,13 @@ func javacResolveScoped(ctx context.Context, req Request) ([]core.Edge, []string
 			if g.classpath != cp {
 				groupCP = filepath.Join(tmp, "classpath-"+itoa(run)+".txt")
 				if err := os.WriteFile(groupCP, []byte(g.classpath), 0o600); err != nil {
-					return nil, []string{"javac resolver skipped: " + err.Error()}, nil, nil
+					return nil, []string{"javac resolver skipped: " + err.Error()}, nil, nil, "javac resolver skipped: " + err.Error()
 				}
 			}
 			part, err := runJavacResolver(ctx, j, req.Root, tmp, src, groupCP, batchUnits, sourcepath, linkedSourcepath, run, req.Resident)
 			run++
 			if err != nil {
-				return nil, []string{err.Error()}, nil, nil
+				return nil, []string{err.Error()}, nil, nil, err.Error()
 			}
 			payload.Files += part.Files
 			payload.Errors += part.Errors
@@ -1644,7 +1726,6 @@ func javacResolveScoped(ctx context.Context, req Request) ([]core.Edge, []string
 		all = append(append(make([]core.SymbolRecord, 0, len(req.Symbols)+len(declared)), req.Symbols...), declared...)
 	}
 	symbols := newSymbolLocator(all, map[string]bool{"java": true})
-	var edges []core.Edge
 	// One call edge per (caller, callee); it is lambda-body only when every
 	// call behind it sits in a lambda.
 	type pair struct{ from, to string }
@@ -1816,7 +1897,7 @@ func javacResolveScoped(ctx context.Context, req Request) ([]core.Edge, []string
 		batchNote = " in " + itoa(len(batches)) + " batches (source roots redefining the same classes)"
 	}
 	recordJavacErrors(req.Root, payload.Files, payload.Errors)
-	diags := []string{"javac attributed " + itoa(payload.Files) + " file(s)" + batchNote + " (" + itoa(payload.Errors) + " compile error(s) tolerated); " +
+	diags = []string{"javac attributed " + itoa(payload.Files) + " file(s)" + batchNote + " (" + itoa(payload.Errors) + " compile error(s) tolerated); " +
 		itoa(len(payload.Calls)) + " call and " + itoa(len(payload.Members)) + " field reference candidate(s)"}
 	if cpNote != "" {
 		diags = append(diags, cpNote)
@@ -1834,7 +1915,7 @@ func javacResolveScoped(ctx context.Context, req Request) ([]core.Edge, []string
 		}
 		diags = append(diags, "javac declared "+itoa(len(declared))+" symbol(s) in "+itoa(len(files))+" file(s) the parser did not index; added as compiler-declared symbols")
 	}
-	return edges, diags, scopedDirs, declared
+	return edges, diags, scopedDirs, declared, ""
 }
 
 // compilerDeclaredSymbols returns a SymbolRecord for every javac declaration
@@ -1901,7 +1982,16 @@ func compilerDeclaredSymbolsFor(req Request, language string, decls []compilerDe
 		return lines[file]
 	}
 	var out []core.SymbolRecord
+	// A name declared more than once in a file (type Actual in every test
+	// of it) is one symbol, the first. On a later pass over the same file
+	// that one is already indexed, and declaring the second beside it made
+	// the name ambiguous: its uses moved to the file's top level.
 	seen := map[string]bool{}
+	for _, list := range byFile {
+		for _, s := range list {
+			seen[s.ID] = true
+		}
+	}
 	for _, d := range decls {
 		if d.Start < 1 || d.End < d.Start || covered(d) {
 			continue
@@ -2165,7 +2255,7 @@ func runJavacResolver(ctx context.Context, j *jdk, root, tmp, src, cpFile string
 		}
 		// Any other worker failure: fall back to the one-shot process.
 	}
-	cmd := exec.CommandContext(ctx, j.java, "-Xss8m", src, root, list, cpFile, spFile, lspFile)
+	cmd := oneShot(ctx, j.java, "-Xss8m", src, root, list, cpFile, spFile, lspFile)
 	cmd.Dir = tmp
 	cmd.Env = j.env()
 	var stderr strings.Builder
@@ -2479,7 +2569,7 @@ func RecordJVMClasspath(ctx context.Context, root string, linked []string) {
 		return
 	}
 	defer os.RemoveAll(tmp)
-	cp, note, contexts := javacClasspathCachedContexts(ctx, j, root, tmp)
+	cp, note, contexts := javacClasspathCachedContexts(ctx, j, root, tmp, false)
 	writeJavaClasspathUsed(root, cp, note, strings.Join(javaLinkedSourceRoots(root, linked), string(os.PathListSeparator)), contexts)
 }
 

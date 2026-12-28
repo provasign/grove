@@ -152,7 +152,7 @@ func goCommand(ctx context.Context, root string, args ...string) *exec.Cmd {
 		}
 		env = append(withoutEnv(env, "GOROOT"), "GOROOT="+tc.goroot)
 	}
-	cmd := exec.CommandContext(ctx, name, args...)
+	cmd := oneShot(ctx, name, args...)
 	cmd.Dir = root
 	cmd.Env = env
 	return cmd

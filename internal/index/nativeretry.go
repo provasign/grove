@@ -32,7 +32,8 @@ const metaNativeRetry = "native-retry"
 
 type nativeRetry struct {
 	Failures    int    `json:"failures"`
-	Next        int64  `json:"next"` // unix nanoseconds; 0 = due now
+	Timeouts    int    `json:"timeouts,omitempty"` // of the failures, those that ran out of time
+	Next        int64  `json:"next"`               // unix nanoseconds; 0 = due now
 	Unavailable bool   `json:"unavailable,omitempty"`
 	Reason      string `json:"reason,omitempty"`
 }
@@ -105,8 +106,10 @@ func (i *Indexer) loadNativeComplete(ctx context.Context) map[string]bool {
 // with no recorded attempt are not retried here (no files of their
 // languages, or an index from before attempts were recorded): the next run
 // with changes attempts them as before.
-func (i *Indexer) noopRetries(ctx context.Context, root string, completed map[string]bool, state map[string]nativeRetry) (map[string]bool, []string, error) {
-	if !i.nativeConfig.Enabled || len(state) == 0 {
+//
+// A complete analyzer that owes changes (unfinished.go) is one of them.
+func (i *Indexer) noopRetries(ctx context.Context, root string, completed map[string]bool, owed map[string]*changes, state map[string]nativeRetry) (map[string]bool, []string, error) {
+	if !i.nativeConfig.Enabled || len(state)+len(owed) == 0 {
 		return nil, nil, nil
 	}
 	now := i.clock()
@@ -114,22 +117,29 @@ func (i *Indexer) noopRetries(ctx context.Context, root string, completed map[st
 	for n := range state {
 		names = append(names, n)
 	}
+	for n := range owed {
+		// Owed with no attempt on record (an index taken over from another
+		// machine): due now.
+		if _, recorded := state[n]; !recorded {
+			names = append(names, n)
+		}
+	}
 	sort.Strings(names)
 	retry := map[string]bool{}
 	var notes []string
 	dirty := false
 	for _, name := range names {
 		r := state[name]
-		if completed[name] {
+		if completed[name] && owed[name] == nil {
 			continue
+		}
+		pending := "has no completed pass"
+		if completed[name] {
+			pending = fmt.Sprintf("has not got through %d changed file(s)", len(owed[name].Files))
 		}
 		if now.UnixNano() < r.Next {
 			wait := time.Duration(r.Next - now.UnixNano()).Round(time.Second)
-			notes = append(notes, fmt.Sprintf("%s has no completed pass (%s); next retry in %s, or run index --force to retry now", name, r.Reason, wait))
-			continue
-		}
-		if !r.Unavailable {
-			retry[name] = true
+			notes = append(notes, fmt.Sprintf("%s %s (%s); next retry in %s, or run index --force to retry now", name, pending, r.Reason, wait))
 			continue
 		}
 		avail, ok := native.AnalyzerAvailable(ctx, root, name, i.nativeConfig)
@@ -140,6 +150,10 @@ func (i *Indexer) noopRetries(ctx context.Context, root string, completed map[st
 			retry[name] = true
 			continue
 		}
+		if !r.Unavailable {
+			r.Failures = 0 // see recordNativeAttempts
+		}
+		r.Unavailable = true
 		r.Failures++
 		r.Reason = avail.Reason
 		r.Next = now.Add(retryDelay(r)).UnixNano()
@@ -163,10 +177,7 @@ func (i *Indexer) retryDue(state map[string]nativeRetry, name string) bool {
 }
 
 // recordNativeAttempts updates the retry schedule from a native run.
-func (i *Indexer) recordNativeAttempts(ctx context.Context, state map[string]nativeRetry, res native.Result) error {
-	if len(res.Completed) == 0 && len(res.Incomplete) == 0 {
-		return nil
-	}
+func (i *Indexer) recordNativeAttempts(state map[string]nativeRetry, res native.Result) {
 	now := i.clock()
 	for _, name := range res.Completed {
 		delete(state, name)
@@ -174,13 +185,15 @@ func (i *Indexer) recordNativeAttempts(ctx context.Context, state map[string]nat
 	for name, why := range res.Incomplete {
 		r := state[name]
 		if r.Unavailable != why.Unavailable {
-			r.Failures = 0 // a different failure mode starts its own schedule
+			r.Failures, r.Timeouts = 0, 0 // a different failure mode starts its own schedule
 		}
 		r.Failures++
+		if why.TimedOut {
+			r.Timeouts++
+		}
 		r.Unavailable = why.Unavailable
 		r.Reason = why.Reason
 		r.Next = now.Add(retryDelay(r)).UnixNano()
 		state[name] = r
 	}
-	return i.saveNativeRetry(ctx, state)
 }

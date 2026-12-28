@@ -27,7 +27,7 @@ func TestGoFuncFieldMarkers(t *testing.T) {
 		{ID: "fv.go::New@b", FilePath: "fv.go", BlobSHA: "b", Language: "go", Kind: core.KindFunction, Name: "New", QualifiedName: "New", Span: core.LineRange{Start: 13, End: 13}},
 		{ID: "fv.go::Set@b", FilePath: "fv.go", BlobSHA: "b", Language: "go", Kind: core.KindFunction, Name: "Set", QualifiedName: "Set", Span: core.LineRange{Start: 15, End: 15}},
 	}
-	edges, _, _ := goSemanticEdges(context.Background(), root, []string{"fv.go"}, parsed, nil, goDeps{})
+	edges, _, _, _ := goSemanticEdges(context.Background(), root, []string{"fv.go"}, parsed, nil, goDeps{})
 	var calls, stores int
 	for _, e := range edges {
 		switch e.Type {
@@ -98,7 +98,7 @@ func TestGoFuncValueFlowAndExternalIfaceMarkers(t *testing.T) {
 		sym(core.KindMethod, "Write", "W.Write", "W", 31, 31),
 		sym(core.KindFunction, "Emit", "Emit", "", 33, 33),
 	}
-	edges, _, _ := goSemanticEdges(context.Background(), root, []string{"fv.go"}, parsed, nil, goDeps{})
+	edges, _, _, _ := goSemanticEdges(context.Background(), root, []string{"fv.go"}, parsed, nil, goDeps{})
 	got := map[string]bool{}
 	for _, e := range edges {
 		switch e.Type {
@@ -169,7 +169,7 @@ func TestGoExternalIfaceCallThroughProjectInterface(t *testing.T) {
 		sym(core.KindFunction, "Pull", 14, 14),
 	}
 	pkgs := []goListPackage{{Dir: root, ImportPath: "example.com/m", GoFiles: []string{"m.go"}}}
-	edges, _, _ := goSemanticEdges(context.Background(), root, []string{"m.go"}, parsed, pkgs, goDeps{})
+	edges, _, _, _ := goSemanticEdges(context.Background(), root, []string{"m.go"}, parsed, pkgs, goDeps{})
 	got := map[string]bool{}
 	for _, e := range edges {
 		if e.Type == core.EdgeExternalIfaceCall {
@@ -212,7 +212,7 @@ func TestGoPackageInitializerCallsAndReads(t *testing.T) {
 		sym(core.KindFunction, "setup", 11, 11),
 	}
 	pkgs := []goListPackage{{Dir: root, ImportPath: "example.com/c", GoFiles: []string{"c.go"}}}
-	edges, _, _ := goSemanticEdges(context.Background(), root, []string{"c.go"}, parsed, pkgs, goDeps{})
+	edges, _, _, _ := goSemanticEdges(context.Background(), root, []string{"c.go"}, parsed, pkgs, goDeps{})
 	got := map[string]bool{}
 	for _, e := range edges {
 		got[string(e.Type)+" "+e.From+" "+e.To] = true

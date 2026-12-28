@@ -67,9 +67,9 @@ func cargoMetadataCommand(ctx context.Context, root string) *exec.Cmd {
 	dir := root
 	if untrustedMode(root) {
 		args = append(args, "--offline", "--manifest-path", filepath.Join(root, "Cargo.toml"))
-		dir = neutralNodeCWD()
+		dir = neutralNodeCWD(root)
 	}
-	cmd := exec.CommandContext(ctx, "cargo", args...)
+	cmd := oneShot(ctx, "cargo", args...)
 	cmd.Dir = dir
 	cmd.Env = cargoEnv(buildRunOf(withBuildOptions(ctx, root)))
 	return cmd
@@ -79,11 +79,11 @@ func (rustAnalyzer) Analyze(ctx context.Context, req Request) Result {
 	cmd := cargoMetadataCommand(ctx, req.Root)
 	out, err := cmd.Output()
 	if err != nil {
-		return Result{Diagnostics: []string{"cargo metadata failed: " + err.Error()}}
+		return failed("cargo metadata failed: " + err.Error())
 	}
 	var meta cargoMetadata
 	if err := json.Unmarshal(out, &meta); err != nil {
-		return Result{Diagnostics: []string{"cargo metadata JSON decode failed: " + err.Error()}}
+		return failed("cargo metadata JSON decode failed: " + err.Error())
 	}
 	pkgTargets := map[string][]string{}
 	pkgByName := map[string]string{}
@@ -162,7 +162,7 @@ func (rustAnalyzer) Analyze(ctx context.Context, req Request) Result {
 		edges = append(edges, workerEdges...)
 		res.Diagnostics = append(res.Diagnostics,
 			"rust-analyzer resolved "+itoa(countNativeEdges(workerEdges, core.EdgeCalls))+" call edge(s) and "+itoa(countNativeEdges(workerEdges, core.EdgeUsesType))+" type use(s) of compiler-declared symbols (resident server, "+itoa(len(req.ChangedFiles))+" edited file(s))")
-		if err := saveRustScipCache(req.Root, req.Symbols, workerEdges); err != nil {
+		if err := saveRustScipCache(req.Root, req.Symbols, workerEdges, record.Scope); err != nil {
 			res.Diagnostics = append(res.Diagnostics, "rust-analyzer edge record not saved: "+err.Error())
 		}
 		res.Edges = edges
@@ -176,10 +176,12 @@ func (rustAnalyzer) Analyze(ctx context.Context, req Request) Result {
 			res.Diagnostics = append(res.Diagnostics, "rust-analyzer pass skipped: "+reason)
 			reuse("rust-analyzer unavailable")
 		} else if raw, err := runRustAnalyzerScip(ctx, bin, req.Root); err != nil {
-			res.Diagnostics = append(res.Diagnostics, "rust-analyzer scip failed: "+err.Error())
+			res.Unfinished = "rust-analyzer scip failed: " + err.Error()
+			res.Diagnostics = append(res.Diagnostics, res.Unfinished)
 			reuse("this run failed")
 		} else if docs, err := decodeScip(raw); err != nil {
-			res.Diagnostics = append(res.Diagnostics, "rust-analyzer scip decode failed: "+err.Error())
+			res.Unfinished = "rust-analyzer scip decode failed: " + err.Error()
+			res.Diagnostics = append(res.Diagnostics, res.Unfinished)
 			reuse("this run failed")
 		} else {
 			declared, scipEdges := rustScipPass(req, docs, isolatedRoots)
@@ -188,7 +190,7 @@ func (rustAnalyzer) Analyze(ctx context.Context, req Request) Result {
 			res.Diagnostics = append(res.Diagnostics,
 				"rust-analyzer declared "+itoa(len(declared))+" symbol(s) the parser did not index (macro-generated items)",
 				"rust-analyzer resolved "+itoa(countNativeEdges(scipEdges, core.EdgeCalls))+" call edge(s) and "+itoa(countNativeEdges(scipEdges, core.EdgeUsesType))+" type use(s) of compiler-declared symbols")
-			if err := saveRustScipCache(req.Root, append(append([]core.SymbolRecord(nil), req.Symbols...), declared...), scipEdges); err != nil {
+			if err := saveRustScipCache(req.Root, append(append([]core.SymbolRecord(nil), req.Symbols...), declared...), scipEdges, rustScopes(req.Root, req.Files)); err != nil {
 				res.Diagnostics = append(res.Diagnostics, "rust-analyzer edge record not saved: "+err.Error())
 			}
 		}

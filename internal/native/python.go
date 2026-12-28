@@ -2,7 +2,6 @@ package native
 
 import (
 	"context"
-	"os/exec"
 	"slices"
 	"sort"
 	"strings"
@@ -35,7 +34,7 @@ func (pythonAnalyzer) Analyze(ctx context.Context, req Request) Result {
 	// goes (ast.parse on an invalid escape warns, and showing the warning
 	// imports linecache or tokenize), and found the repository's there. It
 	// is an argument to PathFinder, which only looks for files.
-	cmd := exec.CommandContext(ctx, name, "-I", "-c", `
+	cmd := oneShot(ctx, name, "-I", "-c", `
 import ast, functools, json, os, sys, warnings
 from importlib.machinery import PathFinder
 root = os.getcwd()
@@ -262,13 +261,13 @@ print(json.dumps({"edges": edges, "calls": calls, "types": types, "skipped": ski
 		Only  []string `json:"only"`
 	}{append([]string{}, req.Files...), only})
 	if err != nil {
-		return Result{Diagnostics: []string{"failed to encode file list: " + err.Error()}}
+		return failed("failed to encode file list: " + err.Error())
 	}
 	cmd.Stdin = strings.NewReader(string(input))
 	cmd.Env = appendEnv("PYTHONSAFEPATH=1", "PYTHONIOENCODING=utf-8")
 	out, err := cmd.Output()
 	if err != nil {
-		return Result{Diagnostics: []string{name + " failed: " + err.Error()}}
+		return failed(name + " failed: " + err.Error())
 	}
 	var payload struct {
 		Edges []struct {
@@ -293,7 +292,7 @@ print(json.dumps({"edges": edges, "calls": calls, "types": types, "skipped": ski
 		Skipped []string `json:"skipped"`
 	}
 	if err := unmarshalJSON(out, &payload); err != nil {
-		return Result{Diagnostics: []string{"python resolver JSON decode failed: " + err.Error()}}
+		return failed("python resolver JSON decode failed: " + err.Error())
 	}
 	fileScope := fileSet(req.Files)
 	// Span-aware resolution: a (file, name) map collapses every same-named

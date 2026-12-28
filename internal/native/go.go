@@ -40,7 +40,10 @@ func (goAnalyzer) Languages() []string { return []string{"go"} }
 func (goAnalyzer) Budget(files int) time.Duration { return compilerBudget(files) }
 
 func (goAnalyzer) Available(_ context.Context, root string) Availability {
-	if !anyFile(root, "go.mod", "go.work") {
+	if !goHasRootModule(root) {
+		if hasGoModule(root) {
+			return Availability{Available: true} // see goAnalyzer.Analyze
+		}
 		return Availability{Reason: "no go.mod or go.work"}
 	}
 	if !commandExists("go") {
@@ -48,6 +51,8 @@ func (goAnalyzer) Available(_ context.Context, root string) Availability {
 	}
 	return Availability{Available: true}
 }
+
+func goHasRootModule(root string) bool { return anyFile(root, "go.mod", "go.work") }
 
 type goListPackage struct {
 	Dir        string
@@ -229,11 +234,144 @@ func goListLoadErrors(pkgs []goListPackage) (int, string) {
 }
 
 func (goAnalyzer) Analyze(ctx context.Context, req Request) Result {
-	ensureGOROOT()
+	modules := newGoModuleDirs(req.Root, req.Files)
+	var pkgs []goListPackage
+	topoKey, cacheHit := "", false
+	// A repository that keeps every module below its root (services/a/go.mod,
+	// services/b/go.mod) has no module for `go list ./...` to list. Its
+	// imports and the calls written with them are still linked, by the go.mod
+	// files; only the type-checked pass has nothing to run on.
+	rooted := goHasRootModule(req.Root)
+	if rooted {
+		ensureGOROOT()
+		var why string
+		pkgs, topoKey, cacheHit, why = goListPackages(ctx, req, modules)
+		if why != "" {
+			return failed(why)
+		}
+	}
+	pkgByImport := map[string]goListPackage{}
+	pkgDirsByImport := map[string][]string{}
+	for _, pkg := range pkgs {
+		pkgByImport[pkg.ImportPath] = pkg
+		if rel, ok := relFile(req.Root, pkg.Dir); ok {
+			pkgDirsByImport[pkg.ImportPath] = append(pkgDirsByImport[pkg.ImportPath], rel)
+		}
+	}
+
+	edges := goFileImportEdges(req.Root, req.Files, pkgs, pkgByImport, modules)
+	// Scope the expensive passes (per-package type-check, symbol sweeps) to
+	// the packages containing changed files plus their transitive reverse
+	// importers — an exported-signature change propagates to everything that
+	// type-checks against it. The cheap go-list import edges above stay
+	// whole-repo. Partial reports the analyzed dirs so the indexer carries
+	// the stored native edges of every other package.
+	semFiles, semSymbols := req.Files, req.Symbols
+	var partial map[string][]string
+	var scopeDiag []string
+	if len(req.ChangedFiles) > 0 {
+		affected := goAffectedDirs(req.Root, req.ChangedFiles, pkgs, edges)
+		if len(affected) > 0 {
+			semFiles = filterByDirs(req.Files, affected)
+			semSymbols = filterSymbolsByDirs(req.Symbols, affected)
+			dirs := make([]string, 0, len(affected))
+			for d := range affected {
+				dirs = append(dirs, d)
+			}
+			sort.Strings(dirs)
+			partial = map[string][]string{"go": dirs}
+			scopeDiag = []string{"scoped to " + itoa(len(dirs)) + " affected package dir(s); other packages' native edges carried forward"}
+		}
+	}
+	var semanticEdges []core.Edge
+	var decls []compilerDecl
+	var semanticDiagnostics, unchecked []string
+	exportDiag := ""
+	if rooted {
+		var deps goDeps
+		deps, exportDiag = goExportData(ctx, req.Root, topoKey+modules.replacedSources(req.Symbols))
+		semanticEdges, decls, semanticDiagnostics, unchecked = goSemanticEdges(ctx, req.Root, semFiles, req.Symbols, pkgs, deps)
+	}
+	unfinished := ""
+	if len(unchecked) > 0 {
+		// Out of time: the dirs that were checked count, the others keep
+		// the compiler edges they had and are due again.
+		checked := []string{}
+		skip := map[string]bool{}
+		for _, d := range unchecked {
+			skip[d] = true
+		}
+		seen := map[string]bool{}
+		for _, f := range semFiles {
+			if d := packageDir(f); !skip[d] && !seen[d] {
+				seen[d] = true
+				checked = append(checked, d)
+			}
+		}
+		sort.Strings(checked)
+		partial = map[string][]string{"go": checked}
+		unfinished = "timed out with " + itoa(len(unchecked)) + " of " + itoa(len(checked)+len(unchecked)) + " package dir(s) not type-checked"
+		scopeDiag = append(scopeDiag, unfinished+"; they keep their stored compiler edges until the pass runs again")
+	}
+	// go/types attributed every declaration in the checked packages; the ones
+	// the parser does not index (types declared inside function bodies and
+	// their members) become compiler-declared symbols, as javac's do.
+	declared := compilerDeclaredSymbolsFor(req, "go", decls)
+	if len(declared) > 0 {
+		files := map[string]bool{}
+		for _, d := range declared {
+			files[d.FilePath] = true
+		}
+		semanticDiagnostics = append(semanticDiagnostics, "go/types declared "+itoa(len(declared))+" symbol(s) in "+itoa(len(files))+" file(s) the parser did not index; added as compiler-declared symbols")
+	}
+	if exportDiag != "" {
+		semanticDiagnostics = append(semanticDiagnostics, exportDiag)
+	}
+	edges = append(edges, modules.dropForeign(semanticEdges)...)
+	// The two passes below read source text, so they reach the packages of
+	// nested modules, which the type-checked pass above has no listing for.
+	projectDirs := modules.extend(pkgDirsByImport)
+	callSiteEdges := goCallSiteEdges(semSymbols, req.Symbols, projectDirs, modules)
+	edges = append(edges, callSiteEdges...)
+	typeUseEdges := goTypeUseEdges(ctx, semSymbols, req.Symbols, projectDirs, modules)
+	edges = append(edges, typeUseEdges...)
+
+	head := []string{"go list resolved " + itoa(len(pkgs)) + " package(s)"}
+	if cacheHit {
+		head[0] += " (topology cache hit)"
+	}
+	if !rooted {
+		head[0] = "no go.mod or go.work at the repository root: calls in its " + itoa(len(modules.mods)) + " nested module(s) are resolved from source, not type-checked"
+	}
+	head = append(head,
+		"resolved "+itoa(countEdgesOfType(callSiteEdges, core.EdgeCalls))+" native call-site edge(s)",
+		"resolved "+itoa(countEdgesOfType(typeUseEdges, core.EdgeUsesType))+" native lexical type-use edge(s)")
+	if note := goToolchainNote(req.Root); note != "" {
+		head = append(head, note)
+	}
+	if e := goExperiment(req.Root); e != "" {
+		head = append(head, "built with GOEXPERIMENT="+e+": the repository imports packages the toolchain ships behind it")
+	}
+	if n, first := goListLoadErrors(pkgs); n > 0 {
+		head = append(head, "go list: "+itoa(n)+" package(s) did not fully load ("+clip(first, 200)+"); they are type-checked partially")
+	}
+	head = append(head, scopeDiag...)
+	return Result{
+		Edges:       edges,
+		Partial:     partial,
+		Unfinished:  unfinished,
+		Diagnostics: append(head, semanticDiagnostics...),
+		Symbols:     declared,
+	}
+}
+
+// goListPackages runs `go list ./...` over the root module, or reads the
+// listing it left the last time. why is set when there is no listing.
+func goListPackages(ctx context.Context, req Request, modules *goModuleDirs) (pkgs []goListPackage, topoKey string, cacheHit bool, why string) {
 	// go list output depends on module files, the go-file set, and import
 	// blocks — never on function bodies. Cache it keyed by exactly those
 	// inputs, so content-only edits skip the ~3s subprocess entirely.
-	topoKey := goListTopologyKey(req.Root, req.Files, req.Symbols)
+	topoKey = goListTopologyKey(req.Root, req.Files, req.Symbols, modules)
 	cachePath := filepath.Join(req.Root, ".grove", "golist-cache.json")
 	out, cacheHit := loadGoListCache(cachePath, topoKey)
 	if !cacheHit {
@@ -273,7 +411,7 @@ func (goAnalyzer) Analyze(ctx context.Context, req Request) Result {
 			retry.Stderr = &stderr
 			out, err = retry.Output()
 			if err == nil {
-				topoKey = goListTopologyKey(req.Root, req.Files, req.Symbols)
+				topoKey = goListTopologyKey(req.Root, req.Files, req.Symbols, modules)
 			} else {
 				goWorkDisabled.Delete(disabledBefore)
 				if wsErr == nil && len(bytes.TrimSpace(wsOut)) > 0 {
@@ -301,7 +439,7 @@ func (goAnalyzer) Analyze(ctx context.Context, req Request) Result {
 			if detail := strings.TrimSpace(stderr.String()); detail != "" {
 				diagnostic += ": " + detail
 			}
-			return Result{Diagnostics: []string{diagnostic}}
+			return nil, "", false, diagnostic
 		}
 		saveGoListCache(cachePath, topoKey, out)
 	}
@@ -314,99 +452,17 @@ func (goAnalyzer) Analyze(ctx context.Context, req Request) Result {
 	}
 	recordGoModules(ctx, req.Root, out)
 	dec := json.NewDecoder(bytesReader(out))
-	var pkgs []goListPackage
 	for {
 		var pkg goListPackage
 		if err := dec.Decode(&pkg); err != nil {
 			if err == io.EOF {
 				break
 			}
-			return Result{Diagnostics: []string{"go list JSON decode failed: " + err.Error()}}
+			return nil, "", false, "go list JSON decode failed: " + err.Error()
 		}
 		pkgs = append(pkgs, pkg)
 	}
-	pkgByImport := map[string]goListPackage{}
-	pkgDirsByImport := map[string][]string{}
-	for _, pkg := range pkgs {
-		pkgByImport[pkg.ImportPath] = pkg
-		if rel, ok := relFile(req.Root, pkg.Dir); ok {
-			pkgDirsByImport[pkg.ImportPath] = append(pkgDirsByImport[pkg.ImportPath], rel)
-		}
-	}
-
-	modules := newGoModuleDirs(req.Root, req.Files)
-	edges := goFileImportEdges(req.Root, req.Files, pkgs, pkgByImport, modules)
-	// Scope the expensive passes (per-package type-check, symbol sweeps) to
-	// the packages containing changed files plus their transitive reverse
-	// importers — an exported-signature change propagates to everything that
-	// type-checks against it. The cheap go-list import edges above stay
-	// whole-repo. Partial reports the analyzed dirs so the indexer carries
-	// the stored native edges of every other package.
-	semFiles, semSymbols := req.Files, req.Symbols
-	var partial map[string][]string
-	var scopeDiag []string
-	if len(req.ChangedFiles) > 0 {
-		affected := goAffectedDirs(req.Root, req.ChangedFiles, pkgs, edges)
-		if len(affected) > 0 {
-			semFiles = filterByDirs(req.Files, affected)
-			semSymbols = filterSymbolsByDirs(req.Symbols, affected)
-			dirs := make([]string, 0, len(affected))
-			for d := range affected {
-				dirs = append(dirs, d)
-			}
-			sort.Strings(dirs)
-			partial = map[string][]string{"go": dirs}
-			scopeDiag = []string{"scoped to " + itoa(len(dirs)) + " affected package dir(s); other packages' native edges carried forward"}
-		}
-	}
-	deps, exportDiag := goExportData(ctx, req.Root, topoKey)
-	semanticEdges, decls, semanticDiagnostics := goSemanticEdges(ctx, req.Root, semFiles, req.Symbols, pkgs, deps)
-	// go/types attributed every declaration in the checked packages; the ones
-	// the parser does not index (types declared inside function bodies and
-	// their members) become compiler-declared symbols, as javac's do.
-	declared := compilerDeclaredSymbolsFor(req, "go", decls)
-	if len(declared) > 0 {
-		files := map[string]bool{}
-		for _, d := range declared {
-			files[d.FilePath] = true
-		}
-		semanticDiagnostics = append(semanticDiagnostics, "go/types declared "+itoa(len(declared))+" symbol(s) in "+itoa(len(files))+" file(s) the parser did not index; added as compiler-declared symbols")
-	}
-	if exportDiag != "" {
-		semanticDiagnostics = append(semanticDiagnostics, exportDiag)
-	}
-	edges = append(edges, modules.dropForeign(semanticEdges)...)
-	// The two passes below read source text, so they reach the packages of
-	// nested modules, which the type-checked pass above has no listing for.
-	projectDirs := modules.extend(pkgDirsByImport)
-	callSiteEdges := goCallSiteEdges(semSymbols, req.Symbols, projectDirs, modules)
-	edges = append(edges, callSiteEdges...)
-	typeUseEdges := goTypeUseEdges(ctx, semSymbols, req.Symbols, projectDirs, modules)
-	edges = append(edges, typeUseEdges...)
-
-	head := []string{"go list resolved " + itoa(len(pkgs)) + " package(s)"}
-	if cacheHit {
-		head[0] += " (topology cache hit)"
-	}
-	head = append(head,
-		"resolved "+itoa(countEdgesOfType(callSiteEdges, core.EdgeCalls))+" native call-site edge(s)",
-		"resolved "+itoa(countEdgesOfType(typeUseEdges, core.EdgeUsesType))+" native lexical type-use edge(s)")
-	if note := goToolchainNote(req.Root); note != "" {
-		head = append(head, note)
-	}
-	if e := goExperiment(req.Root); e != "" {
-		head = append(head, "built with GOEXPERIMENT="+e+": the repository imports packages the toolchain ships behind it")
-	}
-	if n, first := goListLoadErrors(pkgs); n > 0 {
-		head = append(head, "go list: "+itoa(n)+" package(s) did not fully load ("+clip(first, 200)+"); they are type-checked partially")
-	}
-	head = append(head, scopeDiag...)
-	return Result{
-		Edges:       edges,
-		Partial:     partial,
-		Diagnostics: append(head, semanticDiagnostics...),
-		Symbols:     declared,
-	}
+	return pkgs, topoKey, cacheHit, ""
 }
 
 // goAffectedDirs returns the package dirs of the changed go files plus every
@@ -635,7 +691,9 @@ func goCallableKey(dir, recv, name string) string {
 	return dir + "\x00" + name
 }
 
-func goSemanticEdges(ctx context.Context, root string, files []string, symbols []core.SymbolRecord, pkgs []goListPackage, deps goDeps) ([]core.Edge, []compilerDecl, []string) {
+// goSemanticEdges type-checks the packages of files. unchecked names the
+// package dirs it had no time left for.
+func goSemanticEdges(ctx context.Context, root string, files []string, symbols []core.SymbolRecord, pkgs []goListPackage, deps goDeps) (edges []core.Edge, decls []compilerDecl, diagnostics, unchecked []string) {
 	symbolIdx := newGoSymbolIndex(symbols)
 	pkgDirsByImport := map[string][]string{}
 	importPathByDir := map[string]string{}
@@ -651,9 +709,6 @@ func goSemanticEdges(ctx context.Context, root string, files []string, symbols [
 		filesByDir[packageDir(file)] = append(filesByDir[packageDir(file)], file)
 	}
 
-	var edges []core.Edge
-	var decls []compilerDecl
-	var diagnostics []string
 	dirs := make([]string, 0, len(filesByDir))
 	for d := range filesByDir {
 		dirs = append(dirs, d)
@@ -690,6 +745,7 @@ func goSemanticEdges(ctx context.Context, root string, files []string, symbols [
 		decls []compilerDecl
 		pkg   *types.Package
 		err   error
+		late  bool // not checked: the deadline had passed
 		// typeErr: the package's first type error; its edges come from a
 		// partial type-check (BUG-03).
 		typeErr string
@@ -735,7 +791,7 @@ func goSemanticEdges(ctx context.Context, root string, files []string, symbols [
 				// Honor cancellation: a timed-out index must stop burning
 				// CPU here, not keep type-checking packages past deadline.
 				if err := ctx.Err(); err != nil {
-					outcomes[di] = dirOutcome{err: err}
+					outcomes[di] = dirOutcome{err: err, late: true}
 					continue
 				}
 				u := units[di]
@@ -750,6 +806,12 @@ func goSemanticEdges(ctx context.Context, root string, files []string, symbols [
 	close(dirCh)
 	wg.Wait()
 	for di, o := range outcomes {
+		if o.late {
+			if n := len(unchecked); n == 0 || unchecked[n-1] != units[di].dir { // units go dir by dir
+				unchecked = append(unchecked, units[di].dir)
+			}
+			continue
+		}
 		if o.err != nil {
 			diagnostics = append(diagnostics, "semantic package "+units[di].dir+" skipped: "+o.err.Error())
 			continue
@@ -776,7 +838,7 @@ func goSemanticEdges(ctx context.Context, root string, files []string, symbols [
 	}
 	diagnostics = append(diagnostics, "resolved "+itoa(countEdgesOfType(edges, core.EdgeCalls))+" native call edge(s)")
 	diagnostics = append(diagnostics, "resolved "+itoa(countEdgesOfType(edges, core.EdgeUsesType))+" native type-use edge(s)")
-	return edges, decls, diagnostics
+	return MergeClaims(edges), decls, diagnostics, unchecked
 }
 
 // importsC reports whether any file imports "C" (cgo).
@@ -2016,8 +2078,7 @@ func lastPathSegment(path string) string {
 // index — callers may be scoped to changed packages, targets live anywhere.
 func goCallSiteEdges(callers, all []core.SymbolRecord, pkgDirsByImport map[string][]string, modules *goModuleDirs) []core.Edge {
 	idx := newGoNativeIndex(all)
-	var edges []core.Edge
-	seen := map[string]bool{}
+	edges := newPositionedEdges()
 	for _, caller := range callers {
 		if caller.Language != "go" || !callableKind(caller.Kind) {
 			continue
@@ -2056,15 +2117,12 @@ func goCallSiteEdges(callers, all []core.SymbolRecord, pkgDirsByImport map[strin
 			if target.ID == caller.ID {
 				continue
 			}
-			key := caller.ID + "\x00" + target.ID
-			if seen[key] {
-				continue
-			}
-			seen[key] = true
-			edges = append(edges, symbolEdge(caller, target, core.EdgeCalls, 0.99))
+			// With its position, so that a guess for the same call falls away
+			// where no type-checked edge says so (a nested module).
+			edges.add(symbolEdge(caller, target, core.EdgeCalls, 0.99), callSite.Line, callSite.Col)
 		}
 	}
-	return edges
+	return edges.finish()
 }
 
 func splitGoCallSite(callee string) (string, string) {
@@ -2215,7 +2273,7 @@ func goContainsType(rawText, name string) bool {
 
 // goListTopologyKey hashes everything go list output depends on: module
 // files, the sorted go-file set, and each file's import block.
-func goListTopologyKey(root string, files []string, symbols []core.SymbolRecord) string {
+func goListTopologyKey(root string, files []string, symbols []core.SymbolRecord, modules *goModuleDirs) string {
 	h := sha256.New()
 	// Environment and toolchain change go list output (GOOS/GOARCH gate file
 	// sets via build tags; GOFLAGS can add -mod=vendor). Known residual: an
@@ -2228,6 +2286,7 @@ func goListTopologyKey(root string, files []string, symbols []core.SymbolRecord)
 		h.Write([]byte(env + "=" + os.Getenv(env) + ";"))
 	}
 	h.Write([]byte(runtime.Version()))
+	h.Write([]byte(modules.fingerprint()))
 	for _, mod := range []string{"go.mod", "go.sum", "go.work", "go.work.sum"} {
 		if b, err := os.ReadFile(filepath.Join(root, mod)); err == nil {
 			h.Write([]byte(mod))
@@ -2409,8 +2468,21 @@ func goExportTimeout() time.Duration {
 	return 2 * time.Minute
 }
 
+// goExportWait is goExportTimeout, or half of what is left before ctx ends
+// when that is less: an incremental pass has 30 seconds, and waiting two
+// minutes left nothing for typing the dependencies from source instead.
+func goExportWait(ctx context.Context) time.Duration {
+	wait := goExportTimeout()
+	if end, ok := ctx.Deadline(); ok {
+		if half := time.Until(end) / 2; half < wait {
+			wait = half
+		}
+	}
+	return wait
+}
+
 // goListExportBounded runs `go list -export`, waiting at most
-// goExportTimeout. Past it, the command keeps running in the background and
+// goExportWait. Past it, the command keeps running in the background and
 // saves its listing to the cache when it finishes (until ctx ends).
 func goListExportBounded(ctx context.Context, root, topoKey, cachePath string) ([]byte, bool, error) {
 	cmd := goCommand(ctx, root, "list", "-e", "-deps", "-export", "-json=ImportPath,Export", "./...")
@@ -2432,7 +2504,7 @@ func goListExportBounded(ctx context.Context, root, topoKey, cachePath string) (
 			return nil, false, errors.New(diag)
 		}
 		return stdout.Bytes(), false, nil
-	case <-time.After(goExportTimeout()):
+	case <-time.After(goExportWait(ctx)):
 		go func() {
 			if err := <-done; err == nil {
 				saveGoListCache(cachePath, topoKey, stdout.Bytes())

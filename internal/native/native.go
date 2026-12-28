@@ -72,7 +72,43 @@ type Config struct {
 	// (or the stored edges may not follow the edited declarations), so a
 	// scoped analyzer re-attributes them too.
 	CallerFiles []string
+	// Owed holds, per analyzer, earlier changes its last incremental pass
+	// did not get through (it failed, or ran out of time). Its next pass
+	// covers them with this run's.
+	Owed map[string]Owed
 }
+
+// Owed is what an analyzer still has to analyze from earlier runs.
+type Owed struct {
+	ChangedFiles   []string
+	CallerFiles    []string            // see Config.CallerFiles
+	PrevChanged    []core.SymbolRecord // see Config.PrevChanged
+	FileSetChanged bool
+	// Due: run it now, also when this run changed no file of its languages.
+	Due bool
+	// Timeouts counts the passes that ran out of time on them. Each one
+	// doubles the next one's budget: the time it ran out of would run out
+	// again. Somebody waits for a run that follows an edit, so that budget
+	// stops at editCap unless the run is a scheduled retry.
+	Timeouts  int
+	Scheduled bool
+}
+
+// budget is what an incremental pass whose own budget is own gets.
+func (o Owed) budget(own time.Duration) time.Duration {
+	limit := max(own, editCap)
+	if o.Scheduled {
+		limit = completionCap
+	}
+	for n := 0; n < o.Timeouts && own < limit; n++ {
+		own = min(2*own, limit)
+	}
+	return own
+}
+
+// editCap bounds what earlier timeouts add to the budget of an incremental
+// pass after an edit.
+const editCap = 5 * time.Minute
 
 // completionCap bounds a run-to-completion pass (a safety net for a hung
 // toolchain, not a performance knob).
@@ -153,6 +189,18 @@ type Request struct {
 type Result struct {
 	Edges       []core.Edge
 	Diagnostics []string
+	// Failed says why the pass produced nothing to go by: its tool did not
+	// start, crashed, ran out of time or wrote something unreadable. The
+	// stored edges stay and the pass is due again.
+	Failed string
+	// Unfinished says what the pass left out although its edges are good:
+	// packages it had no time for, or a compiler that failed beside a source
+	// pass that did not. Partial must then name the dirs it did cover.
+	Unfinished string
+	// NoTool: what Failed or Unfinished tells of is a missing tool, so a
+	// cheap check decides whether another pass can do better
+	// (Incomplete.Unavailable).
+	NoTool bool
 	// Symbols are declarations the compiler attributed that the parser did
 	// not index (Java: anonymous classes in field initializers, 2026-10-12).
 	// The indexer stores them beside the parsed symbols so edges can land
@@ -169,10 +217,21 @@ type Result struct {
 	Partial map[string][]string
 	// Completed names analyzers that finished a full pass this run.
 	Completed []string
-	// Incomplete names analyzers that were due a full pass this run, had
-	// files to analyze, and did not complete it: unavailable, failed, timed
-	// out, or produced no edges. The indexer schedules their retry.
+	// CaughtUp names analyzers whose incremental pass covered every change
+	// asked of it, earlier ones (Config.Owed) included.
+	CaughtUp []string
+	// Incomplete names analyzers that had files to analyze this run and did
+	// not get through them: unavailable, failed or timed out. The indexer
+	// schedules their retry.
 	Incomplete map[string]Incomplete
+	// NoFiles names analyzers the repository has no file for.
+	NoFiles []string
+	// Disabled names analyzers the configuration turns off. Their edges are
+	// not in this result, and are not carried.
+	Disabled []string
+	// Whole lists the languages whose edges in this result are the complete
+	// set, not a part beside carried ones.
+	Whole []string
 	// Unavailable names the analyzers that could not run this run (their
 	// compiler or runtime missing), whatever their pass was due.
 	Unavailable []string
@@ -184,7 +243,17 @@ type Incomplete struct {
 	// configuration missing), so a cheap availability check decides
 	// whether a retry can succeed.
 	Unavailable bool
-	Reason      string
+	// Full: the pass was a full one, so a full one is due again; otherwise
+	// the changes it was asked about are.
+	Full bool
+	// TimedOut: it ran out of time.
+	TimedOut bool
+	Reason   string
+}
+
+// failed is the result of a pass that did not run to its end.
+func failed(why string) Result {
+	return Result{Failed: why, Diagnostics: []string{why}}
 }
 
 func (r *Result) incomplete(name string, why Incomplete) {
@@ -206,7 +275,12 @@ func AnalyzerAvailable(ctx context.Context, root, name string, cfg Config) (avai
 			if !analyzerEnabled(a, cfg) {
 				return Availability{}, false
 			}
-			return a.Available(ctx, root), true
+			avail := a.Available(ctx, root)
+			if avail.Available && name == "java" && findJDK() == nil {
+				// Without a JDK the pass runs but attributes nothing.
+				return Availability{Reason: noJDKReason}, true
+			}
+			return avail, true
 		}
 	}
 	return Availability{}, false
@@ -250,26 +324,34 @@ func AnalyzeChanged(ctx context.Context, root string, symbols []core.SymbolRecor
 // legitimately contain no symbols.
 func AnalyzeChangedFiles(ctx context.Context, root string, symbols []core.SymbolRecord, cfg Config, changedLanguages map[string]bool, changedFiles, allFiles []string) Result {
 	if !cfg.Enabled {
-		return Result{Diagnostics: []string{"native analyzers disabled"}}
+		off := Result{Diagnostics: []string{"native analyzers disabled"}}
+		for _, a := range PriorityAnalyzers() {
+			off.Disabled = append(off.Disabled, a.Name())
+		}
+		return off
 	}
 	if cfg.Timeout <= 0 {
 		cfg.Timeout = defaultTimeout
 	}
 	files := filesByLanguage(symbols, allFiles)
+	ctx = withClasspathMemo(ctx)
 	var combined Result
 	for _, analyzer := range PriorityAnalyzers() {
 		if !analyzerEnabled(analyzer, cfg) {
 			combined.Diagnostics = append(combined.Diagnostics, analyzer.Name()+": skipped: disabled by config")
+			combined.Disabled = append(combined.Disabled, analyzer.Name())
 			continue
 		}
+		owed, owes := cfg.Owed[analyzer.Name()]
 		full := changedLanguages == nil || cfg.RunToCompletion[analyzer.Name()]
-		if !full && !touchesLanguages(analyzer, changedLanguages) {
+		if !full && !touchesLanguages(analyzer, changedLanguages) && !owed.Due {
 			combined.Diagnostics = append(combined.Diagnostics, analyzer.Name()+": skipped: no changed files in its languages (previous edges carried forward)")
 			combined.SkippedLanguages = append(combined.SkippedLanguages, analyzer.Languages()...)
 			continue
 		}
 		reqFiles := filterFiles(files, analyzer.Languages())
 		if len(reqFiles) == 0 {
+			combined.NoFiles = append(combined.NoFiles, analyzer.Name())
 			continue
 		}
 		avail := analyzer.Available(ctx, root)
@@ -280,9 +362,7 @@ func AnalyzeChangedFiles(ctx context.Context, root string, symbols []core.Symbol
 				analyzer.Name()+": skipped: "+avail.Reason+" (previous native edges carried forward)")
 			combined.SkippedLanguages = append(combined.SkippedLanguages, analyzer.Languages()...)
 			combined.Unavailable = append(combined.Unavailable, analyzer.Name())
-			if full {
-				combined.incomplete(analyzer.Name(), Incomplete{Unavailable: true, Reason: avail.Reason})
-			}
+			combined.incomplete(analyzer.Name(), Incomplete{Unavailable: true, Full: full, Reason: avail.Reason})
 			continue
 		}
 		// Budget scales with input size unless the user pinned a timeout:
@@ -310,16 +390,21 @@ func AnalyzeChangedFiles(ctx context.Context, root string, symbols []core.Symbol
 				}
 			}
 		}
+		if !full && !cfg.TimeoutPinned {
+			timeout = owed.budget(timeout)
+		}
 		runCtx, cancel := context.WithTimeout(ctx, timeout)
-		reqChanged := changedFiles
+		req := Request{Root: root, Symbols: symbols, Files: reqFiles, ChangedFiles: changedFiles, FileSetChanged: cfg.FileSetChanged, LinkedRoots: cfg.LinkedRoots, Resident: cfg.Resident, PrevChanged: cfg.PrevChanged, CallerFiles: cfg.CallerFiles}
 		if full {
-			reqChanged = nil // a full pass analyzes every package
+			req.ChangedFiles = nil // a full pass analyzes every package
+		} else if owes {
+			req.takeOn(owed)
 		}
 		began := time.Now()
 		if cfg.OnPass != nil {
 			cfg.OnPass(analyzer.Name(), len(reqFiles), full)
 		}
-		result := analyzer.Analyze(runCtx, Request{Root: root, Symbols: symbols, Files: reqFiles, ChangedFiles: reqChanged, FileSetChanged: cfg.FileSetChanged, LinkedRoots: cfg.LinkedRoots, Resident: cfg.Resident, PrevChanged: cfg.PrevChanged, CallerFiles: cfg.CallerFiles})
+		result := analyzer.Analyze(runCtx, req)
 		timedOut := errors.Is(runCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil
 		cancel()
 		mode := "incremental"
@@ -331,37 +416,52 @@ func AnalyzeChangedFiles(ctx context.Context, root string, symbols []core.Symbol
 		for _, diag := range result.Diagnostics {
 			combined.Diagnostics = append(combined.Diagnostics, analyzer.Name()+": "+diag)
 		}
-		// All-or-nothing: analyzers produce their full edge set or nothing
-		// (one subprocess, decoded at the end), so an empty result means the
-		// analyzer failed or was killed. Report its languages as skipped and
-		// the indexer carries the previously stored native edges forward —
-		// stale-proof, because edge endpoints embed blob SHAs and carried
-		// edges whose endpoint files changed no longer resolve and drop.
-		// A result WITH edges is complete even if the deadline expired at
-		// the boundary — never discard computed facts.
-		if len(result.Edges) == 0 {
-			reason := "no edges produced"
+		// An analyzer that failed leaves its stored edges in place: its
+		// languages are reported as skipped and the indexer carries them
+		// forward. That is safe because edge endpoints embed blob SHAs, so a
+		// carried edge whose endpoint is gone drops. A result with edges is
+		// good even if the deadline expired at the boundary: never discard
+		// computed facts. No edges and no failure is a repository with
+		// nothing to resolve, and that is done too: it used to count as a
+		// failure, to be tried again for as long as the index lived.
+		reason := result.Failed
+		if reason == "" && len(result.Edges) == 0 && timedOut {
+			reason = "timed out"
+		}
+		if reason != "" {
+			verdict := "no edges produced"
 			if timedOut {
-				reason = "timed out after " + timeout.String()
+				verdict = "timed out after " + timeout.String()
+				reason = verdict
 			}
 			combined.Diagnostics = append(combined.Diagnostics,
-				analyzer.Name()+": "+reason+" — previous native edges carried forward")
+				analyzer.Name()+": "+verdict+" — previous native edges carried forward")
 			combined.SkippedLanguages = append(combined.SkippedLanguages, analyzer.Languages()...)
-			if full {
-				combined.incomplete(analyzer.Name(), Incomplete{Reason: reason})
+			combined.incomplete(analyzer.Name(), Incomplete{Full: full, TimedOut: timedOut, Unavailable: result.NoTool, Reason: reason})
+			if result.NoTool {
+				combined.Unavailable = append(combined.Unavailable, analyzer.Name())
 			}
 			continue
 		}
 		combined.Edges = append(combined.Edges, result.Edges...)
 		combined.Symbols = append(combined.Symbols, result.Symbols...)
-		if full && !timedOut && len(result.Partial) == 0 {
-			combined.Completed = append(combined.Completed, analyzer.Name())
-		} else if full {
-			reason := "partial result"
-			if timedOut {
-				reason = "timed out after " + timeout.String()
+		switch {
+		case result.Unfinished != "":
+			combined.incomplete(analyzer.Name(), Incomplete{Full: full, TimedOut: timedOut, Unavailable: result.NoTool, Reason: result.Unfinished})
+			if result.NoTool {
+				combined.Unavailable = append(combined.Unavailable, analyzer.Name())
 			}
-			combined.incomplete(analyzer.Name(), Incomplete{Reason: reason})
+		case !full:
+			combined.CaughtUp = append(combined.CaughtUp, analyzer.Name())
+		case timedOut:
+			combined.incomplete(analyzer.Name(), Incomplete{Full: true, TimedOut: true, Reason: "timed out after " + timeout.String()})
+		case len(result.Partial) > 0:
+			combined.incomplete(analyzer.Name(), Incomplete{Full: true, Reason: "partial result"})
+		default:
+			combined.Completed = append(combined.Completed, analyzer.Name())
+		}
+		if len(result.Partial) == 0 {
+			combined.Whole = append(combined.Whole, analyzer.Languages()...)
 		}
 		for lang, dirs := range result.Partial {
 			if combined.Partial == nil {
@@ -371,6 +471,34 @@ func AnalyzeChangedFiles(ctx context.Context, root string, symbols []core.Symbol
 		}
 	}
 	return combined
+}
+
+// takeOn adds what an analyzer owes from earlier runs to this one's request.
+// A file changed in both keeps the symbols it had before the earlier change:
+// that is the state the analyzer's stored edges describe.
+func (r *Request) takeOn(o Owed) {
+	owed := fileSet(o.ChangedFiles)
+	union := func(a, b []string) []string {
+		out := append([]string(nil), a...)
+		have := fileSet(a)
+		for _, f := range b {
+			if !have[f] {
+				out = append(out, f)
+			}
+		}
+		sort.Strings(out)
+		return out
+	}
+	r.ChangedFiles = union(r.ChangedFiles, o.ChangedFiles)
+	r.CallerFiles = union(r.CallerFiles, o.CallerFiles)
+	r.FileSetChanged = r.FileSetChanged || o.FileSetChanged
+	prev := append([]core.SymbolRecord(nil), o.PrevChanged...)
+	for _, s := range r.PrevChanged {
+		if !owed[s.FilePath] {
+			prev = append(prev, s)
+		}
+	}
+	r.PrevChanged = prev
 }
 
 func touchesLanguages(analyzer Analyzer, changed map[string]bool) bool {

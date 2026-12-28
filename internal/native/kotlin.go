@@ -48,7 +48,7 @@ func (kotlinAnalyzer) Available(context.Context, string) Availability {
 }
 
 func (kotlinAnalyzer) Analyze(ctx context.Context, req Request) Result {
-	contexts, merged, note := kotlinClasspath(ctx, req.Root)
+	contexts, merged, note := kotlinClasspath(ctx, req.Root, req.ChangedFiles == nil)
 	byFile := map[string][]*core.SymbolRecord{}
 	for i := range req.Symbols {
 		s := &req.Symbols[i]
@@ -102,7 +102,7 @@ func (kotlinAnalyzer) Analyze(ctx context.Context, req Request) Result {
 	sites := 0
 	for _, f := range files {
 		if ctx.Err() != nil {
-			return Result{Diagnostics: []string{"cancelled"}}
+			return failed("out of time")
 		}
 		src, ok := sources[f]
 		if !ok {
@@ -143,7 +143,7 @@ var ktPackageDecl = regexp.MustCompile(`(?m)^[ \t]*package[ \t]+([\w.]+)`)
 
 // kotlinClasspath: the build's classpath per context, as the Java pass
 // gathers it (cached on the build files), or none without a JDK or a build.
-func kotlinClasspath(ctx context.Context, root string) ([]JavaClasspathContext, []string, string) {
+func kotlinClasspath(ctx context.Context, root string, again bool) ([]JavaClasspathContext, []string, string) {
 	if !anyFile(root, "pom.xml", "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts") {
 		return nil, nil, "no Maven or Gradle build: library members were not read"
 	}
@@ -156,7 +156,7 @@ func kotlinClasspath(ctx context.Context, root string) ([]JavaClasspathContext, 
 		return nil, nil, ""
 	}
 	defer os.RemoveAll(tmp)
-	cp, note, contexts := javacClasspathCachedContexts(ctx, j, root, tmp)
+	cp, note, contexts := javacClasspathCachedContexts(ctx, j, root, tmp, again)
 	var merged []string
 	for _, e := range strings.Split(cp, string(os.PathListSeparator)) {
 		if e != "" {

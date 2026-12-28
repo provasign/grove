@@ -657,6 +657,22 @@ func (s *Store) SetMeta(ctx context.Context, key, value string) error {
 	return nil
 }
 
+// SetMetas writes several keys in one transaction: all of them or none.
+func (s *Store) SetMetas(ctx context.Context, values map[string]string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	for key, value := range values {
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`, key, value); err != nil {
+			return fmt.Errorf("meta %q: %w", key, err)
+		}
+	}
+	return tx.Commit()
+}
+
 func (s *Store) markMigrationDone(ctx context.Context, key string) error {
 	_, err := s.db.ExecContext(ctx,
 		`INSERT INTO meta (key, value) VALUES (?, 'done') ON CONFLICT(key) DO UPDATE SET value = 'done'`, key)
@@ -1164,6 +1180,10 @@ func (s *Store) DeleteFilesNotIn(ctx context.Context, current map[string]bool) (
 		if err := deleteFileEdges(ctx, tx, filePath); err != nil {
 			return 0, err
 		}
+		// And the imports of it: the file is gone, not replaced.
+		if _, err := tx.ExecContext(ctx, `DELETE FROM edges3 WHERE to_id = (SELECT id FROM edge_nodes WHERE name = ?)`, "file:"+filePath); err != nil {
+			return 0, err
+		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM symbols WHERE file_path = ?`, filePath); err != nil {
 			return 0, err
 		}
@@ -1454,6 +1474,12 @@ func symbolStoreLess(a, b *core.SymbolRecord) bool {
 // SymbolStoreLess exposes the stored symbol order for callers that merge
 // symbol slices and must match AllSymbols exactly.
 func SymbolStoreLess(a, b *core.SymbolRecord) bool { return symbolStoreLess(a, b) }
+
+// CompilerDeclaredSymbols returns the symbols a compiler pass added to the
+// parsed ones.
+func (s *Store) CompilerDeclaredSymbols(ctx context.Context) ([]core.SymbolRecord, error) {
+	return s.querySymbols(ctx, 0, `WHERE modifiers LIKE '%"compiler-declared"%' ORDER BY file_path, span_start, id`)
+}
 
 func (s *Store) querySymbols(ctx context.Context, capHint int, tail string, args ...any) ([]core.SymbolRecord, error) {
 	rows, err := s.db.QueryContext(ctx, `

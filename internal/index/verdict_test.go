@@ -31,14 +31,24 @@ func persistVerdict(t *testing.T, st *store.Store, lines []string) {
 	}
 }
 
+// carry is one index run's verdict, with its last-good lines stored.
+func carry(t *testing.T, st *store.Store, current []string) []string {
+	t.Helper()
+	ctx := context.Background()
+	merged, lastGood := carryForwardVerdict(ctx, st, current)
+	if err := st.SetMeta(ctx, core.MetaNativeLastGood, lastGood); err != nil {
+		t.Fatal(err)
+	}
+	return merged
+}
+
 // Stack audit 2026-10-20 #10: re-carrying an unchanged diagnostic must not
 // grow the verdict (it went 2, 4, 6, 8, 10 lines).
 func TestCarryForwardVerdictDoesNotGrow(t *testing.T) {
-	ctx := context.Background()
 	initial := []string{"csharp: full pass over 1 file(s) took 30ms", "csharp: no edges produced — previous native edges carried forward"}
 	st := verdictStore(t, initial)
 	for round := 1; round <= 4; round++ {
-		next := carryForwardVerdict(ctx, st, initial)
+		next := carry(t, st, initial)
 		persistVerdict(t, st, next)
 		if !reflect.DeepEqual(next, initial) {
 			t.Fatalf("round %d: verdict = %q, want the current attempt only %q", round, next, initial)
@@ -50,13 +60,12 @@ func TestCarryForwardVerdictDoesNotGrow(t *testing.T) {
 // last good pass is reported once, followed by the current reason only;
 // earlier attempts are superseded, not accumulated.
 func TestCarryForwardVerdictKeepsLastGoodOnce(t *testing.T) {
-	ctx := context.Background()
 	st := verdictStore(t, nil)
 	good := []string{"java: full pass over 3 file(s) took 2s", "java: javac attributed 3 file(s)", "go: full pass over 1 file(s) took 1s", "go: resolved 4 native call edge(s)"}
-	persistVerdict(t, st, carryForwardVerdict(ctx, st, good))
+	persistVerdict(t, st, carry(t, st, good))
 
 	unchanged := []string{"java: skipped: no changed files in its languages (previous edges carried forward)", "go: incremental pass over 1 file(s) took 1s", "go: resolved 5 native call edge(s)"}
-	got := carryForwardVerdict(ctx, st, unchanged)
+	got := carry(t, st, unchanged)
 	persistVerdict(t, st, got)
 	want := []string{good[0], good[1], unchanged[0], unchanged[1], unchanged[2]}
 	if !reflect.DeepEqual(got, want) {
@@ -65,7 +74,7 @@ func TestCarryForwardVerdictKeepsLastGoodOnce(t *testing.T) {
 
 	for round := 0; round < 3; round++ {
 		unavailable := []string{"java: skipped: no JDK 11+ found (previous native edges carried forward)", "go: skipped: no changed files in its languages (previous edges carried forward)"}
-		got = carryForwardVerdict(ctx, st, unavailable)
+		got = carry(t, st, unavailable)
 		persistVerdict(t, st, got)
 		want = []string{good[0], good[1], unavailable[0], unchanged[1], unchanged[2], unavailable[1]}
 		if !reflect.DeepEqual(got, want) {
@@ -74,9 +83,9 @@ func TestCarryForwardVerdictKeepsLastGoodOnce(t *testing.T) {
 	}
 
 	// Disabled: its edges are dropped, so nothing of the old pass is claimed.
-	got = carryForwardVerdict(ctx, st, []string{"java: skipped: disabled by config", "go: skipped: no changed files in its languages (previous edges carried forward)"})
+	got = carry(t, st, []string{"java: skipped: disabled by config", "go: skipped: no changed files in its languages (previous edges carried forward)"})
 	persistVerdict(t, st, got)
-	got = carryForwardVerdict(ctx, st, []string{"java: skipped: no JDK 11+ found (previous native edges carried forward)"})
+	got = carry(t, st, []string{"java: skipped: no JDK 11+ found (previous native edges carried forward)"})
 	if want := []string{"java: skipped: no JDK 11+ found (previous native edges carried forward)"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("after disable: got %q want %q", got, want)
 	}
@@ -86,7 +95,6 @@ func TestCarryForwardVerdictKeepsLastGoodOnce(t *testing.T) {
 // old accumulated history. The success lines are recovered once, the
 // repeated attempt lines are dropped.
 func TestCarryForwardVerdictMigratesAccumulatedHistory(t *testing.T) {
-	ctx := context.Background()
 	old := []string{
 		"csharp: full pass over 9 file(s) took 1s", "csharp: resolved 12 native call edge(s)",
 		"csharp: full pass over 9 file(s) took 1s", "csharp: resolved 12 native call edge(s)",
@@ -95,7 +103,7 @@ func TestCarryForwardVerdictMigratesAccumulatedHistory(t *testing.T) {
 	}
 	st := verdictStore(t, old)
 	current := []string{"csharp: skipped: no changed files in its languages (previous edges carried forward)"}
-	got := carryForwardVerdict(ctx, st, current)
+	got := carry(t, st, current)
 	want := []string{"csharp: resolved 12 native call edge(s)", current[0]}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %q want %q", got, want)

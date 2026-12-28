@@ -5,7 +5,6 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -25,9 +24,20 @@ type jsTSAnalyzer struct{}
 // `typescript` whose entry point runs on require() — is never on the
 // resolution path. Only a typescript installed outside the repo (a trusted
 // global/toolchain install) can be loaded; if none exists the analyzer
-// degrades to the tree-sitter path. The repo root is passed to the script as
-// GROVE_ROOT for file access, never as the module-resolution cwd.
-func neutralNodeCWD() string { return os.TempDir() }
+// degrades to the tree-sitter path. The repo root is passed to the script in
+// its request for file access, never as the module-resolution cwd.
+//
+// A temporary directory inside the repository (TMPDIR=./tmp) is not outside
+// it: the root of the file system is used then.
+func neutralNodeCWD(root string) string {
+	dir := os.TempDir()
+	if isUnder(cleanResolved(root), cleanResolved(dir)) {
+		if abs, err := filepath.Abs(dir); err == nil {
+			return filepath.VolumeName(abs) + string(filepath.Separator)
+		}
+	}
+	return dir
+}
 
 // tsPayloadSentinel precedes the resolver's JSON on stdout (see Analyze).
 const tsPayloadSentinel = "@@GROVE_TS_PAYLOAD@@"
@@ -247,18 +257,14 @@ func plainJavaScriptProject(root string) bool {
 }
 
 func (jsTSAnalyzer) Analyze(ctx context.Context, req Request) Result {
-	filesJSON, err := jsonMarshal(req.Files)
-	if err != nil {
-		return Result{Diagnostics: []string{"failed to encode file list: " + err.Error()}}
-	}
 	// Trusted (default): run node in the repo so its own typescript loads,
 	// like any dev tool. Untrusted: run from a neutral cwd so the repo's
 	// node_modules is never on the module-resolution path; the repo root still
-	// reaches the script via GROVE_ROOT. appendEnv scrubs grove's secrets from
+	// reaches the script in its request. appendEnv scrubs grove's secrets from
 	// the subprocess environment in BOTH modes.
 	dir := req.Root
 	if untrustedMode(req.Root) {
-		dir = neutralNodeCWD()
+		dir = neutralNodeCWD(req.Root)
 	}
 	tsModule, _, _ := tsModuleFor(req.Root)
 	var out []byte
@@ -269,7 +275,7 @@ func (jsTSAnalyzer) Analyze(ctx context.Context, req Request) Result {
 		line, werr := w.call(ctx, request)
 		switch {
 		case werr != nil && ctx.Err() != nil:
-			return Result{Diagnostics: []string{"typescript worker: " + werr.Error()}}
+			return failed("typescript worker: " + werr.Error())
 		case werr != nil:
 			workerNote = "typescript worker failed, ran one-shot: " + clip(werr.Error(), 300)
 		case bytes.HasPrefix(bytes.TrimSpace(tsPayload(line)), []byte(`{"error"`)):
@@ -292,19 +298,25 @@ func (jsTSAnalyzer) Analyze(ctx context.Context, req Request) Result {
 	if out == nil {
 		scriptEnv, err := tsScriptEnv()
 		if err != nil {
-			return Result{Diagnostics: []string{"typescript resolver script: " + err.Error()}}
+			return failed("typescript resolver script: " + err.Error())
 		}
+		// The request goes in a file: Linux allows one environment variable
+		// 128 KB, about 2,900 file names.
+		request, err := jsonMarshal(map[string]any{"root": req.Root, "files": req.Files, "changed": tsChangedFiles(req)})
+		if err != nil {
+			return failed("failed to encode file list: " + err.Error())
+		}
+		requestFile, err := writeTemp("", "grove-ts-*.json", string(request))
+		if err != nil {
+			return failed("failed to write the file list: " + err.Error())
+		}
+		defer os.Remove(requestFile)
 		heapMB := tsHeapMB()
-		cmd := exec.CommandContext(ctx, "node", tsNodeArgs(heapMB)...)
+		cmd := oneShot(ctx, "node", tsNodeArgs(heapMB)...)
 		cmd.Dir = dir
-		env := []string{scriptEnv, "GROVE_FILES=" + string(filesJSON), "GROVE_ROOT=" + req.Root, "GROVE_TS_MODULE=" + tsModule, "GROVE_TS_TYPES=" + tsExternalTypes(tsModule)}
+		env := []string{scriptEnv, "GROVE_TS_REQUEST=" + requestFile, "GROVE_TS_MODULE=" + tsModule, "GROVE_TS_TYPES=" + tsExternalTypes(tsModule)}
 		if share := os.Getenv("GROVE_TS_SHED_SHARE"); share != "" {
 			env = append(env, "GROVE_TS_SHED_SHARE="+share)
-		}
-		if changed := tsChangedFiles(req); changed != nil {
-			if b, err := jsonMarshal(changed); err == nil {
-				env = append(env, "GROVE_CHANGED="+string(b))
-			}
 		}
 		cmd.Env = appendEnv(env...)
 		var stdout, stderr bytes.Buffer
@@ -313,7 +325,7 @@ func (jsTSAnalyzer) Analyze(ctx context.Context, req Request) Result {
 		out = stdout.Bytes()
 		stdoutText = stdout.String()
 		if err != nil {
-			return Result{Diagnostics: []string{tsBootstrapFailure(req.Root, err, stderr.String()+"\n"+stdout.String(), heapMB)}}
+			return failed(tsBootstrapFailure(req.Root, err, stderr.String()+"\n"+stdout.String(), heapMB))
 		}
 		stderrText, _, _ = tsSplitProgress(stderr.String())
 	}
@@ -396,8 +408,8 @@ func (jsTSAnalyzer) Analyze(ctx context.Context, req Request) Result {
 		Decls []compilerDecl `json:"decls"`
 	}
 	if err := unmarshalJSON(tsPayload(out), &payload); err != nil {
-		return Result{Diagnostics: []string{"typescript resolver JSON decode failed: " + err.Error() +
-			": stdout starts " + strconv.Quote(clip(stdoutText, 160)) + "; stderr " + strconv.Quote(clip(stderrText, 160))}}
+		return failed("typescript resolver JSON decode failed: " + err.Error() +
+			": stdout starts " + strconv.Quote(clip(stdoutText, 160)) + "; stderr " + strconv.Quote(clip(stderrText, 160)))
 	}
 	tsLastCacheSheds.Store(payload.CacheSheds)
 	fileScope := fileSet(req.Files)
@@ -1762,8 +1774,7 @@ if (process.env.GROVE_TS_WORKER === '1') {
   });
   rl.on('close', () => process.exit(0));
 } else {
-  const out = analyze({root: process.env.GROVE_ROOT, files: JSON.parse(process.env.GROVE_FILES || '[]'),
-    changed: JSON.parse(process.env.GROVE_CHANGED || 'null')});
+  const out = analyze(JSON.parse(fs.readFileSync(process.env.GROVE_TS_REQUEST, 'utf8')));
   process.stdout.write("\n@@GROVE_TS_PAYLOAD@@");
   console.log(JSON.stringify(out));
 }
@@ -1790,7 +1801,7 @@ func WarmTSWorker(ctx context.Context, root string, files []string) {
 	}
 	dir := root
 	if untrustedMode(root) {
-		dir = neutralNodeCWD()
+		dir = neutralNodeCWD(root)
 	}
 	request, err := jsonMarshal(map[string]any{"root": root, "files": files, "warm": true})
 	if err != nil {

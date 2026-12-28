@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"os"
 	"path/filepath"
 	"sort"
@@ -182,18 +181,6 @@ func (p *indexProgress) flush(ctx context.Context) {
 	}
 }
 
-// native persists the analyzers' per-language verdicts for this run.
-func (p *indexProgress) native(diagnostics []string) {
-	if p == nil || p.store == nil {
-		return
-	}
-	raw, err := json.Marshal(diagnostics)
-	if err != nil {
-		return
-	}
-	_ = p.store.SetMeta(context.Background(), core.MetaIndexNative, string(raw))
-}
-
 // finish stamps the run's end and final phase.
 func (p *indexProgress) finish(runErr error) {
 	if p == nil || p.store == nil {
@@ -214,6 +201,11 @@ func (p *indexProgress) finish(runErr error) {
 	_ = p.store.SetMeta(ctx, core.MetaIndexProgress, "")
 	_ = p.store.SetMeta(ctx, core.MetaIndexFinished, time.Now().UTC().Format(time.RFC3339))
 	p.tell(phase, "")
+	if runErr != nil {
+		// The index is not of this tree: whoever asks which commit it
+		// describes gets the last one it did.
+		return
+	}
 	head, ref := gitHead(p.root)
 	_ = p.store.SetMeta(ctx, core.MetaIndexHead, head)
 	_ = p.store.SetMeta(ctx, core.MetaIndexRef, ref)

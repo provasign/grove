@@ -37,11 +37,11 @@ func (phpAnalyzer) Analyze(ctx context.Context, req Request) Result {
 	_ = ctx
 	data, err := osReadFile(filepath.Join(req.Root, "composer.json"))
 	if err != nil {
-		return Result{Diagnostics: []string{"composer.json read failed: " + err.Error()}}
+		return failed("composer.json read failed: " + err.Error())
 	}
 	var composer composerJSON
 	if err := unmarshalJSON(data, &composer); err != nil {
-		return Result{Diagnostics: []string{"composer.json decode failed: " + err.Error()}}
+		return failed("composer.json decode failed: " + err.Error())
 	}
 	psr4 := map[string][]string{}
 	addPSR4(psr4, composer.Autoload.PSR4)

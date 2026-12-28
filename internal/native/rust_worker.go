@@ -632,6 +632,11 @@ func rustWorkerUpdate(ctx context.Context, req Request, record *rustScipCacheFil
 		if slices.Contains(record.Declared, f) || strings.ContainsAny(macroFiles[f], "([") || rustDefinesMacro(req.Root, f) {
 			return nil, "", false
 		}
+		if rustScopeLines(req.Root, f) != record.Scope[f] {
+			// A module or a re-export came or went: calls in files that are
+			// not among the edited ones may resolve differently now.
+			return nil, "", false
+		}
 		changed = append(changed, f)
 	}
 	bin, _ := rustAnalyzerBin()
