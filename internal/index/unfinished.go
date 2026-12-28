@@ -37,12 +37,14 @@ const (
 	// Indexer.Generation).
 	metaGeneration = "index-generation"
 
-	// maxUnfinishedBytes and maxOwedBytes bound the notes. Past them the
-	// note says "all of it", which costs a full pass and no memory. Every
-	// run reads what is owed, so that one is smaller.
-	maxUnfinishedBytes = 8 << 20
-	maxOwedBytes       = 2 << 20
 )
+
+// maxUnfinishedBytes and maxOwedBytes bound the notes. Past them the note
+// says "all of it", which costs a full pass and no memory. Every run reads
+// what is owed, so that one is smaller.
+const maxUnfinishedBytes = 8 << 20
+
+var maxOwedBytes = 2 << 20 // a variable for its test
 
 // changes is a set of changed files and what the index held for them before.
 type changes struct {

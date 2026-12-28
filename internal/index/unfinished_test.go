@@ -201,6 +201,42 @@ func TestHangingGoPassIsMadeUpFor(t *testing.T) {
 	}
 }
 
+// Very many owed changes cost a full pass, not a note read by every run.
+func TestOwedNoteStaysSmall(t *testing.T) {
+	limit := maxOwedBytes
+	defer func() { maxOwedBytes = limit }()
+	for _, small := range []bool{false, true} {
+		maxOwedBytes = limit
+		if small {
+			maxOwedBytes = 10
+		}
+		root := t.TempDir()
+		ctx := context.Background()
+		writeFiles(t, root, slowGoRepo)
+		st, err := store.Open(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		idx := New(parser.NewEngine(), st)
+		if _, _, err := idx.Index(ctx, root); err != nil {
+			t.Fatal(err)
+		}
+		if !idx.loadNativeComplete(ctx)["go"] {
+			t.Skip("no Go pass")
+		}
+		writeFiles(t, root, map[string]string{"a/a.go": slowGoEdit})
+		idx.nativeConfig.Timeout, idx.nativeConfig.TimeoutPinned = time.Nanosecond, true
+		if _, _, err := idx.Index(ctx, root); err != nil {
+			t.Fatal(err)
+		}
+		owes, done := idx.loadNativeOwed(ctx)["go"] != nil, idx.loadNativeComplete(ctx)["go"]
+		if owes == small || done == small {
+			t.Errorf("limit %d: owed %v, complete %v", maxOwedBytes, owes, done)
+		}
+		st.Close()
+	}
+}
+
 // A changed build file is due for its analyzer. With no source of its
 // languages in the repository, the pass stayed due and every index rebuilt
 // the edges.

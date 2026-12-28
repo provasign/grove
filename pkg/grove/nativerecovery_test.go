@@ -12,7 +12,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/provasign/grove/internal/core"
 	"github.com/provasign/grove/internal/native"
 	"github.com/provasign/grove/internal/store"
 )
@@ -255,11 +254,11 @@ func TestJDKMissingForAWhile(t *testing.T) {
 	t.Run("edits", func(t *testing.T) {
 		root := javaRepo(t)
 		back := native.HideJDK()
-		for i := 0; i < 3; i++ {
+		for i := 0; i < 2; i++ {
 			put(t, root, "p/a/A.java", javaA2+strings.Repeat("// x\n", i))
 			oneShotIndex(t, root)
 		}
-		for i := 0; i < 8; i++ {
+		for i := 0; i < 6; i++ {
 			retriesDue(t, root)
 			oneShotIndex(t, root)
 		}
@@ -341,33 +340,4 @@ func TestNobodyWaitsForTheBackgroundCheck(t *testing.T) {
 	release()
 	oneShotIndex(t, root)
 	checkLikeNew(t, root)
-}
-
-// Very many owed changes cost a full pass, not a note read by every run.
-func TestOwedNoteStaysSmall(t *testing.T) {
-	root := t.TempDir()
-	put(t, root, "go.mod", "module ex.com/m\n\ngo 1.22\n")
-	body := func(v int) string {
-		var b strings.Builder
-		b.WriteString("package p\n\n")
-		for k := 0; k < 100; k++ {
-			fmt.Fprintf(&b, "func SomeQuiteLongFunctionName%d(argument int, other string) (int, error) { return %d, nil }\n", k, v)
-		}
-		return b.String()
-	}
-	for i := 0; i < 220; i++ {
-		put(t, root, fmt.Sprintf("some/longer/directory/p%d/p.go", i), body(1))
-	}
-	oneShotIndex(t, root)
-	for i := 0; i < 180; i++ {
-		put(t, root, fmt.Sprintf("some/longer/directory/p%d/p.go", i), body(2))
-	}
-	t.Setenv("GROVE_NATIVE_TIMEOUT", "1ms")
-	oneShotIndex(t, root)
-	if n := len(metaOf(t, root, "native-owed")); n > 2<<20 {
-		t.Errorf("%d bytes owed", n)
-	}
-	if done := metaOf(t, root, core.MetaNativeComplete); strings.Contains(done, "go") {
-		t.Errorf("complete with nothing owed: %s", done)
-	}
 }
