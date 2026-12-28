@@ -163,7 +163,7 @@ func UnlockedManifests(root string) []Unlocked {
 				add(dir, "package.json", why(scope, "npm", "no package-lock.json, npm-shrinkwrap.json, pnpm-lock.yaml, yarn.lock or bun.lock covers it"))
 			}
 		}
-		if data, err := os.ReadFile(filepath.Join(dir, "Cargo.toml")); err == nil &&
+		if data, err := readFile(filepath.Join(dir, "Cargo.toml")); err == nil &&
 			(cargoDepsTable.Match(data) || cargoDepsDot.Match(data)) {
 			if _, ok := lockAbove(root, dir, "Cargo.lock"); !ok {
 				add(dir, "Cargo.toml", why(scope, "cargo", "no Cargo.lock"))
@@ -178,13 +178,13 @@ func UnlockedManifests(root string) []Unlocked {
 			_, err := os.Stat(filepath.Join(dir, name))
 			return err != nil
 		}
-		if data, err := os.ReadFile(filepath.Join(dir, "Podfile")); err == nil && podfilePods.Match(data) && missing("Podfile.lock") {
+		if data, err := readFile(filepath.Join(dir, "Podfile")); err == nil && podfilePods.Match(data) && missing("Podfile.lock") {
 			add(dir, "Podfile", why(scope, "cocoapods", "no Podfile.lock"))
 		}
-		if data, err := os.ReadFile(filepath.Join(dir, "Cartfile")); err == nil && len(strings.TrimSpace(string(data))) > 0 && missing("Cartfile.resolved") {
+		if data, err := readFile(filepath.Join(dir, "Cartfile")); err == nil && len(strings.TrimSpace(string(data))) > 0 && missing("Cartfile.resolved") {
 			add(dir, "Cartfile", "no Cartfile.resolved")
 		}
-		if data, err := os.ReadFile(filepath.Join(dir, "Package.swift")); err == nil && reSwiftPackageURL.Match(data) &&
+		if data, err := readFile(filepath.Join(dir, "Package.swift")); err == nil && reSwiftPackageURL.Match(data) &&
 			missing("Package.resolved") && len(xcodeResolved(dir)) == 0 {
 			add(dir, "Package.swift", why(scope, "swift", "no Package.resolved"))
 		}
@@ -209,7 +209,7 @@ func UnlockedManifests(root string) []Unlocked {
 				if _, _, restored := nugetAssetsFor(root, p); restored {
 					continue
 				}
-				if data, err := os.ReadFile(p); err == nil && strings.Contains(string(data), "PackageReference") {
+				if data, err := readFile(p); err == nil && strings.Contains(string(data), "PackageReference") {
 					add(dir, filepath.Base(p), "no packages.lock.json and no restore output (obj/project.assets.json): the packages its references bring in are not listed")
 				}
 			}
@@ -224,14 +224,14 @@ func UnlockedManifests(root string) []Unlocked {
 			}
 		}
 		if !pyLocked {
-			if data, err := os.ReadFile(filepath.Join(dir, "pyproject.toml")); err == nil && pyProjectDeps.Match(data) {
+			if data, err := readFile(filepath.Join(dir, "pyproject.toml")); err == nil && pyProjectDeps.Match(data) {
 				add(dir, "pyproject.toml", why(scope, "pypi", "no poetry.lock, uv.lock, Pipfile.lock or pylock.toml"))
 			}
-			if data, err := os.ReadFile(filepath.Join(dir, "Pipfile")); err == nil && pipfilePkgs.Match(data) {
+			if data, err := readFile(filepath.Join(dir, "Pipfile")); err == nil && pipfilePkgs.Match(data) {
 				add(dir, "Pipfile", why(scope, "pypi", "no Pipfile.lock"))
 			}
 			// pip-compile's and uv's output pins everything: a lockfile.
-			if data, err := os.ReadFile(filepath.Join(dir, "requirements.txt")); err == nil && !pipCompiled(data) {
+			if data, err := readFile(filepath.Join(dir, "requirements.txt")); err == nil && !pipCompiled(data) {
 				reason := why(scope, "pypi", "not a lockfile")
 				if reason == "not a lockfile" {
 					reason += ": packages its entries bring in are listed only when it pins them too"
@@ -263,7 +263,7 @@ func UnlockedManifests(root string) []Unlocked {
 }
 
 func npmDeclares(dir string) bool {
-	data, err := os.ReadFile(filepath.Join(dir, "package.json"))
+	data, err := readFile(filepath.Join(dir, "package.json"))
 	if err != nil {
 		return false
 	}
@@ -284,7 +284,7 @@ func npmDeclares(dir string) bool {
 // declares ("workspaces": [globs] or {"packages": [globs]}): name ->
 // directory relative to dir.
 func npmWorkspacePackages(dir string) map[string]string {
-	data, err := os.ReadFile(filepath.Join(dir, "package.json"))
+	data, err := readFile(filepath.Join(dir, "package.json"))
 	if err != nil {
 		return nil
 	}
@@ -311,7 +311,7 @@ func npmWorkspacePackages(dir string) map[string]string {
 		}
 		matches, _ := filepath.Glob(filepath.Join(dir, filepath.FromSlash(strings.TrimSuffix(g, "/"))))
 		for _, m := range matches {
-			b, err := os.ReadFile(filepath.Join(m, "package.json"))
+			b, err := readFile(filepath.Join(m, "package.json"))
 			if err != nil {
 				continue
 			}
@@ -339,7 +339,7 @@ func npmWorkspaceLocked(root, dir string) bool {
 			return true
 		}
 		lockName, _ := npmLockName(d)
-		if data, err := os.ReadFile(filepath.Join(d, lockName)); err == nil && lockName != "" {
+		if data, err := readFile(filepath.Join(d, lockName)); err == nil && lockName != "" {
 			var lock struct {
 				Packages map[string]json.RawMessage `json:"packages"`
 			}
@@ -383,7 +383,7 @@ func npmOnlySiblings(d, dir string) bool {
 	if !member {
 		return false
 	}
-	data, err := os.ReadFile(filepath.Join(dir, "package.json"))
+	data, err := readFile(filepath.Join(dir, "package.json"))
 	if err != nil {
 		return false
 	}
@@ -406,7 +406,7 @@ func npmOnlySiblings(d, dir string) bool {
 }
 
 func composerRequires(dir string) bool {
-	data, err := os.ReadFile(filepath.Join(dir, "composer.json"))
+	data, err := readFile(filepath.Join(dir, "composer.json"))
 	if err != nil {
 		return false
 	}

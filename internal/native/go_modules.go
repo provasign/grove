@@ -91,7 +91,7 @@ func (m *goModuleDirs) fingerprint() string {
 // is type-checked against their export data, which goes stale when they are
 // edited, though no import changes.
 func (m *goModuleDirs) replacedSources(symbols []core.SymbolRecord) string {
-	f, err := modfile.ParseLax("go.mod", m.mods["."], nil)
+	f, err := modfile.Parse("go.mod", m.mods["."], nil) // ParseLax drops the replacements
 	if err != nil {
 		return ""
 	}

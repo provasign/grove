@@ -57,7 +57,7 @@ func npmLockDirect(dir string) (held map[string]bool, recorded map[string]string
 	if !has {
 		return nil, nil, "", false
 	}
-	data, err := os.ReadFile(filepath.Join(dir, name))
+	data, err := readFile(filepath.Join(dir, name))
 	if err != nil {
 		return nil, nil, name, false
 	}
@@ -161,7 +161,7 @@ func pnpmImporter(lockDir, rel string) (held map[string]bool, recorded map[strin
 // yarnLockAt reads yarn.lock in lockDir as the graph does: with the root
 // package.json's resolutions and, for Yarn 1, its workspace packages.
 func yarnLockAt(lockDir string) *yarnLock {
-	data, err := os.ReadFile(filepath.Join(lockDir, "yarn.lock"))
+	data, err := readFile(filepath.Join(lockDir, "yarn.lock"))
 	if err != nil {
 		return nil
 	}
@@ -227,7 +227,7 @@ func lockMisses(root, dir string) []lockMiss {
 	}
 	// Cargo: the lockfile of the workspace holds every member's crates.
 	if lockDir, ok := lockAbove(root, dir, "Cargo.lock"); ok {
-		if data, err := os.ReadFile(filepath.Join(lockDir, "Cargo.lock")); err == nil {
+		if data, err := readFile(filepath.Join(lockDir, "Cargo.lock")); err == nil {
 			held := map[string]bool{}
 			for _, p := range tomlPackages(data) {
 				held[tomlString(p.fields["name"])] = true
@@ -260,7 +260,7 @@ func lockMisses(root, dir string) []lockMiss {
 			Require    map[string]string `json:"require"`
 			RequireDev map[string]string `json:"require-dev"`
 		}
-		cj, err := os.ReadFile(filepath.Join(dir, "composer.json"))
+		cj, err := readFile(filepath.Join(dir, "composer.json"))
 		if err == nil && json.Unmarshal(data, &lock) == nil && json.Unmarshal(cj, &c) == nil {
 			held := map[string]bool{}
 			for _, p := range append(append([]pkg{}, lock.Packages...), lock.PackagesDev...) {
@@ -287,7 +287,7 @@ func lockMisses(root, dir string) []lockMiss {
 		if !ok {
 			continue
 		}
-		data, err := os.ReadFile(filepath.Join(lockDir, lock))
+		data, err := readFile(filepath.Join(lockDir, lock))
 		if err != nil {
 			break
 		}
@@ -339,7 +339,7 @@ func lockDamage(dir string) []Unlocked {
 	var out []Unlocked
 	add := func(file, reason string) { out = append(out, Unlocked{File: file, Reason: reason}) }
 	read := func(name string) ([]byte, bool) {
-		data, err := os.ReadFile(filepath.Join(dir, name))
+		data, err := readFile(filepath.Join(dir, name))
 		return data, err == nil
 	}
 	if data, ok := read("go.mod"); ok {

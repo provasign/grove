@@ -110,7 +110,7 @@ func Scan(root string) Result {
 }
 
 func scanGo(root string, r *Result) {
-	if data, err := os.ReadFile(filepath.Join(root, "go.mod")); err == nil {
+	if data, err := readFile(filepath.Join(root, "go.mod")); err == nil {
 		if f, err := modfile.Parse("go.mod", data, nil); err == nil && f.Module != nil {
 			r.Packages = append(r.Packages, Package{Ecosystem: "go", Name: f.Module.Mod.Path, Manifest: "go.mod"})
 			local := map[string]Require{}
@@ -198,7 +198,7 @@ func scanGo(root string, r *Result) {
 }
 
 func scanNPM(root string, r *Result) {
-	data, err := os.ReadFile(filepath.Join(root, "package.json"))
+	data, err := readFile(filepath.Join(root, "package.json"))
 	if err != nil {
 		return
 	}
@@ -238,7 +238,7 @@ func scanNPM(root string, r *Result) {
 }
 
 func goModulePath(gomod string) string {
-	data, err := os.ReadFile(gomod)
+	data, err := readFile(gomod)
 	if err != nil {
 		return ""
 	}
@@ -249,7 +249,7 @@ func goModulePath(gomod string) string {
 // that file's contents.
 func findUp(start, name string) (string, []byte) {
 	for d := filepath.Clean(start); ; {
-		if data, err := os.ReadFile(filepath.Join(d, name)); err == nil {
+		if data, err := readFile(filepath.Join(d, name)); err == nil {
 			return d, data
 		}
 		parent := filepath.Dir(d)

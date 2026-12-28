@@ -2,7 +2,6 @@ package manifest
 
 import (
 	"encoding/json"
-	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -40,7 +39,7 @@ func vcpkgInstalled(dir string) map[string]*vcpkgInstalledPkg {
 	last := map[string]para{}
 	var order []string
 	for _, f := range files {
-		data, err := os.ReadFile(f)
+		data, err := readFile(f)
 		if err != nil {
 			continue
 		}
@@ -109,7 +108,7 @@ func vcpkgInstalled(dir string) map[string]*vcpkgInstalledPkg {
 // with whether each is a host (build-time) dependency.
 func vcpkgManifestNames(dir string) (direct, host map[string]bool) {
 	direct, host = map[string]bool{}, map[string]bool{}
-	data, err := os.ReadFile(filepath.Join(dir, "vcpkg.json"))
+	data, err := readFile(filepath.Join(dir, "vcpkg.json"))
 	if err != nil {
 		return direct, host
 	}

@@ -2,7 +2,6 @@ package manifest
 
 import (
 	"encoding/json"
-	"os"
 	"path"
 	"path/filepath"
 	"sort"
@@ -74,7 +73,7 @@ func jsonTrailingCommas(data []byte) []byte {
 }
 
 func readBunLock(file string) (*bunLock, map[string]bunPackage, error) {
-	data, err := os.ReadFile(file)
+	data, err := readFile(file)
 	if err != nil {
 		return nil, nil, err
 	}

@@ -110,7 +110,7 @@ func readBuildFile(dir, file string) ([]byte, error) {
 	if rel, err := filepath.Rel(top, real); err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return nil, errOutside
 	}
-	return os.ReadFile(real)
+	return readFile(real)
 }
 
 type requirementLine struct {

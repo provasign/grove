@@ -403,6 +403,27 @@ func TestGraphGoFromModuleCache(t *testing.T) {
 	}
 }
 
+// A module that go.mod does not list can be replaced too.
+func TestGraphGoReplacedBeyondGoMod(t *testing.T) {
+	cache := t.TempDir()
+	t.Setenv("GOMODCACHE", cache)
+	write(t, filepath.Join(cache, "cache/download/example.com/a/@v/v1.0.0.mod"), "module example.com/a\n\nrequire example.com/old v1.0.0\n")
+	write(t, filepath.Join(cache, "cache/download/example.com/fork/@v/v1.2.0.mod"), "module example.com/old\n\nrequire example.com/leaf v1.0.0\n")
+	write(t, filepath.Join(cache, "cache/download/example.com/leaf/@v/v1.0.0.mod"), "module example.com/leaf\n")
+	root := t.TempDir()
+	write(t, filepath.Join(root, "go.mod"), "module example.com/app\n\ngo 1.16\n\nrequire example.com/a v1.0.0\n\nreplace example.com/old => example.com/fork v1.2.0\n")
+	write(t, filepath.Join(root, "vendor", "modules.txt"), "# example.com/a v1.0.0\n## explicit\nexample.com/a\n# example.com/leaf v1.0.0\nexample.com/leaf\n# example.com/old v1.0.0 => example.com/fork v1.2.0\nexample.com/old\n")
+	edges, gaps := ScanGraphRepository(root)
+	wantEdges(t, edges, "go",
+		"unit:. -> example.com/a@v1.0.0",
+		"example.com/a@v1.0.0 -> example.com/old@v1.2.0",
+		"example.com/old@v1.2.0 -> example.com/leaf@v1.0.0",
+	)
+	if len(gaps) != 0 {
+		t.Errorf("%+v", gaps)
+	}
+}
+
 func TestGraphPythonUnlockedIsGap(t *testing.T) {
 	root := t.TempDir()
 	write(t, filepath.Join(root, "requirements.txt"), "requests==2.31.0\n")

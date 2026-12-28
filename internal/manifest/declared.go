@@ -1,8 +1,6 @@
 package manifest
 
 import (
-	"encoding/xml"
-	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -131,7 +129,7 @@ func resolvedDeclared(root, dir, scope string, have map[string]bool) (out []Reso
 		}
 	}
 	if !have["swift"] {
-		if data, err := os.ReadFile(filepath.Join(dir, "Package.swift")); err == nil {
+		if data, err := readFile(filepath.Join(dir, "Package.swift")); err == nil {
 			for _, m := range reSwiftPackage.FindAllStringSubmatch(string(data), -1) {
 				spec := strings.Join(strings.Fields(m[2]), " ")
 				name := swiftIdentity(m[1])
@@ -143,7 +141,7 @@ func resolvedDeclared(root, dir, scope string, have map[string]bool) (out []Reso
 		}
 	}
 	if !have["cocoapods"] {
-		if data, err := os.ReadFile(filepath.Join(dir, "Podfile")); err == nil {
+		if data, err := readFile(filepath.Join(dir, "Podfile")); err == nil {
 			for _, m := range rePodfilePod.FindAllStringSubmatch(string(data), -1) {
 				add("cocoapods", m[1], m[2], "Podfile", false)
 			}
@@ -207,7 +205,7 @@ var reGradleConfigDep = regexp.MustCompile(`(?m)(?:^|[;{])\s*(api|implementation
 // Gradle, and no other use in the same file.
 func mavenTestOnly(dir string) map[string]bool {
 	test, other := map[string]bool{}, map[string]bool{}
-	if data, err := os.ReadFile(filepath.Join(dir, "pom.xml")); err == nil {
+	if data, err := readFile(filepath.Join(dir, "pom.xml")); err == nil {
 		var pom struct {
 			Deps []struct {
 				GroupID    string `xml:"groupId"`
@@ -215,7 +213,7 @@ func mavenTestOnly(dir string) map[string]bool {
 				Scope      string `xml:"scope"`
 			} `xml:"dependencies>dependency"`
 		}
-		if xml.Unmarshal(data, &pom) == nil {
+		if readXML(data, &pom) == nil {
 			for _, d := range pom.Deps {
 				if strings.TrimSpace(d.Scope) == "test" {
 					test[d.GroupID+":"+d.ArtifactID] = true
@@ -226,7 +224,7 @@ func mavenTestOnly(dir string) map[string]bool {
 		}
 	}
 	for _, f := range []string{"build.gradle", "build.gradle.kts"} {
-		data, err := os.ReadFile(filepath.Join(dir, f))
+		data, err := readFile(filepath.Join(dir, f))
 		if err != nil {
 			continue
 		}

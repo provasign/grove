@@ -2,7 +2,6 @@ package manifest
 
 import (
 	"encoding/json"
-	"encoding/xml"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -18,7 +17,7 @@ import (
 var cargoCrateName = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 
 func scanCargo(root string, r *Result) {
-	data, err := os.ReadFile(filepath.Join(root, "Cargo.toml"))
+	data, err := readFile(filepath.Join(root, "Cargo.toml"))
 	if err != nil {
 		return
 	}
@@ -135,14 +134,14 @@ func scanGradle(root string, r *Result) { scanGradleBuild(root, r, true) }
 func scanGradleBuild(root string, r *Result, includes bool) {
 	var build, manifest string
 	for _, name := range []string{"build.gradle.kts", "build.gradle"} {
-		if data, err := os.ReadFile(filepath.Join(root, name)); err == nil {
+		if data, err := readFile(filepath.Join(root, name)); err == nil {
 			build, manifest = string(data), name
 			break
 		}
 	}
 	var settings, settingsName string
 	for _, name := range []string{"settings.gradle.kts", "settings.gradle"} {
-		if data, err := os.ReadFile(filepath.Join(root, name)); err == nil {
+		if data, err := readFile(filepath.Join(root, name)); err == nil {
 			settings, settingsName = string(data), name
 			break
 		}
@@ -229,7 +228,7 @@ func tomlArrayItems(line string) (items []string, closed bool) {
 // requirements.txt too recursed without end on "-e ." and on two projects
 // that install each other.
 func scanPyproject(root string, r *Result) {
-	data, err := os.ReadFile(filepath.Join(root, "pyproject.toml"))
+	data, err := readFile(filepath.Join(root, "pyproject.toml"))
 	if err != nil {
 		return
 	}
@@ -316,7 +315,7 @@ func normalizePyName(s string) string {
 }
 
 func scanMaven(root string, r *Result) {
-	data, err := os.ReadFile(filepath.Join(root, "pom.xml"))
+	data, err := readFile(filepath.Join(root, "pom.xml"))
 	if err != nil {
 		return
 	}
@@ -332,7 +331,7 @@ func scanMaven(root string, r *Result) {
 		Parent     dep    `xml:"parent"`
 		Deps       []dep  `xml:"dependencies>dependency"`
 	}
-	if xml.Unmarshal(data, &pom) != nil || pom.ArtifactID == "" {
+	if readXML(data, &pom) != nil || pom.ArtifactID == "" {
 		return
 	}
 	group, version := pom.GroupID, pom.Version
@@ -353,7 +352,7 @@ func scanMaven(root string, r *Result) {
 }
 
 func scanComposer(root string, r *Result) {
-	data, err := os.ReadFile(filepath.Join(root, "composer.json"))
+	data, err := readFile(filepath.Join(root, "composer.json"))
 	if err != nil {
 		return
 	}
@@ -387,7 +386,7 @@ func scanComposer(root string, r *Result) {
 		var other struct {
 			Name string `json:"name"`
 		}
-		if d, err := os.ReadFile(filepath.Join(dir, "composer.json")); err == nil && json.Unmarshal(d, &other) == nil && other.Name != "" {
+		if d, err := readFile(filepath.Join(dir, "composer.json")); err == nil && json.Unmarshal(d, &other) == nil && other.Name != "" {
 			local[other.Name] = filepath.Clean(dir)
 		}
 	}

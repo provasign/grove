@@ -181,7 +181,7 @@ var rePipPin = regexp.MustCompile(`^([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[^\]]*\])?\
 // "# via X" (X requires it) and "# via -r requirements.in" (the project
 // does). False when the file has no such comments.
 func (g *graphScan) requirementsViaGraph(dir, scope string) bool {
-	data, err := os.ReadFile(filepath.Join(dir, "requirements.txt"))
+	data, err := readFile(filepath.Join(dir, "requirements.txt"))
 	if err != nil || !strings.Contains(string(data), "# via") {
 		return false
 	}

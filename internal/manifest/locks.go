@@ -52,7 +52,7 @@ func lockAbove(root, dir, name string) (string, bool) {
 // npmRanges: the version range package.json in dir gives each dependency,
 // with whether it is a dev dependency.
 func npmRanges(dir string) (map[string]string, map[string]bool) {
-	data, err := os.ReadFile(filepath.Join(dir, "package.json"))
+	data, err := readFile(filepath.Join(dir, "package.json"))
 	if err != nil {
 		return nil, nil
 	}
@@ -120,7 +120,7 @@ func yamlLines(data []byte) []yamlLine {
 // binaries) and config dependencies. Those install the tool, they are not
 // packages of the project, and a bill of materials listed them.
 func readPNPMLock(path string) ([]byte, error) {
-	data, err := os.ReadFile(path)
+	data, err := readFile(path)
 	if err != nil {
 		return nil, err
 	}
@@ -182,6 +182,9 @@ func pnpmLocalRef(v string) (name, kind, dir string, ok bool) {
 	return "", "", "", false
 }
 
+// pnpmV5Key is a key of lockfile version 5: a name, a slash and a version.
+var pnpmV5Key = regexp.MustCompile(`^((?:@[^/@]+/)?[^/@]+)/(\d+\.\d+\.\d+[^/]*)$`)
+
 // pnpmPackageKey splits a key of the packages section: "name@1.0.0",
 // "/name@1.0.0" (v6), "/name/1.0.0" (v5), scoped names included.
 func pnpmPackageKey(k string) (name, version string) {
@@ -189,6 +192,9 @@ func pnpmPackageKey(k string) (name, version string) {
 		return n, kind + dir // a directory of the repository, not a version
 	}
 	k = strings.TrimPrefix(k, "/")
+	if m := pnpmV5Key.FindStringSubmatch(k); m != nil {
+		return m[1], pnpmVersion(m[2]) // before the peers: "a/1.0.0_@s+p@2.0.0"
+	}
 	if i := strings.IndexByte(k, '('); i > 0 {
 		k = k[:i] // a peer suffix: "a@1.0.0(p@2.0.0)"
 	}
@@ -386,7 +392,7 @@ func resolvedYarn(root, dir, scope string) []Resolved {
 	if !ok {
 		return nil
 	}
-	data, err := os.ReadFile(filepath.Join(lockDir, "yarn.lock"))
+	data, err := readFile(filepath.Join(lockDir, "yarn.lock"))
 	if err != nil {
 		return nil
 	}
@@ -584,7 +590,7 @@ func resolvedCargo(root, dir, scope string) []Resolved {
 	if !ok {
 		return nil
 	}
-	data, err := os.ReadFile(filepath.Join(lockDir, "Cargo.lock"))
+	data, err := readFile(filepath.Join(lockDir, "Cargo.lock"))
 	if err != nil {
 		return nil
 	}
@@ -715,7 +721,7 @@ func resolvedPython(dir, scope string, asIndexed bool) []Resolved {
 	// the project's own, and no registry or advisory service has it.
 	local := func(r *Resolved) { r.Local, r.Note = true, "built from a local directory or file" }
 	for _, file := range []string{"poetry.lock", "uv.lock"} {
-		data, err := os.ReadFile(filepath.Join(dir, file))
+		data, err := readFile(filepath.Join(dir, file))
 		if err != nil {
 			continue
 		}
@@ -734,7 +740,7 @@ func resolvedPython(dir, scope string, asIndexed bool) []Resolved {
 		break
 	}
 	if len(out) == 0 {
-		if data, err := os.ReadFile(filepath.Join(dir, "Pipfile.lock")); err == nil {
+		if data, err := readFile(filepath.Join(dir, "Pipfile.lock")); err == nil {
 			var lock map[string]json.RawMessage
 			if json.Unmarshal(data, &lock) == nil {
 				for _, sec := range []string{"default", "develop"} {
@@ -854,7 +860,7 @@ func mergeInstalledPython(dir, scope string, out []Resolved, unlisted bool) []Re
 }
 
 func pyMetadata(file string) (name, version string) {
-	data, err := os.ReadFile(file)
+	data, err := readFile(file)
 	if err != nil {
 		return "", ""
 	}
@@ -883,14 +889,14 @@ func pyTopLevel(info string) []string {
 			out = append(out, n)
 		}
 	}
-	if data, err := os.ReadFile(filepath.Join(info, "top_level.txt")); err == nil {
+	if data, err := readFile(filepath.Join(info, "top_level.txt")); err == nil {
 		for _, l := range strings.Split(string(data), "\n") {
 			addName(strings.TrimRight(l, "\r"))
 		}
 		sort.Strings(out)
 		return out
 	}
-	data, err := os.ReadFile(filepath.Join(info, "RECORD"))
+	data, err := readFile(filepath.Join(info, "RECORD"))
 	if err != nil {
 		return nil
 	}
@@ -1011,7 +1017,7 @@ func resolvedNuGetVersions(root, dir, scope string) []Resolved {
 	}
 	var out []Resolved
 	seen := map[string]bool{}
-	if data, err := os.ReadFile(filepath.Join(dir, "packages.lock.json")); err == nil {
+	if data, err := readFile(filepath.Join(dir, "packages.lock.json")); err == nil {
 		var lock struct {
 			Dependencies map[string]map[string]struct {
 				Type     string `json:"type"`
@@ -1043,7 +1049,7 @@ func resolvedNuGetVersions(root, dir, scope string) []Resolved {
 	central := map[string]string{}
 	centralSource := ""
 	if propsDir, ok := lockAbove(root, dir, "Directory.Packages.props"); ok {
-		if data, err := os.ReadFile(filepath.Join(propsDir, "Directory.Packages.props")); err == nil {
+		if data, err := readFile(filepath.Join(propsDir, "Directory.Packages.props")); err == nil {
 			for _, m := range msbuildItem.FindAllStringSubmatch(string(data), -1) {
 				if m[1] == "PackageVersion" {
 					central[strings.ToLower(m[2])] = msbuildVersion(m[3] + m[4])
@@ -1057,7 +1063,7 @@ func resolvedNuGetVersions(root, dir, scope string) []Resolved {
 			out = append(out, resolvedNuGetAssets(a, scope, source, seen)...)
 			continue
 		}
-		data, err := os.ReadFile(proj)
+		data, err := readFile(proj)
 		if err != nil {
 			continue
 		}

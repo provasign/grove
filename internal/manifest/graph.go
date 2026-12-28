@@ -226,7 +226,7 @@ func (g *graphScan) npmGraph(dir, scope string) {
 	if !ok {
 		return
 	}
-	data, err := os.ReadFile(filepath.Join(dir, file))
+	data, err := readFile(filepath.Join(dir, file))
 	if err != nil {
 		return
 	}
@@ -655,7 +655,7 @@ func yarnLocalDir(rng, locator string) (string, bool) {
 // yarnResolutions reads package.json "resolutions", keyed by the package
 // each entry forces.
 func yarnResolutions(dir string) map[string]string {
-	data, err := os.ReadFile(filepath.Join(dir, "package.json"))
+	data, err := readFile(filepath.Join(dir, "package.json"))
 	if err != nil {
 		return nil
 	}
@@ -694,7 +694,7 @@ func (g *graphScan) yarnGraph(lockDir, dir, scope string) {
 		lockScope = ""
 	}
 	if y == nil {
-		data, err := os.ReadFile(filepath.Join(lockDir, "yarn.lock"))
+		data, err := readFile(filepath.Join(lockDir, "yarn.lock"))
 		if err != nil {
 			return
 		}

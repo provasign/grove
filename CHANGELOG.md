@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+## v0.75.0 - 2026-12-28
+
+- **A C# method that returns a tuple has callers.** In `(int a, int b) Pair(int x)` and `Task<(int, int)> Pair(int x)` the result was read as the parameters, so a call `Pair(1)` did not fit and was dropped.
+- **`DiffSymbols` reports a lost `export` and a changed decorator or attribute**, also when the text of the declaration is the same: `export` taken off a TypeScript function, `@property` off a Python method.
+- **Manifests in UTF-16, with a byte order mark, or in Latin-1 XML are read.** They were taken for empty or broken.
+- **Go modules by what is fetched.** With `replace old => fork v1.2.0` a resolved module says which one is fetched. In a `go.work` the highest version is selected first and the replacements of all its members apply. The module graph has the edges of a replaced module that `go.mod` does not list.
+- **pnpm lockfile version 5**: a scoped package with a peer suffix has its own name and version.
+- **ResolverVersion bumped**: an existing index is resolved again once.
+
 ## v0.74.6 - 2026-12-27
 
 - **A TypeScript or JavaScript method has its own decorators only** (astkit v0.16.12). It also got those of every method before it in the class, so in a NestJS controller each route carried its neighbours' `@Get`, `@Header` and guards, and change impact on a decorator listed methods that do not use it. Decorators on classes and fields (`@Injectable()`, `@Entity()`, `@Column()`) were missing. On the NestJS repository 419 wrong edges are gone.

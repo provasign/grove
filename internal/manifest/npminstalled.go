@@ -38,7 +38,7 @@ func npmInstalled(dir string) (data []byte, source string, ok bool) {
 	}
 	pkgs := map[string]*npmInstalledEntry{}
 	source = "node_modules/.package-lock.json"
-	if b, err := os.ReadFile(filepath.Join(nm, ".package-lock.json")); err == nil {
+	if b, err := readFile(filepath.Join(nm, ".package-lock.json")); err == nil {
 		var lock struct {
 			Packages map[string]*npmInstalledEntry `json:"packages"`
 		}
@@ -108,7 +108,7 @@ type npmInstalledEntry struct {
 // npmInstalledManifest reads a package.json as a lockfile entry; a unit
 // (the project, a workspace) keeps its devDependencies.
 func npmInstalledManifest(dir string, unit bool) (*npmInstalledEntry, bool) {
-	b, err := os.ReadFile(filepath.Join(dir, "package.json"))
+	b, err := readFile(filepath.Join(dir, "package.json"))
 	if err != nil {
 		return nil, false
 	}
@@ -277,7 +277,7 @@ func npmManagerWrote(nm string) bool {
 		return false
 	}
 	stamped := func(dir string) bool {
-		b, err := os.ReadFile(filepath.Join(dir, "package.json"))
+		b, err := readFile(filepath.Join(dir, "package.json"))
 		return err == nil && (bytes.Contains(b, []byte(`"_resolved"`)) || bytes.Contains(b, []byte(`"_id"`)))
 	}
 	for _, ent := range entries {

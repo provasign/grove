@@ -53,7 +53,7 @@ func WriteGoModules(root string, rec GoModules) {
 
 func readGoModules(root string) (GoModules, bool) {
 	var rec GoModules
-	b, err := os.ReadFile(filepath.Join(root, ".grove", GoModulesFile))
+	b, err := readFile(filepath.Join(root, ".grove", GoModulesFile))
 	if err != nil || json.Unmarshal(b, &rec) != nil {
 		return rec, false
 	}
@@ -64,7 +64,7 @@ func readGoModules(root string) (GoModules, bool) {
 // lists the main module's direct requirements only. It returns the go
 // directive's version.
 func GoModDirectOnly(dir string) (string, bool) {
-	data, err := os.ReadFile(filepath.Join(dir, "go.mod"))
+	data, err := readFile(filepath.Join(dir, "go.mod"))
 	if err != nil {
 		return "", false
 	}

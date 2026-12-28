@@ -59,7 +59,7 @@ func cmakeFetchFiles(dir string) []string {
 		if err != nil || st.Size() > 4<<20 {
 			continue
 		}
-		if data, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(f))); err == nil && reCMakeFetchCall.Match(data) {
+		if data, err := readFile(filepath.Join(dir, filepath.FromSlash(f))); err == nil && reCMakeFetchCall.Match(data) {
 			out = append(out, f)
 		}
 	}
@@ -299,7 +299,7 @@ func resolvedCMakeFetch(dir, scope string) []Resolved {
 	var out []Resolved
 	seen := map[string]bool{}
 	for _, file := range cmakeFetchFiles(dir) {
-		data, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(file)))
+		data, err := readFile(filepath.Join(dir, filepath.FromSlash(file)))
 		if err != nil {
 			continue
 		}

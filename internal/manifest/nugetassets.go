@@ -49,7 +49,7 @@ func nugetAssetsFor(root, proj string) (*nugetAssets, string, bool) {
 		if err != nil || st.ModTime().Before(pst.ModTime()) {
 			continue
 		}
-		data, err := os.ReadFile(c)
+		data, err := readFile(c)
 		if err != nil {
 			continue
 		}

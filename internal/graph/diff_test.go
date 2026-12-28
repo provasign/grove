@@ -265,3 +265,20 @@ func TestDiffSymbolsPartialRenameAmbiguityDoesNotPair(t *testing.T) {
 		t.Fatalf("ambiguous partial rename must not pair: %+v", diff.Renamed)
 	}
 }
+
+// An export and a decorator are part of what callers rely on, wherever the
+// text of them is.
+func TestDiffSymbolsSeesExportsAndAnnotations(t *testing.T) {
+	sym := core.SymbolRecord{ID: "1", FilePath: "a.ts", Kind: core.SymbolKind("function"), Name: "f", QualifiedName: "f", Signature: "function f()", RawText: "function f() {}", Exports: true}
+	hidden, decorated := sym, sym
+	hidden.Exports = false
+	decorated.Annotations = []string{"@property"}
+	for name, after := range map[string]core.SymbolRecord{"export": hidden, "decorator": decorated} {
+		if d := DiffSymbols([]core.SymbolRecord{sym}, []core.SymbolRecord{after}); len(d.Changed) != 1 || d.Changed[0].SignatureChanged {
+			t.Errorf("%s: %+v", name, d)
+		}
+	}
+	if d := DiffSymbols([]core.SymbolRecord{sym}, []core.SymbolRecord{sym}); len(d.Changed) != 0 {
+		t.Errorf("%+v", d)
+	}
+}

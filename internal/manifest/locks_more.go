@@ -85,14 +85,14 @@ func resolvedSwift(dir, scope string) []Resolved {
 		return resolvedSwiftState(dir, scope)
 	}
 	direct := map[string]bool{}
-	if data, err := os.ReadFile(filepath.Join(dir, "Package.swift")); err == nil {
+	if data, err := readFile(filepath.Join(dir, "Package.swift")); err == nil {
 		for _, m := range reSwiftPackageURL.FindAllStringSubmatch(string(data), -1) {
 			direct[swiftIdentity(m[1])] = true
 		}
 	}
 	projects, _ := filepath.Glob(filepath.Join(dir, "*.xcodeproj", "project.pbxproj"))
 	for _, p := range projects {
-		if data, err := os.ReadFile(p); err == nil {
+		if data, err := readFile(p); err == nil {
 			for _, m := range reXcodePackageURL.FindAllStringSubmatch(string(data), -1) {
 				direct[swiftIdentity(m[1])] = true
 			}
@@ -114,7 +114,7 @@ func resolvedSwift(dir, scope string) []Resolved {
 	var out []Resolved
 	seen := map[string]bool{}
 	for _, f := range files {
-		data, err := os.ReadFile(f)
+		data, err := readFile(f)
 		if err != nil {
 			continue
 		}
@@ -170,13 +170,13 @@ var reCartfile = regexp.MustCompile(`^(github|git|binary)\s+"([^"]+)"\s+"([^"]+)
 // commit Carthage checked out. A package is named as SwiftPM names the
 // same repository.
 func resolvedCarthage(dir, scope string) []Resolved {
-	data, err := os.ReadFile(filepath.Join(dir, "Cartfile.resolved"))
+	data, err := readFile(filepath.Join(dir, "Cartfile.resolved"))
 	if err != nil {
 		return nil
 	}
 	direct := map[string]bool{}
 	for _, file := range []string{"Cartfile", "Cartfile.private"} {
-		if d, err := os.ReadFile(filepath.Join(dir, file)); err == nil {
+		if d, err := readFile(filepath.Join(dir, file)); err == nil {
 			for _, l := range strings.Split(string(d), "\n") {
 				if m := regexp.MustCompile(`^(github|git|binary)\s+"([^"]+)"`).FindStringSubmatch(strings.TrimSpace(l)); m != nil {
 					direct[cartIdentity(m[1], m[2])] = true
@@ -222,7 +222,7 @@ type podLock struct {
 var rePod = regexp.MustCompile(`^(\s*)- "?([^\s"(]+)(?:\s+\(([^)]*)\))?"?:?\s*$`)
 
 func readPodLock(path string) (*podLock, bool) {
-	data, err := os.ReadFile(path)
+	data, err := readFile(path)
 	if err != nil {
 		return nil, false
 	}
@@ -355,7 +355,7 @@ var reConanRequire = regexp.MustCompile(`(?:requires\s*\(|requires\s*=|tool_requ
 // written, and which of them are build or test requirements.
 func conanDeclared(dir string) (refs map[string]string, build map[string]bool) {
 	refs, build = map[string]string{}, map[string]bool{}
-	if data, err := os.ReadFile(filepath.Join(dir, "conanfile.txt")); err == nil {
+	if data, err := readFile(filepath.Join(dir, "conanfile.txt")); err == nil {
 		section := ""
 		for _, raw := range strings.Split(string(data), "\n") {
 			l := strings.TrimSpace(raw)
@@ -375,7 +375,7 @@ func conanDeclared(dir string) (refs map[string]string, build map[string]bool) {
 			}
 		}
 	}
-	if data, err := os.ReadFile(filepath.Join(dir, "conanfile.py")); err == nil {
+	if data, err := readFile(filepath.Join(dir, "conanfile.py")); err == nil {
 		for _, m := range reConanRequire.FindAllStringSubmatch(string(data), -1) {
 			if name, _, ok := strings.Cut(m[1], "/"); ok && name != "" {
 				if _, dup := refs[name]; !dup {
@@ -390,7 +390,7 @@ func conanDeclared(dir string) (refs map[string]string, build map[string]bool) {
 
 func resolvedConan(dir, scope string) []Resolved {
 	declared, buildOnly := conanDeclared(dir)
-	data, err := os.ReadFile(filepath.Join(dir, "conan.lock"))
+	data, err := readFile(filepath.Join(dir, "conan.lock"))
 	if err != nil {
 		// No lockfile: the conanfile's own references. One that names a
 		// version is that version; a range is not a version.
@@ -478,7 +478,7 @@ func resolvedConan(dir, scope string) []Resolved {
 // conanGraph reads the edges of a Conan 1 lockfile, whose nodes name the
 // nodes they require. Conan 2's lockfile is a flat list.
 func (g *graphScan) conanGraph(dir, scope string) {
-	data, err := os.ReadFile(filepath.Join(dir, "conan.lock"))
+	data, err := readFile(filepath.Join(dir, "conan.lock"))
 	if err != nil {
 		return
 	}
@@ -531,7 +531,7 @@ func (g *graphScan) conanGraph(dir, scope string) {
 // ---- vcpkg (vcpkg.json) ----
 
 func resolvedVcpkg(dir, scope string) []Resolved {
-	data, err := os.ReadFile(filepath.Join(dir, "vcpkg.json"))
+	data, err := readFile(filepath.Join(dir, "vcpkg.json"))
 	if err != nil {
 		return nil
 	}
@@ -671,7 +671,7 @@ func vcpkgBaselineVersions(dir, scope, baseline string) map[string]string {
 		if vr == "" || gitHead(vr) != baseline {
 			continue
 		}
-		data, err := os.ReadFile(filepath.Join(vr, "versions", "baseline.json"))
+		data, err := readFile(filepath.Join(vr, "versions", "baseline.json"))
 		if err != nil {
 			continue
 		}
@@ -700,7 +700,7 @@ func vcpkgBaselineVersions(dir, scope, baseline string) map[string]string {
 // submodule's .git file points at its git directory); "" when unknown.
 func gitHead(dir string) string {
 	gitDir := filepath.Join(dir, ".git")
-	if data, err := os.ReadFile(gitDir); err == nil {
+	if data, err := readFile(gitDir); err == nil {
 		if p, ok := strings.CutPrefix(strings.TrimSpace(string(data)), "gitdir: "); ok {
 			if !filepath.IsAbs(p) {
 				p = filepath.Join(dir, p)
@@ -708,7 +708,7 @@ func gitHead(dir string) string {
 			gitDir = p
 		}
 	}
-	data, err := os.ReadFile(filepath.Join(gitDir, "HEAD"))
+	data, err := readFile(filepath.Join(gitDir, "HEAD"))
 	if err != nil {
 		return ""
 	}
@@ -717,10 +717,10 @@ func gitHead(dir string) string {
 	if !ok {
 		return head
 	}
-	if data, err := os.ReadFile(filepath.Join(gitDir, filepath.FromSlash(ref))); err == nil {
+	if data, err := readFile(filepath.Join(gitDir, filepath.FromSlash(ref))); err == nil {
 		return strings.TrimSpace(string(data))
 	}
-	if data, err := os.ReadFile(filepath.Join(gitDir, "packed-refs")); err == nil {
+	if data, err := readFile(filepath.Join(gitDir, "packed-refs")); err == nil {
 		for _, l := range strings.Split(string(data), "\n") {
 			if sha, name, ok := strings.Cut(strings.TrimSpace(l), " "); ok && name == ref {
 				return sha

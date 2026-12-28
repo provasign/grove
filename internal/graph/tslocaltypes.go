@@ -4,6 +4,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/provasign/grove/internal/core"
 	"sync"
@@ -1165,14 +1167,46 @@ func tsDeclParams(lang, text string) string {
 	// couple of KB of a body.
 	const prefix = 2048
 	if len(text) > prefix {
-		if start, end, ok := declParamGroup(maskCode(lang, text[:prefix])); ok {
+		if start, end, ok := declParams(lang, maskCode(lang, text[:prefix])); ok {
 			return text[start:end]
 		}
 	}
-	if start, end, ok := declParamGroup(maskCode(lang, text)); ok {
+	if start, end, ok := declParams(lang, maskCode(lang, text)); ok {
 		return text[start:end]
 	}
 	return ""
+}
+
+// declParams is declParamGroup, past a C# result that is a tuple: in
+// "(int a, int b) Pair(int x)" and "Task<(int, int)> Pair(int x)" the first
+// brackets are not the parameters.
+func declParams(lang, masked string) (start, end int, ok bool) {
+	start, end, ok = declParamGroup(masked)
+	if lang != "csharp" {
+		return start, end, ok
+	}
+	for ok {
+		rest := strings.TrimLeft(masked[end+1:], "?[], \t\r\n")
+		if rest == "" || rest[0] != '>' && rest[0] != '(' && rest[0] != '_' && rest[0] != '@' && !unicode.IsLetter(firstRune(rest)) ||
+			strings.HasPrefix(rest, "where ") {
+			return start, end, true
+		}
+		// The parameters come before any body; without them this is a
+		// property or a field of a tuple type.
+		at := len(masked) - len(rest)
+		next := strings.IndexAny(rest, "({;=")
+		if next < 0 || rest[next] != '(' {
+			return 0, 0, false
+		}
+		start, end, ok = declParamGroup(masked[at:])
+		start, end = start+at, end+at
+	}
+	return 0, 0, false
+}
+
+func firstRune(s string) rune {
+	r, _ := utf8.DecodeRuneInString(s)
+	return r
 }
 
 // declParamGroup returns the bounds of the inside of masked's first balanced

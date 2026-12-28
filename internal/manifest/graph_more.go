@@ -36,17 +36,17 @@ func goModOf(path, version string) ([]byte, bool) {
 		return nil, false
 	}
 	cache := goModCache()
-	if b, err := os.ReadFile(filepath.Join(cache, "cache", "download", filepath.FromSlash(ep), "@v", ev+".mod")); err == nil {
+	if b, err := readFile(filepath.Join(cache, "cache", "download", filepath.FromSlash(ep), "@v", ev+".mod")); err == nil {
 		return b, true
 	}
-	if b, err := os.ReadFile(filepath.Join(cache, filepath.FromSlash(ep)+"@"+ev, "go.mod")); err == nil {
+	if b, err := readFile(filepath.Join(cache, filepath.FromSlash(ep)+"@"+ev, "go.mod")); err == nil {
 		return b, true
 	}
 	return nil, false
 }
 
 func (g *graphScan) goGraph(dir, scope string) {
-	data, err := os.ReadFile(filepath.Join(dir, "go.mod"))
+	data, err := readFile(filepath.Join(dir, "go.mod"))
 	if err != nil {
 		return
 	}
@@ -63,6 +63,14 @@ func (g *graphScan) goGraph(dir, scope string) {
 	selected := map[string]*sel{}
 	for _, r := range f.Require {
 		selected[r.Mod.Path] = &sel{node: GraphNode{Ecosystem: "go", Name: r.Mod.Path, Version: r.Mod.Version}, modPath: r.Mod.Path, version: r.Mod.Version}
+	}
+	// Modules the build uses that go.mod does not list (vendored, or the
+	// recorded build list): reached through the modules that require them.
+	more, _, _ := goModulesBeyond(g.root, dir)
+	for p, v := range more {
+		if _, ok := selected[p]; !ok && p != f.Module.Mod.Path {
+			selected[p] = &sel{node: GraphNode{Ecosystem: "go", Name: p, Version: v}, modPath: p, version: v}
+		}
 	}
 	for _, rep := range f.Replace {
 		s, ok := selected[rep.Old.Path]
@@ -87,14 +95,6 @@ func (g *graphScan) goGraph(dir, scope string) {
 		}
 		g.add(GraphEdge{Scope: scope, From: unit, To: selected[r.Mod.Path].node, Kind: kind, Source: source})
 	}
-	// Modules the build uses that go.mod does not list (vendored, or the
-	// recorded build list): reached through the modules that require them.
-	more, _, _ := goModulesBeyond(g.root, dir)
-	for p, v := range more {
-		if _, ok := selected[p]; !ok && p != f.Module.Mod.Path {
-			selected[p] = &sel{node: GraphNode{Ecosystem: "go", Name: p, Version: v}, modPath: p, version: v}
-		}
-	}
 	var missing []string
 	paths := make([]string, 0, len(selected))
 	for p := range selected {
@@ -106,7 +106,7 @@ func (g *graphScan) goGraph(dir, scope string) {
 		var md []byte
 		ok := false
 		if s.localDir != "" {
-			md, err = os.ReadFile(filepath.Join(s.localDir, "go.mod"))
+			md, err = readFile(filepath.Join(s.localDir, "go.mod"))
 			ok = err == nil
 		} else {
 			md, ok = goModOf(s.modPath, s.version)
@@ -148,7 +148,7 @@ func firstN(s []string, n int) []string {
 // ---- Cargo (Cargo.lock) ----
 
 func (g *graphScan) cargoGraph(dir, scope string) {
-	data, err := os.ReadFile(filepath.Join(dir, "Cargo.lock"))
+	data, err := readFile(filepath.Join(dir, "Cargo.lock"))
 	if err != nil {
 		return
 	}
@@ -297,7 +297,7 @@ func (g *graphScan) composerGraph(dir, scope string) {
 		}
 		g.add(GraphEdge{Scope: scope, From: from, To: to, Kind: kind, Source: source})
 	}
-	if cj, err := os.ReadFile(filepath.Join(dir, "composer.json")); err == nil {
+	if cj, err := readFile(filepath.Join(dir, "composer.json")); err == nil {
 		var c struct {
 			Require    map[string]string `json:"require"`
 			RequireDev map[string]string `json:"require-dev"`
@@ -324,7 +324,7 @@ func (g *graphScan) composerGraph(dir, scope string) {
 // ---- NuGet (packages.lock.json) ----
 
 func (g *graphScan) nugetGraph(dir, scope string) {
-	data, err := os.ReadFile(filepath.Join(dir, "packages.lock.json"))
+	data, err := readFile(filepath.Join(dir, "packages.lock.json"))
 	if err != nil {
 		projects, _ := filepath.Glob(filepath.Join(dir, "*.csproj"))
 		sort.Strings(projects)

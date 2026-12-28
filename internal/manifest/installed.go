@@ -2,7 +2,6 @@ package manifest
 
 import (
 	"encoding/json"
-	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -19,10 +18,10 @@ import (
 // composerLock is the project's composer.lock, or with none Composer's
 // record of what it installed, reshaped as a lockfile.
 func composerLock(dir string) (data []byte, file, evidence string, ok bool) {
-	if data, err := os.ReadFile(filepath.Join(dir, "composer.lock")); err == nil {
+	if data, err := readFile(filepath.Join(dir, "composer.lock")); err == nil {
 		return data, "composer.lock", EvidenceLocked, true
 	}
-	b, err := os.ReadFile(filepath.Join(dir, "vendor", "composer", "installed.json"))
+	b, err := readFile(filepath.Join(dir, "vendor", "composer", "installed.json"))
 	if err != nil {
 		return nil, "", "", false
 	}
@@ -94,7 +93,7 @@ const swiftStateFile = ".build/workspace-state.json"
 
 func readSwiftState(dir string) (swiftState, bool) {
 	var st swiftState
-	b, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(swiftStateFile)))
+	b, err := readFile(filepath.Join(dir, filepath.FromSlash(swiftStateFile)))
 	if err != nil || json.Unmarshal(b, &st) != nil || len(st.Object.Dependencies) == 0 {
 		return st, false
 	}
@@ -109,7 +108,7 @@ func resolvedSwiftState(dir, scope string) []Resolved {
 		return nil
 	}
 	direct := map[string]bool{}
-	if data, err := os.ReadFile(filepath.Join(dir, "Package.swift")); err == nil {
+	if data, err := readFile(filepath.Join(dir, "Package.swift")); err == nil {
 		for _, m := range reSwiftPackageURL.FindAllStringSubmatch(string(data), -1) {
 			direct[swiftIdentity(m[1])] = true
 		}
@@ -157,7 +156,7 @@ func (g *graphScan) swiftCheckoutGraph(dir, scope string) {
 	source := joinScope(scope, swiftStateFile)
 	node := func(name string) GraphNode { return GraphNode{Ecosystem: "swift", Name: name, Version: version[name]} }
 	requires := func(manifest string) []string {
-		data, err := os.ReadFile(manifest)
+		data, err := readFile(manifest)
 		if err != nil {
 			return nil
 		}
@@ -244,7 +243,7 @@ func (g *graphScan) venvGraph(dir, scope string) {
 			g.add(GraphEdge{Scope: scope, From: unitNode("pypi", scope), To: node(n), Source: source[n]})
 		}
 		info := filepath.Join(g.root, filepath.FromSlash(source[n]))
-		data, err := os.ReadFile(filepath.Join(info, "METADATA"))
+		data, err := readFile(filepath.Join(info, "METADATA"))
 		if err != nil {
 			continue
 		}
@@ -268,7 +267,7 @@ var rePackagesConfigDev = regexp.MustCompile(`(?i)developmentDependency\s*=\s*"t
 // project keeps of every NuGet package it restores, each at one version.
 // The format does not say which package brought which in.
 func resolvedPackagesConfig(dir, scope string) []Resolved {
-	data, err := os.ReadFile(filepath.Join(dir, "packages.config"))
+	data, err := readFile(filepath.Join(dir, "packages.config"))
 	if err != nil {
 		return nil
 	}
@@ -293,7 +292,7 @@ func resolvedGradleLock(dir, scope string) []Resolved {
 	var out []Resolved
 	seen := map[string]bool{}
 	for _, file := range []string{"gradle.lockfile", "buildscript-gradle.lockfile"} {
-		data, err := os.ReadFile(filepath.Join(dir, file))
+		data, err := readFile(filepath.Join(dir, file))
 		if err != nil {
 			continue
 		}
@@ -332,7 +331,7 @@ var reVendorModule = regexp.MustCompile(`^# (\S+) (v\S+)(?: => (\S+)(?: (v\S+))?
 // packages and tests build against, at the version vendored, with the
 // replacement applied. The go command checks it against go.mod.
 func goVendored(dir string) map[string]string {
-	data, err := os.ReadFile(filepath.Join(dir, "vendor", "modules.txt"))
+	data, err := readFile(filepath.Join(dir, "vendor", "modules.txt"))
 	if err != nil {
 		return nil
 	}

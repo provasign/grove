@@ -44,6 +44,10 @@ type Resolved struct {
 	Local bool `json:"local,omitempty"`
 	// Note says how the version was chosen when that is not plain.
 	Note string `json:"note,omitempty"`
+	// Fetched: the module the build fetches when a replace directive names
+	// another one than Name, the path that code imports. Version is that
+	// module's.
+	Fetched string `json:"fetched,omitempty"`
 	// Provides: for pypi, the top-level import names the installed
 	// distribution provides, when a virtual environment was read.
 	Provides []string `json:"provides,omitempty"`
@@ -85,7 +89,7 @@ func WriteGoWorkspaceUsed(root, goWork string) {
 // the Go pass recorded, else the nearest go.work strictly above root that
 // uses it (a go.work inside the repository is part of it and not followed).
 func goWorkFor(root string) (string, bool) {
-	if b, err := os.ReadFile(filepath.Join(root, ".grove", GoWorkspaceUsedFile)); err == nil {
+	if b, err := readFile(filepath.Join(root, ".grove", GoWorkspaceUsedFile)); err == nil {
 		var rec GoWorkspaceUsed
 		if json.Unmarshal(b, &rec) == nil {
 			return rec.GoWork, rec.GoWork != ""
@@ -214,13 +218,21 @@ func joinScope(scope, file string) string {
 	return scope + "/" + file
 }
 
+// fetchedAs is the replacement's path when it is another module.
+func fetchedAs(old, replacement string) string {
+	if replacement == old {
+		return ""
+	}
+	return replacement
+}
+
 // resolvedGo lists the modules a Go module builds against. Since Go 1.17 a
 // module's go.mod names every module that provides a package it imports,
 // indirect ones included, at the selected version. In a go.work the
 // selection is the highest version any member requires, and members are
 // built from their directories.
 func resolvedGo(root, dir, scope string, followWork bool) []Resolved {
-	data, err := os.ReadFile(filepath.Join(dir, "go.mod"))
+	data, err := readFile(filepath.Join(dir, "go.mod"))
 	if err != nil {
 		return nil
 	}
@@ -267,6 +279,7 @@ func resolvedGo(root, dir, scope string, followWork bool) []Resolved {
 		} else {
 			// Code imports the old path; the build fetches the new module.
 			r.Version, r.Note = rep.New.Version, "replaced by "+rep.New.Path+" "+rep.New.Version
+			r.Fetched = fetchedAs(rep.Old.Path, rep.New.Path)
 		}
 	}
 
@@ -278,7 +291,7 @@ func resolvedGo(root, dir, scope string, followWork bool) []Resolved {
 	}
 	var wdata []byte
 	if inWork {
-		wdata, _ = os.ReadFile(workFile)
+		wdata, _ = readFile(workFile)
 	}
 	if workDir := filepath.Dir(workFile); wdata != nil {
 		if w, err := modfile.ParseWork("go.work", wdata, nil); err == nil {
@@ -296,13 +309,21 @@ func resolvedGo(root, dir, scope string, followWork bool) []Resolved {
 			{
 				workFile := filepath.ToSlash(relOr(root, filepath.Join(workDir, "go.work")))
 				highest := map[string]string{}
+				type replacement struct {
+					dir string // of the member that states it
+					*modfile.Replace
+				}
+				replaced := map[string]replacement{} // path@version, or path@ for any
 				for _, d := range members {
-					if md, err := os.ReadFile(filepath.Join(d, "go.mod")); err == nil {
+					if md, err := readFile(filepath.Join(d, "go.mod")); err == nil {
 						if mf, err := modfile.Parse("go.mod", md, nil); err == nil {
 							for _, req := range mf.Require {
 								if v := highest[req.Mod.Path]; v == "" || semver.Compare(req.Mod.Version, v) > 0 {
 									highest[req.Mod.Path] = req.Mod.Version
 								}
+							}
+							for _, rep := range mf.Replace {
+								replaced[rep.Old.Path+"@"+rep.Old.Version] = replacement{d, rep}
 							}
 						}
 					}
@@ -310,18 +331,41 @@ func resolvedGo(root, dir, scope string, followWork bool) []Resolved {
 				for _, p := range order {
 					r := byPath[p]
 					if _, ok := members[p]; ok {
-						r.Local, r.Source, r.Note = true, workFile, "a go.work member, built from its directory"
+						r.Local, r.Source, r.Note, r.Fetched = true, workFile, "a go.work member, built from its directory", ""
 						continue
 					}
-					if v := highest[p]; v != "" && v != r.Version && !r.Local {
-						r.Version, r.Source = v, workFile
+					v := highest[p]
+					if v == "" {
+						continue
+					}
+					// The replacements of every member apply, to the version
+					// that is selected.
+					rep, ok := replaced[p+"@"+v]
+					if !ok {
+						rep, ok = replaced[p+"@"]
+					}
+					switch {
+					case ok && rep.New.Version == "":
+						r.Local, r.Fetched = true, ""
+						r.Note = "replaced by " + localDirNote(root, rep.dir, rep.New.Path)
+					case ok:
+						r.Local, r.Version, r.Fetched = false, rep.New.Version, fetchedAs(p, rep.New.Path)
+						r.Note = "replaced by " + rep.New.Path + " " + rep.New.Version
+					case v != r.Version || r.Local || r.Fetched != "":
+						r.Local, r.Fetched, r.Version, r.Source = false, "", v, workFile
 						r.Note = "go.work selects the highest version its members require"
 					}
+				}
+				selected := func(p string, r *Resolved) string {
+					if v := highest[p]; v != "" {
+						return v
+					}
+					return r.Version
 				}
 				// go.work replacements override every member's.
 				for _, wr := range w.Replace {
 					r, ok := byPath[wr.Old.Path]
-					if !ok || (wr.Old.Version != "" && wr.Old.Version != r.Version) {
+					if !ok || (wr.Old.Version != "" && wr.Old.Version != selected(wr.Old.Path, r)) {
 						continue
 					}
 					if _, member := members[wr.Old.Path]; member {
@@ -329,11 +373,12 @@ func resolvedGo(root, dir, scope string, followWork bool) []Resolved {
 					}
 					r.Source = workFile
 					if wr.New.Version == "" {
-						r.Local, r.Evidence = true, EvidenceLocked
+						r.Local, r.Evidence, r.Fetched = true, EvidenceLocked, ""
 						r.Note = "replaced in go.work by " + localDirNote(root, workDir, wr.New.Path)
 					} else {
 						r.Local = false
 						r.Version, r.Note = wr.New.Version, "replaced in go.work by "+wr.New.Path+" "+wr.New.Version
+						r.Fetched = fetchedAs(wr.Old.Path, wr.New.Path)
 					}
 				}
 			}
@@ -355,7 +400,7 @@ func resolvedNPM(dir, scope string) []Resolved {
 	if !ok {
 		return nil
 	}
-	data, err := os.ReadFile(filepath.Join(dir, file))
+	data, err := readFile(filepath.Join(dir, file))
 	if err != nil {
 		return nil
 	}
@@ -495,7 +540,7 @@ func npmNameFromPath(p string) string {
 // npmDirect: the names the project's package.json depends on directly.
 func npmDirect(dir string) map[string]bool {
 	out := map[string]bool{}
-	data, err := os.ReadFile(filepath.Join(dir, "package.json"))
+	data, err := readFile(filepath.Join(dir, "package.json"))
 	if err != nil {
 		return out
 	}

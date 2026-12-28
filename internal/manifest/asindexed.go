@@ -36,7 +36,7 @@ func WriteResolvedAtIndex(root string) {
 // versions were recorded) it is ScanResolved(root).
 func ResolvedAsIndexed(root string) []Resolved {
 	current := ScanResolved(root)
-	b, err := os.ReadFile(filepath.Join(root, ".grove", ResolvedAtIndexFile))
+	b, err := readFile(filepath.Join(root, ".grove", ResolvedAtIndexFile))
 	var snap resolvedSnapshot
 	if err != nil || json.Unmarshal(b, &snap) != nil {
 		return current

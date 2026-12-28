@@ -1,6 +1,7 @@
 package graph
 
 import (
+	"slices"
 	"sort"
 	"strings"
 
@@ -41,7 +42,7 @@ func DiffSymbols(before, after []core.SymbolRecord) core.GraphDiff {
 				SignatureChanged: b.Signature != a.Signature,
 				BodyChanged:      b.RawText != a.RawText,
 			}
-			if !change.SignatureChanged && !change.BodyChanged {
+			if !change.SignatureChanged && !change.BodyChanged && b.Exports == a.Exports && slices.Equal(b.Annotations, a.Annotations) {
 				continue
 			}
 			diff.Changed = append(diff.Changed, change)
