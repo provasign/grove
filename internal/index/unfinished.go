@@ -36,7 +36,6 @@ const (
 	// metaGeneration counts the writes to the index (see
 	// Indexer.Generation).
 	metaGeneration = "index-generation"
-
 )
 
 // maxUnfinishedBytes and maxOwedBytes bound the notes. Past them the note
