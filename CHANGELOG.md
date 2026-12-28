@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## v0.74.6 - 2026-12-27
+
+- **A TypeScript or JavaScript method has its own decorators only** (astkit v0.16.12). It also got those of every method before it in the class, so in a NestJS controller each route carried its neighbours' `@Get`, `@Header` and guards, and change impact on a decorator listed methods that do not use it. Decorators on classes and fields (`@Injectable()`, `@Entity()`, `@Column()`) were missing. On the NestJS repository 419 wrong edges are gone.
+- **A class of thousands of methods is read in under a second.** 8,000 took 20.
+- **ExtractorVersion bumped**: an existing index rebuilds once.
+
 ## v0.74.5 - 2026-12-27
 
 An index could stay wrong until `--force`: a run that was stopped, a second process, or a compiler that failed left callers out, and nothing said so. Update if you keep an MCP server running or index large repositories.

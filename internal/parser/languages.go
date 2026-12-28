@@ -65,7 +65,7 @@ var securityExtensions = map[string]bool{
 // final newline no longer counts as an extra line.
 // 2026-12-09.1: a Python class body's attribute reads are the class's
 // (a class-level table naming hashlib.sha384 or algorithms.AES).
-const ExtractorVersion = "2026-12-09.1"
+const ExtractorVersion = "2026-12-27.1"
 
 // DetectLanguage returns the Grove language tag for a file path.
 // Returns "" for unsupported or security-excluded files.

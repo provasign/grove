@@ -6,7 +6,7 @@ require modernc.org/sqlite v1.51.0
 
 require (
 	github.com/BurntSushi/toml v1.6.0
-	github.com/provasign/astkit v0.16.11
+	github.com/provasign/astkit v0.16.12
 	github.com/smacker/go-tree-sitter v0.0.0-20240827094217-dd81d9e9be82
 	golang.org/x/mod v0.37.0
 	golang.org/x/sys v0.46.0
