@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.75.2 - 2026-12-31
 
 - **An update of a very large Java or Kotlin repository takes about half the time** (`importedFiles`). To find the files of a package, every file went through every directory. They are looked up now. One edited and one added file in Elasticsearch, without compilers: 211 s before, 115 s now, of which this step was 101 s and is 1.3 s. The index is the same, row for row (7.7 million edges).
 - **What a large file declares no longer depends on how busy the machine is.** Reading a file stopped after 5 seconds, whatever its size, and what was left out was not reported. `simdjson.h` (7.7 MB) needs half of that on an idle laptop, and had 1,100 symbols fewer on a busy one. The limit is now 30 seconds and 30 more for each MB. An index that was cut short this way is put right by `--force`.
