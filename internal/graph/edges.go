@@ -33,6 +33,9 @@ type edgeIndex struct {
 	// file in the same directory, yielding O(n²) total for a repo with many
 	// same-directory files (e.g. a 50-file package).
 	dirToFiles map[string][]string
+	// javaPackageFiles maps a package path (javaPackageSuffix) to the files
+	// of every directory that has it: src/main and src/test, in any module.
+	javaPackageFiles map[string][]string
 
 	// dirFilesLower / dirFilesByBase support O(import-depth) resolution of
 	// package/directory imports: a dir matches an import when the import
@@ -143,6 +146,7 @@ func newEdgeIndex(symbols []core.SymbolRecord) *edgeIndex {
 		byID:               make(map[string]*core.SymbolRecord),
 		fileImports:        make(map[string]map[string]struct{}),
 		dirToFiles:         make(map[string][]string),
+		javaPackageFiles:   make(map[string][]string),
 		dirFilesLower:      make(map[string][]string),
 		dirFilesByBase:     make(map[string][]string),
 		importPathToFiles:  make(map[string][]string),
@@ -252,6 +256,11 @@ func newEdgeIndex(symbols []core.SymbolRecord) *edgeIndex {
 		}
 		idx.importPathToFiles[strings.ToLower(trimExt(f))] = append(idx.importPathToFiles[strings.ToLower(trimExt(f))], f)
 		idx.baseToFiles[strings.ToLower(baseNameNoExt(f))] = append(idx.baseToFiles[strings.ToLower(baseNameNoExt(f))], f)
+	}
+	for d, files := range idx.dirToFiles { // read as a set, so in any order
+		if pkg, ok := javaPackageSuffix(d); ok {
+			idx.javaPackageFiles[pkg] = append(idx.javaPackageFiles[pkg], files...)
+		}
 	}
 	idx.pathSuffix = segmentSuffixIndex(idx.importPathToFiles)
 	idx.dirSuffix = segmentSuffixIndex(idx.dirFilesLower)
@@ -1269,16 +1278,12 @@ func (idx *edgeIndex) importedFiles(fromFile string) map[string]struct{} {
 		// javaPackageSuffix also matches a "kotlin" source-root segment.
 		if lang == "java" || lang == "kotlin" {
 			if pkg, ok := javaPackageSuffix(fromDir); ok {
-				for dir, files := range idx.dirToFiles {
-					if dir == fromDir {
-						continue
-					}
-					if p2, ok2 := javaPackageSuffix(dir); ok2 && p2 == pkg {
-						for _, f := range files {
-							if f != fromFile {
-								out[f] = struct{}{}
-							}
-						}
+				// Looked up, not searched for: going through every directory
+				// for every file took 48 of the 79 seconds of a one-file
+				// update of Elasticsearch.
+				for _, f := range idx.javaPackageFiles[pkg] {
+					if f != fromFile {
+						out[f] = struct{}{}
 					}
 				}
 			}

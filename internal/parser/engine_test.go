@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestDetectLanguage(t *testing.T) {
@@ -1720,5 +1721,15 @@ func TestExtractTSObjectLiteralArgumentMethodCalls(t *testing.T) {
 	}
 	if found["reg.get"] != 5 || found["reg.lookup"] != 8 {
 		t.Fatalf("object-literal argument methods' calls missing from <top-level>: %v", found)
+	}
+}
+
+// A large file needs seconds on an idle machine, and several times that on
+// a busy one: what it declares must not depend on it.
+func TestParseTimeoutGrowsWithTheFile(t *testing.T) {
+	for size, least := range map[int]time.Duration{0: 20 * time.Second, 1 << 20: 50 * time.Second, 7731217: 3 * time.Minute} {
+		if got := parseTimeout(size); got < least {
+			t.Errorf("%d bytes: %v, want at least %v", size, got, least)
+		}
 	}
 }

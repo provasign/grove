@@ -25,7 +25,13 @@ import (
 	"github.com/provasign/grove/internal/core"
 )
 
-const parseTimeout = 5 * time.Second
+// parseTimeout is how long reading a file of n bytes may take. It is there
+// for input that a grammar does not get through, and must not be near what a
+// large file needs: with 5 seconds for any file, simdjson.h (7.7 MB) gave
+// 1,100 symbols fewer when the machine was busy.
+func parseTimeout(n int) time.Duration {
+	return 30*time.Second + time.Duration(n>>20)*30*time.Second
+}
 
 var (
 	sharedEngineOnce sync.Once
@@ -90,7 +96,7 @@ func (e *Engine) ParseTree(language string, src []byte) error {
 		return fmt.Errorf("unsupported language: %s", language)
 	}
 	eng, _ := bridge()
-	ctx, cancel := context.WithTimeout(context.Background(), parseTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), parseTimeout(len(src)))
 	defer cancel()
 	tree, err := eng.Parse(ctx, key, src)
 	if err != nil {
@@ -141,7 +147,7 @@ func extractASTSymbols(language, filePath, blobSHA string, src []byte, fileImpor
 		return nil, false, false, nil
 	}
 	eng, reg := bridge()
-	ctx, cancel := context.WithTimeout(context.Background(), parseTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), parseTimeout(len(src)))
 	defer cancel()
 	// text is what symbol bodies and signatures are cut from. Blanking
 	// macro lines keeps every byte offset, so the tree parsed from the
@@ -496,7 +502,7 @@ func extractImportsFromAST(language string, src []byte) ([]string, bool) {
 		return nil, false
 	}
 	eng, reg := bridge()
-	ctx, cancel := context.WithTimeout(context.Background(), parseTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), parseTimeout(len(src)))
 	defer cancel()
 	tree, err := eng.Parse(ctx, key, src)
 	if err != nil || (tree == nil && !reg.TextCapable(key)) {

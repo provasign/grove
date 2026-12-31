@@ -131,3 +131,41 @@ func TestChangeImpactScoped_FileDisambiguatesSameNamedTypes(t *testing.T) {
 		t.Fatal("scope matching no declaration must error, not widen")
 	}
 }
+
+// The files of a package are those of every directory with its path, in any
+// module and source set, and no others.
+func TestJavaPackageScopeAcrossModules(t *testing.T) {
+	files := []string{
+		"a/src/main/java/com/x/A.java", "a/src/main/java/com/x/B.java", "a/src/test/java/com/x/ATest.java",
+		"b/src/main/kotlin/com/x/C.kt", "b/src/main/java/com/x/y/D.java", "b/src/main/java/org/com/x/E.java",
+		"plain/com/x/F.java", "plain/com/x/G.java", "src/main/java/H.java", "c/src/main/java/I.java",
+	}
+	var symbols []core.SymbolRecord
+	for _, f := range files {
+		lang := "java"
+		if strings.HasSuffix(f, ".kt") {
+			lang = "kotlin"
+		}
+		symbols = append(symbols, core.SymbolRecord{ID: f, FilePath: f, Language: lang, Kind: core.KindClass, Name: baseNameNoExt(f)})
+	}
+	idx := newEdgeIndex(symbols)
+	for _, from := range files {
+		want := map[string]bool{from: true}
+		pkg, inRoot := javaPackageSuffix(dirOf(from))
+		for _, f := range files {
+			other, ok := javaPackageSuffix(dirOf(f))
+			if dirOf(f) == dirOf(from) || inRoot && ok && other == pkg {
+				want[f] = true
+			}
+		}
+		got := idx.importedFiles(from)
+		for _, f := range files {
+			if _, in := got[f]; in != want[f] {
+				t.Errorf("from %s: %s in scope %v, want %v", from, f, in, want[f])
+			}
+		}
+	}
+	if n := len(idx.importedFiles(files[0])); n != 4 {
+		t.Errorf("com.x of the modules a and b has %d files, want 4", n)
+	}
+}
