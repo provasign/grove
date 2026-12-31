@@ -31,9 +31,12 @@ func runResolverForTest(t *testing.T, heap, classpath string, files map[string]s
 		}
 		names = append(names, f)
 	}
-	args := []string{"-Xss8m", "-Xmx" + heap, filepath.Join(tmp, "GroveJavacResolver.java"), root}
+	src := filepath.Join(tmp, "GroveJavacResolver.java")
+	// The serial collector with a fixed young generation: what fits in a heap
+	// is then the same on every JDK and machine.
+	args := []string{"-XX:+UseSerialGC", "-Xmn48m", "-Xss8m", "-Xmx" + heap, src, root}
 	for i, body := range []string{javacResolverSource, strings.Join(names, "\n"), classpath} {
-		p := args[2]
+		p := src
 		if i > 0 {
 			p = filepath.Join(tmp, fmt.Sprintf("arg%d.txt", i))
 			args = append(args, p)
@@ -66,13 +69,13 @@ func lastLines(stderr string) string { return stderr[max(0, len(stderr)-1500):] 
 // payload out of little source.
 func TestJavacPayloadIsHeldOnce(t *testing.T) {
 	long := strings.Repeat("n", 20_000)
-	const classes, calls = 26, 100 // calls of ~40 KB: about 100 MB
+	const classes, calls = 32, 100 // calls of ~40 KB: about 125 MB
 	files := map[string]string{"src/a/T.java": "package a;\nclass T { static int " + long + "(int x) { return x; } }\n"}
 	for i := range classes {
 		files[fmt.Sprintf("src/a/C%d.java", i)] = fmt.Sprintf("package a;\ninterface C%d {\n static void c%s() {\n%s }\n}\n",
 			i, long[:19_000], strings.Repeat("  T."+long+"(1);\n", calls))
 	}
-	p, stderr, err := runResolverForTest(t, "400m", "", files)
+	p, stderr, err := runResolverForTest(t, "440m", "", files)
 	if err != nil {
 		t.Fatalf("resolver failed: %v\n%s", err, lastLines(stderr))
 	}

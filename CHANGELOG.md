@@ -6,6 +6,8 @@
 
 - **The Java pass finishes on very large repositories** (`javac_resolver.java.txt`). Its result was joined into one string after the analysis, which needed the result's size in memory once more. On Elasticsearch (22,935 files) that ended in `OutOfMemoryError` with all the work done, and Java calls stayed name-based. The result is now written out in pieces, and the filter for repeated entries keeps those of one file, not of all.
 - **The Java pass no longer slows down with the square of the repository.** Each use of a type from outside the project was looked up by going through every project file.
+- **An index run uses less memory where there is little.** The Go runtime let garbage grow to the size of the data in use, whatever the machine had: indexing Elasticsearch took 10 GB. `grove` now sets a soft limit of two fifths of the machine's or container's memory (`LimitMemory`, for programs that embed Grove; `GOMEMLIMIT` overrides it). With the limits of a 16 GB machine the same run peaks at 8 GB, javac included. The compiler's answer is read entry by entry, from a file, once javac has given its own memory back.
+- **A repository vendored as a workspace is type-checked** (Kubernetes). A `vendor` directory written by `go work vendor` can only be read with the repository's own `go.work`, which was always off, so `go list` stopped with "inconsistent vendoring" and all Go calls were name-based. Any other `go.work` in the repository stays off, as before.
 
 ## v0.75.0 - 2026-12-28
 

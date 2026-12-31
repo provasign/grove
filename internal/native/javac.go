@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -1665,6 +1666,7 @@ func javacResolveScoped(ctx context.Context, req Request) (edges []core.Edge, di
 	linkedSourcepath := strings.Join(javaLinkedSourceRoots(req.Root, req.LinkedRoots), string(os.PathListSeparator))
 	writeJavaClasspathUsed(req.Root, cp, cpNote, linkedSourcepath, cpContexts)
 	var payload javacPayload
+	names := javacNames{}
 	batches := javaBatches(req.Root, files)
 	// Each build context compiles against its own classpath: a module
 	// built against codec 2.0 must see 2.0's declarations, and production
@@ -1701,19 +1703,11 @@ func javacResolveScoped(ctx context.Context, req Request) (edges []core.Edge, di
 					return nil, []string{"javac resolver skipped: " + err.Error()}, nil, nil, "javac resolver skipped: " + err.Error()
 				}
 			}
-			part, err := runJavacResolver(ctx, j, req.Root, tmp, src, groupCP, batchUnits, sourcepath, linkedSourcepath, run, req.Resident)
+			err := runJavacResolver(ctx, j, req.Root, tmp, src, groupCP, batchUnits, sourcepath, linkedSourcepath, run, req.Resident, &payload, names)
 			run++
 			if err != nil {
 				return nil, []string{err.Error()}, nil, nil, err.Error()
 			}
-			payload.Files += part.Files
-			payload.Errors += part.Errors
-			payload.Calls = append(payload.Calls, part.Calls...)
-			payload.Members = append(payload.Members, part.Members...)
-			payload.Decls = append(payload.Decls, part.Decls...)
-			payload.Exts = append(payload.Exts, part.Exts...)
-			payload.Inherited = append(payload.Inherited, part.Inherited...)
-			payload.Crashed = append(payload.Crashed, part.Crashed...)
 		}
 	}
 	// The compiler's declarations are the universe. Whatever the parser did
@@ -2226,32 +2220,35 @@ func javaExternalKey(pkg, typ, member string, platform bool) (string, bool) {
 	return "jvm:" + pkg + "#" + typ, true
 }
 
-func runJavacResolver(ctx context.Context, j *jdk, root, tmp, src, cpFile string, units []string, sourcepath, linkedSourcepath string, batch int, resident bool) (javacPayload, error) {
-	var payload javacPayload
+// maxResidentJavaFiles is the largest run given to the resident worker. A
+// larger one takes minutes, so a warm JVM saves nothing; the worker would
+// answer in one line of hundreds of megabytes and keep the memory after it.
+const maxResidentJavaFiles = 4000
+
+// runJavacResolver adds what javac resolves in units to payload.
+func runJavacResolver(ctx context.Context, j *jdk, root, tmp, src, cpFile string, units []string, sourcepath, linkedSourcepath string, batch int, resident bool, payload *javacPayload, names javacNames) error {
 	list := filepath.Join(tmp, "files-"+itoa(batch)+".txt")
 	spFile := filepath.Join(tmp, "sourcepath-"+itoa(batch)+".txt")
 	lspFile := filepath.Join(tmp, "linked-sourcepath-"+itoa(batch)+".txt")
 	if err := os.WriteFile(lspFile, []byte(linkedSourcepath), 0o600); err != nil {
-		return payload, fmt.Errorf("javac resolver skipped: %v", err)
+		return fmt.Errorf("javac resolver skipped: %v", err)
 	}
 	if err := os.WriteFile(list, []byte(strings.Join(units, "\n")), 0o600); err != nil {
-		return payload, fmt.Errorf("javac resolver skipped: %v", err)
+		return fmt.Errorf("javac resolver skipped: %v", err)
 	}
 	if err := os.WriteFile(spFile, []byte(sourcepath), 0o600); err != nil {
-		return payload, fmt.Errorf("javac resolver skipped: %v", err)
+		return fmt.Errorf("javac resolver skipped: %v", err)
 	}
-	if resident && javaWorkerEnabled() {
+	if resident && javaWorkerEnabled() && len(units) <= maxResidentJavaFiles {
 		line, err := javaWorkerFor(root, j).call(ctx, []byte(strings.Join([]string{root, list, cpFile, spFile, lspFile}, "\t")))
 		if err == nil {
 			body := line[bytes.LastIndex(line, []byte(javaPayloadSentinel))+len(javaPayloadSentinel):]
-			if !bytes.HasPrefix(bytes.TrimSpace(body), []byte(`{"error"`)) {
-				if err := unmarshalJSON(body, &payload); err == nil {
-					return payload, nil
-				}
+			if payload.readFrom(bytes.NewReader(body), names) == nil {
+				return nil
 			}
 			StopTSWorkers(root) // a bad payload: restart the worker next time
 		} else if ctx.Err() != nil {
-			return payload, fmt.Errorf("javac worker: %v", err)
+			return fmt.Errorf("javac worker: %v", err)
 		}
 		// Any other worker failure: fall back to the one-shot process.
 	}
@@ -2260,14 +2257,26 @@ func runJavacResolver(ctx context.Context, j *jdk, root, tmp, src, cpFile string
 	cmd.Env = j.env()
 	var stderr strings.Builder
 	cmd.Stderr = &stderr
-	out, err := cmd.Output()
+	// The answer goes through a file: read as it comes, it would fill this
+	// process's memory while the compiler still holds its own.
+	answer := filepath.Join(tmp, "answer-"+itoa(batch)+".json")
+	out, err := os.Create(answer)
 	if err != nil {
-		return payload, fmt.Errorf("javac resolver failed: %v: %s", err, clip(firstLines(stderr.String(), 3), 400))
+		return fmt.Errorf("javac resolver skipped: %v", err)
 	}
-	if err := unmarshalJSON(out, &payload); err != nil {
-		return payload, fmt.Errorf("javac resolver JSON decode failed: %v", err)
+	defer os.Remove(answer)
+	defer out.Close()
+	cmd.Stdout = out
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("javac resolver failed: %v: %s", err, clip(firstLines(stderr.String(), 3), 400))
 	}
-	return payload, nil
+	if _, err := out.Seek(0, io.SeekStart); err != nil {
+		return fmt.Errorf("javac resolver failed: %v", err)
+	}
+	if err := payload.readFrom(out, names); err != nil {
+		return fmt.Errorf("javac resolver JSON decode failed: %v", err)
+	}
+	return nil
 }
 
 type javaBatch struct {

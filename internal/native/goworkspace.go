@@ -1,9 +1,11 @@
 package native
 
 import (
+	"bufio"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -13,14 +15,18 @@ import (
 	"golang.org/x/mod/modfile"
 )
 
-// goWorkspace describes the go.work above a repository that lists it as a
-// module. The go command builds such a repository against the other listed
-// checkouts, not against the versions its go.mod pins; analysis that ignores
-// the workspace type-checks against code the build never uses, and misses
-// calls to anything that exists only in the checkout.
+// goWorkspace describes the go.work a repository is analyzed with: one above
+// it that lists it as a module, or its own when it cannot be read without
+// (rootWorkspace). The go command builds such a repository against the other
+// listed checkouts, not against the versions its go.mod pins; analysis that
+// ignores the workspace type-checks against code the build never uses, and
+// misses calls to anything that exists only in the checkout.
 type goWorkspace struct {
 	file    string   // absolute path of go.work
 	members []string // absolute directories of the other modules it uses
+	// vendored: the vendor directory beside the file was written by `go work
+	// vendor`, so it holds the dependencies of the whole workspace.
+	vendored bool
 }
 
 // goWorkDisabled records roots whose workspace `go list` rejected, so the
@@ -28,15 +34,19 @@ type goWorkspace struct {
 var goWorkDisabled sync.Map
 
 // goWorkspaceFor finds a go.work in a directory strictly above root that
-// uses root. A go.work in root itself is left alone: it is part of the
-// repository and was never honored here. Untrusted mode never follows a
+// uses root. A go.work in root itself is followed only where the root module
+// does not load without it (rootWorkspace). Untrusted mode never follows a
 // file outside the repository.
 func goWorkspaceFor(root string) (goWorkspace, bool) {
-	if untrustedMode(root) {
-		return goWorkspace{}, false
-	}
+	untrusted := untrustedMode(root)
 	root = cleanResolved(root)
 	if _, off := goWorkDisabled.Load(root); off {
+		return goWorkspace{}, false
+	}
+	if ws, ok := rootWorkspace(root, untrusted); ok {
+		return ws, true
+	}
+	if untrusted {
 		return goWorkspace{}, false
 	}
 	for dir := filepath.Dir(root); ; {
@@ -59,11 +69,7 @@ func goWorkspaceFor(root string) (goWorkspace, bool) {
 				}
 			}
 			for _, u := range w.Use {
-				p := u.Path
-				if !filepath.IsAbs(p) {
-					p = filepath.Join(dir, filepath.FromSlash(p))
-				}
-				p = cleanResolved(p)
+				p := workPath(dir, u.Path)
 				if p == root {
 					member = true
 				} else if !isUnder(root, p) {
@@ -80,6 +86,67 @@ func goWorkspaceFor(root string) (goWorkspace, bool) {
 		}
 		dir = parent
 	}
+}
+
+// rootWorkspace is the go.work in root itself, when the root module needs it.
+// Its vendor directory was written by `go work vendor` (Kubernetes): with the
+// workspace off, the go command refuses to read it ("inconsistent
+// vendoring"), and no Go package was type-checked. Where go.mod names the
+// repository's other modules by itself (Grafana), the workspace adds nothing
+// to what the root module builds from, and it stays off.
+func rootWorkspace(root string, untrusted bool) (goWorkspace, bool) {
+	file := filepath.Join(root, "go.work")
+	data, err := os.ReadFile(file)
+	if err != nil || !workspaceVendored(root) {
+		return goWorkspace{}, false
+	}
+	w, err := modfile.ParseWork(file, data, nil)
+	if err != nil {
+		return goWorkspace{}, false
+	}
+	member := false
+	for _, u := range w.Use {
+		dir := workPath(root, u.Path)
+		member = member || dir == root
+		if untrusted && !isUnder(root, dir) {
+			return goWorkspace{}, false
+		}
+	}
+	for _, r := range w.Replace {
+		if untrusted && r.New.Version == "" && !isUnder(root, workPath(root, r.New.Path)) {
+			return goWorkspace{}, false
+		}
+	}
+	return goWorkspace{file: file, vendored: true}, member
+}
+
+// workPath is a directory a go.work in dir names.
+func workPath(dir, p string) string {
+	if !filepath.IsAbs(p) {
+		p = filepath.Join(dir, filepath.FromSlash(p))
+	}
+	return cleanResolved(p)
+}
+
+// workspaceVendored reports a vendor directory of a whole workspace: the go
+// command marks it on the first line of vendor/modules.txt.
+func workspaceVendored(root string) bool {
+	f, err := os.Open(filepath.Join(root, "vendor", "modules.txt"))
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	line, _ := bufio.NewReader(io.LimitReader(f, 1024)).ReadString('\n')
+	note, ok := strings.CutPrefix(strings.TrimSpace(line), "## ")
+	if !ok {
+		return false
+	}
+	for _, entry := range strings.Split(note, ";") {
+		if strings.TrimSpace(entry) == "workspace" {
+			return true
+		}
+	}
+	return false
 }
 
 // fingerprint changes when the workspace file or any Go source of another
@@ -146,8 +213,8 @@ const javaLinkedInput = "@java-linked-sources"
 const javaBuildInput = "@java-build-config"
 
 // ExternalCompilerInputs returns fingerprints of compiler inputs that live
-// outside the walked tree, by pseudo-name: the go.work above the repository
-// with the sources of the workspace members it requires, and the Java
+// outside the walked tree, by pseudo-name: the go.work the repository is
+// analyzed with (goWorkspaceFor), and the sources of the workspace members it requires, and the Java
 // sources of linked repositories. A change re-runs the analyzer exactly as a
 // changed go.mod or pom.xml does.
 func ExternalCompilerInputs(root string, linked []string) map[string]string {

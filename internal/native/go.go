@@ -445,7 +445,9 @@ func goListPackages(ctx context.Context, req Request, modules *goModuleDirs) (pk
 	}
 	// Which go.work the listing used decides which module versions the
 	// analysis saw; dependency answers read it back.
-	if ws, ok := goWorkspaceFor(req.Root); ok {
+	// The repository's own is not named there: it is in the tree, and a path
+	// on this machine would travel with the index.
+	if ws, ok := goWorkspaceFor(req.Root); ok && !ws.vendored {
 		manifest.WriteGoWorkspaceUsed(req.Root, ws.file)
 	} else {
 		manifest.WriteGoWorkspaceUsed(req.Root, "")
@@ -571,12 +573,13 @@ func filterSymbolsByDirs(symbols []core.SymbolRecord, dirs map[string]bool) []co
 // module cache and build cache still work; module downloads are simply
 // disabled for this side-effect-free analysis pass.
 // goModFlag is how analysis reads modules: -mod=vendor for a module that
-// vendors its dependencies (vendor/modules.txt, outside a workspace), as
-// the go command itself defaults to; else -mod=readonly. Neither edits
+// vendors its dependencies (vendor/modules.txt, outside a workspace) or
+// whose vendor directory is its workspace's, as the go command itself
+// defaults to; else -mod=readonly. Neither edits
 // go.mod.
 func goModFlag(root string) string {
 	if _, err := os.Stat(filepath.Join(root, "vendor", "modules.txt")); err == nil {
-		if _, inWorkspace := goWorkspaceFor(root); !inWorkspace {
+		if ws, inWorkspace := goWorkspaceFor(root); !inWorkspace || ws.vendored {
 			return "-mod=vendor"
 		}
 	}
@@ -590,7 +593,8 @@ func goAnalyzerEnv(root string) []string {
 	// repo content for untrusted ones. -mod=readonly always: analysis never
 	// edits go.mod. These do not degrade a normal `go list`.
 	// GOWORK: a go.work above the repository that lists it is how this
-	// repository is actually built, so analysis follows it (goWorkspaceFor);
+	// repository is actually built, so analysis follows it, and so it does the
+	// repository's own where nothing loads without it (goWorkspaceFor);
 	// otherwise off, so a stray workspace cannot change the answer.
 	gowork := "GOWORK=off"
 	if ws, ok := goWorkspaceFor(root); ok {

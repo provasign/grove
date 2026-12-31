@@ -230,6 +230,11 @@ func Open(ctx context.Context, cfg Config) (*Engine, error) {
 	return e, nil
 }
 
+// LimitMemory sets the Go runtime's soft memory limit from the memory of the
+// machine or container, unless GOMEMLIMIT is set. It is for the main function
+// of a program that indexes: the limit holds for the whole process.
+func LimitMemory() { native.LimitMemory() }
+
 func nativeConfigFromPublic(cfg Config) native.Config {
 	nativeCfg := native.ConfigFromEnv()
 	if cfg.NativeAnalyzers != nil {
