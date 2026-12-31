@@ -66,7 +66,7 @@ func (javaAnalyzer) Analyze(ctx context.Context, req Request) Result {
 		}
 		inScope = func(file string) bool { return dirs[packageDir(file)] }
 	}
-	edges := javaSemanticEdgesIn(semanticSymbols, newJavaTypes(semanticSymbols, javaPackages(req.Root, filesOfLanguage(req.Files, ".java"))), inScope)
+	edges := javaSemanticEdgesIn(semanticSymbols, newJavaTypes(req.Root, semanticSymbols, javaPackages(req.Root, filesOfLanguage(req.Files, ".java"))), inScope)
 	edges = append(edges, javacEdges...)
 	diags = append(diags, javacDiags...)
 	diags = append(diags,
@@ -93,7 +93,7 @@ func (javaAnalyzer) Analyze(ctx context.Context, req Request) Result {
 const noJDKReason = "no JDK 11+ found"
 
 func javaSemanticEdges(symbols []core.SymbolRecord) []core.Edge {
-	return javaSemanticEdgesIn(symbols, newJavaTypes(symbols, nil), nil)
+	return javaSemanticEdgesIn(symbols, newJavaTypes("", symbols, nil), nil)
 }
 
 // javaSemanticEdgesIn emits edges only from symbols whose file inScope

@@ -169,3 +169,151 @@ func TestJavaTypeNamesResolveByScope(t *testing.T) {
 		t.Errorf("an edit without a changed declaration:\n%s", notes)
 	}
 }
+
+// Two modules declare one class. Which is meant stands in the build file of
+// the module that uses it; the alphabet used to say. And the module whose
+// copy comes second was compiled without everything it depends on, so its
+// calls into other modules were missing.
+func TestJavaClassInTwoModules(t *testing.T) {
+	t.Setenv("GROVE_MAVEN_ARGS", "-o")
+	pom := func(name string, deps ...string) string {
+		out := "<project><modelVersion>4.0.0</modelVersion><parent><groupId>g</groupId><artifactId>top</artifactId><version>1</version></parent><artifactId>" + name + "</artifactId><dependencies>"
+		for _, d := range deps {
+			out += "<dependency><groupId>g</groupId><artifactId>" + d + "</artifactId><version>1</version></dependency>"
+		}
+		return out + "</dependencies></project>"
+	}
+	const x = "package p;\npublic class X {\n  public int run() { return q.Base.base(); }\n}\n"
+	user := func(name string) string {
+		return "package " + name + ";\nimport p.X;\npublic class " + strings.ToUpper(name) + " {\n  int use(X x) { return x.run(); }\n}\n"
+	}
+	root := t.TempDir()
+	files := map[string]string{
+		"pom.xml":                        "<project><modelVersion>4.0.0</modelVersion><groupId>g</groupId><artifactId>top</artifactId><version>1</version><packaging>pom</packaging><modules><module>alpha</module><module>beta</module><module>base</module><module>ua</module><module>ub</module><module>api</module><module>uc</module></modules></project>",
+		"alpha/pom.xml":                  pom("alpha", "base"),
+		"beta/pom.xml":                   pom("beta", "base"),
+		"base/pom.xml":                   pom("base"),
+		"ua/pom.xml":                     pom("ua", "alpha"),
+		"ub/pom.xml":                     pom("ub", "beta"),
+		"api/pom.xml":                    pom("api", "beta"),
+		"uc/pom.xml":                     pom("uc", "api"),
+		"base/src/main/java/q/Base.java": "package q;\npublic class Base {\n  public static int base() { return 1; }\n}\n",
+		"alpha/src/main/java/p/X.java":   x,
+		"beta/src/main/java/p/X.java":    x,
+		"ua/src/main/java/ua/UA.java":    user("ua"),
+		"ub/src/main/java/ub/UB.java":    user("ub"),
+		"uc/src/main/java/uc/UC.java":    user("uc"),
+	}
+	for i := range 12 {
+		files[fmt.Sprintf("base/src/main/java/u%d/Y.java", i)] = fmt.Sprintf("package u%d;\npublic class Y {}\n", i)
+	}
+	writeFiles(t, root, files)
+	facts := func() (string, string) {
+		t.Helper()
+		_, diags, st := compilerIndex(t, root)
+		defer st.Close()
+		skipUnless(t, diags, "javac attributed")
+		edges, err := st.AllEdges(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out []string
+		for _, e := range edges {
+			if e.Type == core.EdgeCalls || e.Type == core.EdgeUsesType {
+				from, _, _ := strings.Cut(e.From, "@")
+				to, _, _ := strings.Cut(e.To, "@")
+				out = append(out, fmt.Sprintf("%s %s %s %s", from, e.Type, to, e.Source))
+			}
+		}
+		sort.Strings(out)
+		return strings.Join(out, "\n"), strings.Join(diags, "\n")
+	}
+	check := func(got string) {
+		t.Helper()
+		for user, copy := range map[string]string{"ua/src/main/java/ua/UA.java::UA": "alpha", "ub/src/main/java/ub/UB.java::UB": "beta", "uc/src/main/java/uc/UC.java::UC": "beta"} {
+			for _, want := range []string{" calls " + copy + "/src/main/java/p/X.java::X.run native", " uses-type " + copy + "/src/main/java/p/X.java::X native"} {
+				if !strings.Contains(got, user+".use"+want) {
+					t.Errorf("missing: %s.use%s", user, want)
+				}
+			}
+			if other := map[string]string{"alpha": "beta", "beta": "alpha"}[copy]; strings.Contains(got, user+".use calls "+other) || strings.Contains(got, user+".use uses-type "+other) {
+				t.Errorf("%s is linked to the copy in %s", user, other)
+			}
+		}
+		for _, copy := range []string{"alpha", "beta"} {
+			if want := copy + "/src/main/java/p/X.java::X.run calls base/src/main/java/q/Base.java::Base.base native"; !strings.Contains(got, want) {
+				t.Errorf("missing: %s", want)
+			}
+		}
+	}
+	first, _ := facts()
+	check(first)
+	writeFiles(t, root, map[string]string{"beta/src/main/java/p/X.java": strings.Replace(x, "public int run()", "public int more() { return 2; }\n  public int run()", 1)})
+	updated, notes := facts()
+	if !strings.Contains(notes, "affected package dir") {
+		t.Errorf("not an incremental pass:\n%s", notes)
+	}
+	check(updated)
+	if err := os.RemoveAll(filepath.Join(root, ".grove")); err != nil {
+		t.Fatal(err)
+	}
+	if fresh, _ := facts(); fresh != updated {
+		t.Errorf("updated index:\n%s\n\nfull index:\n%s", updated, fresh)
+	}
+	// Another dependency, no Java file changed.
+	writeFiles(t, root, map[string]string{"ub/pom.xml": pom("ub", "alpha")})
+	if moved, notes := facts(); !strings.Contains(moved, "UB.use calls alpha/") || strings.Contains(moved, "UB.use calls beta/") || !strings.Contains(moved, "UB.use uses-type alpha/") {
+		t.Errorf("after the change of a pom.xml:\n%s\n%s", moved, notes)
+	}
+}
+
+// Without build files the nearest copy is meant, and of two equally near ones
+// none: the call stays a guess by name, which a change to either copy shows.
+func TestJavaClassTwiceWithoutBuildFiles(t *testing.T) {
+	const x = "package p;\npublic class X {\n  public int run() { return q.Base.base(); }\n}\n"
+	user := func(name string) string {
+		return "package " + name + ";\nimport p.X;\npublic class " + strings.ToUpper(name) + " {\n  int use(X x) { return x.run(); }\n}\n"
+	}
+	root := t.TempDir()
+	writeFiles(t, root, map[string]string{
+		"one/lib/src/p/X.java":     x,
+		"two/lib/src/p/X.java":     x,
+		"one/app/src/ua/UA.java":   user("ua"),
+		"two/app/src/ub/UB.java":   user("ub"),
+		"other/app/src/uc/UC.java": user("uc"),
+		"base/src/q/Base.java":     "package q;\npublic class Base {\n  public static int base() { return 1; }\n}\n",
+	})
+	_, diags, st := compilerIndex(t, root)
+	defer st.Close()
+	skipUnless(t, diags, "javac attributed")
+	edges, err := st.AllEdges(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string][]string{}
+	for _, e := range edges {
+		if e.Type == core.EdgeCalls {
+			from, _, _ := strings.Cut(e.From, "@")
+			to, _, _ := strings.Cut(e.To, "::")
+			from = from[strings.LastIndexByte(from, ':')+1:]
+			if strings.HasPrefix(from, "X.") {
+				from = e.From[:3]
+			}
+			got[from] = append(got[from], to+" "+string(e.Source))
+		}
+	}
+	for _, list := range got {
+		sort.Strings(list)
+	}
+	for from, want := range map[string]string{
+		"UA.use": "one/lib/src/p/X.java native", "UB.use": "two/lib/src/p/X.java native",
+		"one": "base/src/q/Base.java native", "two": "base/src/q/Base.java native",
+	} {
+		if strings.Join(got[from], ", ") != want {
+			t.Errorf("%s calls %v, want %s", from, got[from], want)
+		}
+	}
+	if len(got["UC.use"]) != 2 || strings.Contains(strings.Join(got["UC.use"], " "), "native") {
+		t.Errorf("UC.use calls %v, want a guess at each copy", got["UC.use"])
+	}
+}

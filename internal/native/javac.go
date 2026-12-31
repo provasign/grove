@@ -1559,7 +1559,7 @@ func javaDependentDirs(req Request, files []string) map[string]bool {
 	if len(change.names) == 0 {
 		return out
 	}
-	types := newJavaTypes(req.Symbols, javaPackages(req.Root, files))
+	types := newJavaTypes(req.Root, req.Symbols, javaPackages(req.Root, files))
 	changed := fileSet(req.ChangedFiles)
 	heirs := func(from []*javaType) []javaClassRef {
 		seen := map[javaClassRef]bool{}
@@ -1824,7 +1824,7 @@ func javacResolveScoped(ctx context.Context, req Request) (edges []core.Edge, di
 	writeJavaClasspathUsed(req.Root, cp, cpNote, linkedSourcepath, cpContexts)
 	var payload javacPayload
 	names := javacNames{}
-	batches := javaBatches(req.Root, files)
+	batches, copies := javaBatches(req.Root, files)
 	// Each build context compiles against its own classpath: a module
 	// built against codec 2.0 must see 2.0's declarations, and production
 	// sources must not see test-only jars. Files whose contexts share a
@@ -1846,12 +1846,13 @@ func javacResolveScoped(ctx context.Context, req Request) (edges []core.Edge, di
 			// A partial run reads the rest of its batch from source as
 			// needed; a full batch lists every file already.
 			var sp []string
-			for _, r := range g.roots {
-				sp = append(sp, filepath.Join(req.Root, filepath.FromSlash(r)))
-			}
 			if len(batchUnits) < len(b.files) {
 				sp = append(sp, b.roots...)
 			}
+			for _, r := range g.roots {
+				sp = append(sp, filepath.Join(req.Root, filepath.FromSlash(r)))
+			}
+			sp = append(sp, b.with...)
 			sourcepath := strings.Join(sp, string(os.PathListSeparator))
 			groupCP := cpFile
 			if g.classpath != cp {
@@ -1867,6 +1868,10 @@ func javacResolveScoped(ctx context.Context, req Request) (edges []core.Edge, di
 			}
 		}
 	}
+	// Not a fact of the compiler: it had to take one of several copies.
+	foreign := func(c javacRef) bool { return copies.foreign(c.From, c.To) }
+	payload.Calls = slices.DeleteFunc(payload.Calls, foreign)
+	payload.Members = slices.DeleteFunc(payload.Members, foreign)
 	// The compiler's declarations are the universe. Whatever the parser did
 	// not index (gson TypeAdapters: 25 adapters in static field initializers,
 	// 2026-10-12) is added as a compiler-declared symbol, so edges land on
@@ -2439,6 +2444,9 @@ func runJavacResolver(ctx context.Context, j *jdk, root, tmp, src, cpFile string
 type javaBatch struct {
 	roots []string // absolute source roots
 	files []string // repo-relative .java files under them
+	// with are the source roots, absolute, that these are compiled with and
+	// that are in another batch.
+	with []string
 }
 
 // javaBatches groups the project's source roots so no batch holds two
@@ -2446,23 +2454,21 @@ type javaBatch struct {
 // guava/ and android/guava/ trees define every class twice) fail
 // attribution wholesale: 29,660 errors on guava in one batch, 66 when each
 // copy is attributed on its own.
-func javaBatches(root string, files []string) []javaBatch {
+//
+// Nor does a batch hold a root beside a copy it does not mean: the build
+// files say which one that is (javaModules). What a root is compiled with and
+// is in no batch of its own is read from source (javaBatch.with).
+func javaBatches(root string, files []string) ([]javaBatch, *javaCopies) {
 	rootOf := map[string]string{}
 	for _, f := range files {
 		rootOf[f] = javaSourceRoot(root, f)
 	}
-	keysByRoot := map[string]map[string]bool{}
+	holders := map[string][]string{} // class file below its root -> roots
 	filesByRoot := map[string][]string{}
 	for _, f := range files {
 		r := rootOf[f]
-		rel := strings.TrimPrefix(filepath.ToSlash(f), r+"/")
-		if r == "." {
-			rel = filepath.ToSlash(f)
-		}
-		if keysByRoot[r] == nil {
-			keysByRoot[r] = map[string]bool{}
-		}
-		keysByRoot[r][rel] = true
+		rel := javaClassFile(filepath.ToSlash(f), r)
+		holders[rel] = append(holders[rel], r)
 		filesByRoot[r] = append(filesByRoot[r], f)
 	}
 	roots := make([]string, 0, len(filesByRoot))
@@ -2470,49 +2476,63 @@ func javaBatches(root string, files []string) []javaBatch {
 		roots = append(roots, r)
 	}
 	sort.Strings(roots)
-	conflict := func(a, b string) bool {
-		small, big := keysByRoot[a], keysByRoot[b]
-		if len(small) > len(big) {
-			small, big = big, small
+	// Per root, the copy it means of each class that has several.
+	means := map[string]map[string]string{}
+	var modules *javaModules
+	for rel, in := range holders {
+		if len(in) < 2 || strings.HasSuffix(rel, "package-info.java") || strings.HasSuffix(rel, "module-info.java") {
+			continue
 		}
-		for k := range small {
-			if big[k] && !strings.HasSuffix(k, "package-info.java") && !strings.HasSuffix(k, "module-info.java") {
-				return true
+		if modules == nil {
+			modules = newJavaModules(root, roots)
+		}
+		for _, r := range roots {
+			if meant := modules.choose(r, in); meant != "" {
+				if means[r] == nil {
+					means[r] = map[string]string{}
+				}
+				means[r][rel] = meant
 			}
 		}
-		return false
 	}
-	var groups [][]string
+	var groups []*javaRootGroup
 	for _, r := range roots {
-		placed := false
-		for gi := range groups {
-			ok := true
-			for _, other := range groups[gi] {
-				if conflict(r, other) {
-					ok = false
+		var in *javaRootGroup
+		for _, g := range groups {
+			fits := true
+			for rel, copy := range means[r] {
+				if other, ok := g.means[rel]; ok && other != copy {
+					fits = false
 					break
 				}
 			}
-			if ok {
-				groups[gi] = append(groups[gi], r)
-				placed = true
+			if fits {
+				in = g
 				break
 			}
 		}
-		if !placed {
-			groups = append(groups, []string{r})
+		if in == nil {
+			in = &javaRootGroup{means: map[string]string{}}
+			groups = append(groups, in)
+		}
+		in.roots = append(in.roots, r)
+		for rel, copy := range means[r] {
+			in.means[rel] = copy
 		}
 	}
 	batches := make([]javaBatch, 0, len(groups))
 	for _, g := range groups {
 		var b javaBatch
-		for _, r := range g {
+		for _, r := range g.roots {
 			b.roots = append(b.roots, filepath.Join(root, r))
 			b.files = append(b.files, filesByRoot[r]...)
 		}
+		if len(groups) > 1 {
+			b.with = g.outside(root, roots, holders, modules)
+		}
 		batches = append(batches, b)
 	}
-	return batches
+	return batches, &javaCopies{rootOf: rootOf, holders: holders, modules: modules, asked: map[[2]string]string{}}
 }
 
 // javaSourceRoot is the repo-relative source root of one file, derived from
@@ -2524,7 +2544,10 @@ func javaSourceRoot(root, file string) string {
 	if err != nil {
 		return dir
 	}
-	pkg := javaPackageOf(data)
+	return javaRootOf(dir, javaPackageOf(data))
+}
+
+func javaRootOf(dir, pkg string) string {
 	if pkg == "" {
 		return dir
 	}

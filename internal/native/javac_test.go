@@ -74,7 +74,7 @@ func TestJavaBatchesSeparateDuplicateClassRoots(t *testing.T) {
 		}
 		write(f, body)
 	}
-	batches := javaBatches(root, files)
+	batches, _ := javaBatches(root, files)
 	if len(batches) != 2 {
 		t.Fatalf("want 2 batches, got %d: %+v", len(batches), batches)
 	}

@@ -4,6 +4,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -27,6 +28,7 @@ type javaTypes struct {
 	named   map[string][]*javaType     // "package.Outer.Inner" -> declarations, one per source root
 	inFile  map[string][]*javaType     // file + "\x00" + qualified name
 	params  map[string]map[string]bool // file + "\x00" + qualified name -> type parameters
+	modules *javaModules               // nil: every full name is declared once
 	seen    map[string]*javaType       // answers of simple
 }
 
@@ -36,7 +38,7 @@ type javaType struct {
 	resolved int8 // 0: supers not looked up, 1: being looked up, 2: done
 }
 
-func newJavaTypes(symbols []core.SymbolRecord, pkgs map[string]string) *javaTypes {
+func newJavaTypes(root string, symbols []core.SymbolRecord, pkgs map[string]string) *javaTypes {
 	t := &javaTypes{pkgs: map[string]string{}, imports: map[string][]string{}, named: map[string][]*javaType{},
 		inFile: map[string][]*javaType{}, params: map[string]map[string]bool{}, seen: map[string]*javaType{}}
 	var all []*javaType
@@ -73,6 +75,19 @@ func newJavaTypes(symbols []core.SymbolRecord, pkgs map[string]string) *javaType
 			}
 			t.named[full] = append(t.named[full], x)
 			all = append(all, x)
+		}
+	}
+	if root != "" {
+		for _, list := range t.named {
+			if len(list) > 1 {
+				roots := map[string]string{}
+				for f := range t.pkgs {
+					r := t.rootOf(f)
+					roots[r] = r
+				}
+				t.modules = newJavaModules(root, sortedKeys(roots))
+				break
+			}
 		}
 	}
 	// All at once and in one order: what a cycle of clauses gives must not
@@ -150,10 +165,10 @@ func (t *javaTypes) lookup(name, file, scope string, line int) (x *javaType, alo
 		return own[0], alone
 	}
 	if pkg := t.pkgs[file]; pkg != "" {
-		if x := nearestFile(t.named[pkg+"."+name], file); x != nil {
+		if x := t.pick(t.named[pkg+"."+name], file); x != nil {
 			return x, alone
 		}
-	} else if x := nearestFile(t.named[name], file); x != nil && t.pkgs[x.FilePath] == "" {
+	} else if x := t.pick(t.named[name], file); x != nil && t.pkgs[x.FilePath] == "" {
 		return x, alone
 	}
 	for _, imp := range imports {
@@ -176,7 +191,7 @@ func (t *javaTypes) lookup(name, file, scope string, line int) (x *javaType, alo
 // full is the type a whole name ("package.Outer.Inner") stands for, Inner
 // declared in Outer or inherited by it.
 func (t *javaTypes) full(name, file string) *javaType {
-	if x := nearestFile(t.named[name], file); x != nil {
+	if x := t.pick(t.named[name], file); x != nil {
 		return x
 	}
 	outer := scopeOf(name)
@@ -271,7 +286,7 @@ func (t *javaTypes) dotted(parts []string, file, scope string, line int, last bo
 	if x == nil && n > 1 {
 		// A name written out from its package.
 		for next = 2; next <= n; next++ {
-			if x = nearestFile(t.named[strings.Join(parts[:next], ".")], file); x != nil {
+			if x = t.pick(t.named[strings.Join(parts[:next], ".")], file); x != nil {
 				break
 			}
 		}
@@ -306,6 +321,33 @@ func nearestLine(list []*javaType, line int) *javaType {
 		}
 	}
 	return best
+}
+
+// pick chooses between declarations of one full name (the same class in two
+// modules): the one the file is compiled with by the build files, else the
+// nearest.
+func (t *javaTypes) pick(list []*javaType, file string) *javaType {
+	if len(list) < 2 || t.modules == nil {
+		return nearestFile(list, file)
+	}
+	var roots []string
+	for _, x := range list {
+		if r := t.rootOf(x.FilePath); !slices.Contains(roots, r) {
+			roots = append(roots, r)
+		}
+	}
+	meant := t.modules.choose(t.rootOf(file), roots)
+	var here []*javaType
+	for _, x := range list {
+		if meant != "" && t.rootOf(x.FilePath) == meant {
+			here = append(here, x)
+		}
+	}
+	return nearestFile(here, file)
+}
+
+func (t *javaTypes) rootOf(file string) string {
+	return javaRootOf(packageDir(file), t.pkgs[file])
 }
 
 // nearestFile picks between declarations of one full name (the same class in
