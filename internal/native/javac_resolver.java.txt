@@ -34,10 +34,16 @@ public class GroveJavacResolver {
     static final StringBuilder exts = new StringBuilder();
     static final StringBuilder inherited = new StringBuilder();
     static final Set<String> crashed = new TreeSet<>();
+    // The entries of the file being scanned, to report each once. An entry
+    // names its file, so no two files can write the same one.
     static final Set<String> seen = new HashSet<>();
     static int nCalls = 0, nMembers = 0;
-    static final Set<String> projectSources = new HashSet<>();
+    // The project's source files, by file name.
+    static final Map<String, List<String>> projectSources = new HashMap<>();
     static final List<Path> sourceRoots = new ArrayList<>();
+    // What projectType answered in this run, by path: it is asked at every use
+    // of a type from outside, and there are far fewer types than uses.
+    static final Map<String, Boolean> projectTypes = new HashMap<>();
     // Whether a type is declared by a project source file (by its top-level
     // type's package path), whatever the compiler loaded it from.
     static boolean projectType(Element e) {
@@ -46,36 +52,55 @@ public class GroveJavacResolver {
             if (x instanceof TypeElement) top = x;
         if (!(top instanceof TypeElement)) return false;
         String rel = ((TypeElement) top).getQualifiedName().toString().replace('.', '/') + ".java";
-        for (String f : projectSources) if (f.equals(rel) || f.endsWith("/" + rel)) return true;
+        return projectTypes.computeIfAbsent(rel, GroveJavacResolver::projectSource);
+    }
+
+    static boolean projectSource(String rel) {
+        for (String f : projectSources.getOrDefault(fileName(rel), List.of())) if (f.equals(rel) || f.endsWith("/" + rel)) return true;
         for (Path r : sourceRoots) if (Files.exists(r.resolve(rel))) return true;
         return false;
     }
 
+    static String fileName(String path) { return path.substring(path.lastIndexOf('/') + 1); }
+
     public static void main(String[] args) throws Exception {
+        Writer out = new OutputStreamWriter(new FileOutputStream(FileDescriptor.out), StandardCharsets.UTF_8);
         if (args.length > 0 && args[0].equals("--serve")) {
             // Resident worker: one request per stdin line (root, files-list,
             // classpath-file, sourcepath-file, tab-separated), one marked
             // JSON payload per stdout line. Keeps the JVM and javac warm.
             BufferedReader in = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));
-            PrintStream out = new PrintStream(new FileOutputStream(FileDescriptor.out), true, "UTF-8");
             String line;
             while ((line = in.readLine()) != null) {
-                String result;
+                List<CharSequence> result;
                 try {
                     calls.setLength(0); members.setLength(0); decls.setLength(0); exts.setLength(0); inherited.setLength(0); crashed.clear(); seen.clear(); nCalls = 0; nMembers = 0;
                     result = run(line.split("\t", -1));
                 } catch (Throwable e) {
-                    result = "{\"error\":" + q(String.valueOf(e)) + "}";
+                    result = List.of("{\"error\":" + q(String.valueOf(e)) + "}");
                 }
-                out.print("@@GROVE_JAVA_PAYLOAD@@" + result + "\n");
+                out.write("@@GROVE_JAVA_PAYLOAD@@");
+                write(out, result);
+                out.write("\n");
                 out.flush();
             }
             return;
         }
-        System.out.print(run(args));
+        write(out, run(args));
+        out.flush();
     }
 
-    static String run(String[] args) throws Exception {
+    // Writes the parts of a payload a piece at a time. A large repository's
+    // payload is close to a gigabyte: joined into one string first, it needed
+    // that much memory once more, and the run failed with its work done.
+    static void write(Writer out, List<CharSequence> parts) throws IOException {
+        final int piece = 1 << 16;
+        for (CharSequence p : parts)
+            for (int i = 0; i < p.length(); i += piece) out.append(p, i, Math.min(p.length(), i + piece));
+    }
+
+    // The payload, in parts to be written one after the other (write).
+    static List<CharSequence> run(String[] args) throws Exception {
         Path root = Paths.get(args[0]).toAbsolutePath().normalize();
         List<String> rel = Files.readAllLines(Paths.get(args[1]), StandardCharsets.UTF_8);
         String cp = args.length > 2 ? new String(Files.readAllBytes(Paths.get(args[2])), StandardCharsets.UTF_8).trim() : "";
@@ -86,7 +111,12 @@ public class GroveJavacResolver {
         // Where the project's sources live, to tell an external target from a
         // compiled copy of a project class (a stale jar on the classpath).
         projectSources.clear();
-        for (String r : rel) { if (!r.isBlank()) projectSources.add(r.trim().replace('\\', '/')); }
+        projectTypes.clear();
+        for (String r : rel) {
+            if (r.isBlank()) continue;
+            String f = r.trim().replace('\\', '/');
+            projectSources.computeIfAbsent(fileName(f), k -> new ArrayList<>()).add(f);
+        }
         sourceRoots.clear();
         for (String d : sp.split(File.pathSeparator)) { if (!d.isBlank()) sourceRoots.add(Paths.get(d)); }
         JavaCompiler javac = ToolProvider.getSystemJavaCompiler();
@@ -153,6 +183,7 @@ public class GroveJavacResolver {
         int unitCount = 0;
         for (CompilationUnitTree cu : units) {
             unitCount++;
+            seen.clear();
             try {
                 new Scanner(root, trees, cu, task.getElements()).scan(cu, null);
             } catch (RuntimeException | AssertionError | StackOverflowError e) {
@@ -161,9 +192,9 @@ public class GroveJavacResolver {
         }
         int errors = 0;
         for (Diagnostic<?> d : diags.getDiagnostics()) if (d.getKind() == Diagnostic.Kind.ERROR) errors++;
-        return "{\"files\":" + unitCount + ",\"errors\":" + errors +
-            ",\"calls\":[" + calls + "],\"members\":[" + members + "],\"decls\":[" + decls + "],\"exts\":[" + exts + "],\"inherited\":[" + inherited +
-            "],\"crashed\":[" + quoted(crashed) + "]}";
+        return List.of("{\"files\":" + unitCount + ",\"errors\":" + errors +
+            ",\"calls\":[", calls, "],\"members\":[", members, "],\"decls\":[", decls, "],\"exts\":[", exts, "],\"inherited\":[", inherited,
+            "],\"crashed\":[" + quoted(crashed) + "]}");
     }
 
     static String path(Path root, JavaFileObject f) {

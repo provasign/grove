@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## v0.75.1 - 2026-12-31
+
+- **The Java pass finishes on very large repositories** (`javac_resolver.java.txt`). Its result was joined into one string after the analysis, which needed the result's size in memory once more. On Elasticsearch (22,935 files) that ended in `OutOfMemoryError` with all the work done, and Java calls stayed name-based. The result is now written out in pieces, and the filter for repeated entries keeps those of one file, not of all.
+- **The Java pass no longer slows down with the square of the repository.** Each use of a type from outside the project was looked up by going through every project file.
+
 ## v0.75.0 - 2026-12-28
 
 - **A C# method that returns a tuple has callers.** In `(int a, int b) Pair(int x)` and `Task<(int, int)> Pair(int x)` the result was read as the parameters, so a call `Pair(1)` did not fit and was dropped.
