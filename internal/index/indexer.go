@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -913,6 +914,11 @@ func (i *Indexer) indexWithOptions(ctx context.Context, root string, opts Option
 	completed := i.loadNativeComplete(ctx)
 	retryState := i.loadNativeRetry(ctx)
 	owed := i.loadNativeOwed(ctx)
+	// The analyzers whose facts are in the index.
+	was := maps.Clone(completed)
+	for name := range invalidated {
+		was[name] = true
+	}
 	noChange := !forceExtract && !writing && !rebuildAll && len(invalidated) == 0
 	var retryNow map[string]bool
 	if noChange {
@@ -1069,7 +1075,7 @@ func (i *Indexer) indexWithOptions(ctx context.Context, root string, opts Option
 			return nil, result, err
 		}
 		nativeCfg.Owed[name] = native.Owed{ChangedFiles: owed[name].Files, PrevChanged: owed[name].symbols(), CallerFiles: callers,
-			FileSetChanged: owed[name].FileSet, Due: due, Timeouts: retryState[name].Timeouts, Scheduled: retryNow[name]}
+			FileSetChanged: owed[name].FileSet, Due: due, Timeouts: max(retryState[name].Timeouts, owed[name].Timeouts), Scheduled: retryNow[name]}
 		if !due && scope != nil {
 			result.Native = append(result.Native, fmt.Sprintf("%s: %d changed file(s) still wait for its pass (last attempt: %s)", name, len(owed[name].Files), retryState[name].Reason))
 		}
@@ -1112,6 +1118,9 @@ func (i *Indexer) indexWithOptions(ctx context.Context, root string, opts Option
 			owed[a.Name()] = &changes{}
 		}
 		owed[a.Name()].add(more)
+		if why.TimedOut {
+			owed[a.Name()].Timeouts++
+		}
 		raw, err := json.Marshal(owed[a.Name()])
 		if why.Full || scope == nil || err != nil || len(raw) > maxOwedBytes {
 			delete(completed, a.Name())
@@ -1141,6 +1150,13 @@ func (i *Indexer) indexWithOptions(ctx context.Context, root string, opts Option
 	}
 	if raw, err := json.Marshal(sortedKeys(completed)); err == nil {
 		learned[core.MetaNativeComplete] = string(raw)
+	}
+	var earlier []core.PendingAnalysis
+	if raw, ok, err := i.store.GetMeta(ctx, core.MetaNativePending); err == nil && ok {
+		_ = json.Unmarshal([]byte(raw), &earlier)
+	}
+	if raw, err := json.Marshal(pendingAnalysis(completed, was, owed, nativeResult, earlier)); err == nil {
+		learned[core.MetaNativePending] = string(raw)
 	}
 	if raw, err := json.Marshal(owed); err == nil {
 		learned[metaNativeOwed] = string(raw)

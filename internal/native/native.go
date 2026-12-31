@@ -251,6 +251,10 @@ type Incomplete struct {
 	Reason   string
 }
 
+// PartialResult is the reason of a full pass that covered only part of the
+// repository by its own account; its diagnostics say which part.
+const PartialResult = "partial result"
+
 // failed is the result of a pass that did not run to its end.
 func failed(why string) Result {
 	return Result{Failed: why, Diagnostics: []string{why}}
@@ -456,7 +460,7 @@ func AnalyzeChangedFiles(ctx context.Context, root string, symbols []core.Symbol
 		case timedOut:
 			combined.incomplete(analyzer.Name(), Incomplete{Full: true, TimedOut: true, Reason: "timed out after " + timeout.String()})
 		case len(result.Partial) > 0:
-			combined.incomplete(analyzer.Name(), Incomplete{Full: true, Reason: "partial result"})
+			combined.incomplete(analyzer.Name(), Incomplete{Full: true, Reason: PartialResult})
 		default:
 			combined.Completed = append(combined.Completed, analyzer.Name())
 		}

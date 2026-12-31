@@ -51,6 +51,11 @@ func retryDelay(r nativeRetry) time.Duration {
 	if r.Unavailable {
 		base, max = unavailableRecheckBase, unavailableRecheckMax
 	}
+	if r.Failures == 1 && r.Timeouts == 1 {
+		// Mostly a busy machine. The next run asked for tries once more, with
+		// twice the time.
+		return 0
+	}
 	d := base
 	for n := 1; n < r.Failures && d < max; n++ {
 		d *= 2

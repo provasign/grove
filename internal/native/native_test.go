@@ -515,7 +515,12 @@ func TestJavaInheritanceAndGenericConstructionParsing(t *testing.T) {
 	if len(refs) != 3 || refs[0].Name != "Parent" || refs[1].Name != "Comparable" || refs[2].Name != "java.io.Serializable" {
 		t.Fatalf("Java class ancestry: %#v", refs)
 	}
-	got := javaConstructedTypes("new ArrayList<>(); new HashMap<String, List<Integer>>();")
+	var got []string
+	for _, n := range javaNames("new ArrayList<>(); new HashMap<String, List<Integer>>(); of(1);") {
+		if n.made {
+			got = append(got, strings.Join(n.parts, "."))
+		}
+	}
 	if !reflect.DeepEqual(got, []string{"ArrayList", "HashMap"}) {
 		t.Fatalf("Java generic constructions: %v", got)
 	}

@@ -1947,6 +1947,11 @@ func (s *Store) Status(ctx context.Context) (core.Status, error) {
 	} else if ok && raw != "" {
 		_ = json.Unmarshal([]byte(raw), &status.Native)
 	}
+	if raw, ok, err := s.GetMeta(ctx, core.MetaNativePending); err != nil {
+		return status, err
+	} else if ok && raw != "" {
+		_ = json.Unmarshal([]byte(raw), &status.Pending)
+	}
 	return status, nil
 }
 

@@ -5,11 +5,13 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 
 	"github.com/provasign/grove/internal/core"
+	"github.com/provasign/grove/internal/native"
 )
 
 // Changes the index has taken in but not worked through.
@@ -58,6 +60,11 @@ type changes struct {
 	// Incoming are the compiler's edges from other files into them, which
 	// replacing a file deletes.
 	Incoming []core.Edge `json:"incoming,omitempty"`
+	// Timeouts counts the passes that ran out of time on them. It is kept
+	// here and not only in the retry schedule, which belongs to one machine:
+	// a saved index that forgot it gave every later run the budget that had
+	// just been too small.
+	Timeouts int `json:"timeouts,omitempty"`
 }
 
 type symbolKey struct {
@@ -84,6 +91,7 @@ func (c *changes) symbols() []core.SymbolRecord {
 func (c *changes) add(later changes) {
 	c.All = c.All || later.All
 	c.FileSet = c.FileSet || later.FileSet
+	c.Timeouts += later.Timeouts
 	have := map[string]bool{}
 	for _, f := range c.Files {
 		have[f] = true
@@ -170,6 +178,43 @@ func (i *Indexer) loadUnfinished(ctx context.Context) (*changes, error) {
 
 func (i *Indexer) loadNativeOwed(ctx context.Context) map[string]*changes {
 	return nativeOwed(ctx, i.store)
+}
+
+// pendingAnalysis lists what is left to analyze after a run: the changed files
+// an analyzer owes, and the full passes that did not get to their end.
+// was holds the analyzers that had completed a pass before the run, earlier
+// what the index said was pending.
+//
+// An analyzer whose tool was never there is not in it: nothing in the index
+// comes from it. One whose tool went missing is, once files changed.
+func pendingAnalysis(completed, was map[string]bool, owed map[string]*changes, res native.Result, earlier []core.PendingAnalysis) []core.PendingAnalysis {
+	before := map[string]core.PendingAnalysis{}
+	for _, p := range earlier {
+		before[p.Analyzer] = p
+	}
+	out := []core.PendingAnalysis{}
+	for _, a := range native.PriorityAnalyzers() {
+		name := a.Name()
+		if slices.Contains(res.NoFiles, name) || slices.Contains(res.Disabled, name) {
+			continue
+		}
+		why, tried := res.Incomplete[name]
+		last, known := before[name]
+		p := core.PendingAnalysis{Analyzer: name, Languages: a.Languages(), Reason: last.Reason, TimedOut: last.TimedOut, Stale: was[name] || last.Stale}
+		if tried {
+			p.Reason, p.TimedOut = why.Reason, why.TimedOut
+		}
+		switch {
+		case owed[name] != nil:
+			p.Files = len(owed[name].Files)
+		case completed[name], !tried && !known:
+			continue
+		case tried && why.Unavailable && !was[name] && !known, tried && why.Reason == native.PartialResult:
+			continue
+		}
+		out = append(out, p)
+	}
+	return out
 }
 
 // NativeOwing names the analyzers that have changed files left to analyze.

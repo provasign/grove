@@ -8,6 +8,7 @@ package grove
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -37,6 +38,7 @@ type (
 	Edge                 = core.Edge
 	EdgeType             = core.EdgeType
 	IndexResult          = core.IndexResult
+	PendingAnalysis      = core.PendingAnalysis
 	Status               = core.Status
 	IsolatedChangeRegion = core.IsolatedChangeRegion
 	GraphDiff            = core.GraphDiff
@@ -524,6 +526,11 @@ func (e *Engine) index(ctx context.Context, dir string, stillNeeded func(context
 	}
 	if err != nil {
 		return result, err
+	}
+	// Also after a run that changed nothing: what an earlier one left is
+	// still missing.
+	if raw, ok, merr := e.store.GetMeta(ctx, core.MetaNativePending); merr == nil && ok {
+		_ = json.Unmarshal([]byte(raw), &result.Pending)
 	}
 	if cg != nil {
 		cg.SetMemberScanner(e.memberScanner())

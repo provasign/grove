@@ -1522,12 +1522,16 @@ func javaDeclarationsChanged(req Request) bool {
 	return false
 }
 
+// javaClassRef is a top-level class other files can name.
+type javaClassRef struct{ pkg, class string }
+
 // javaDependentDirs returns the package dirs of files that may bind to a
 // changed file's classes: they import the class (single-type, nested or
 // static import) or its package, or name it fully qualified in their text.
+// Classes that inherit from a changed one pass its members on, so the files
+// around those count too, where they mention a name that changed.
 func javaDependentDirs(req Request, files []string) map[string]bool {
-	type ref struct{ pkg, class string }
-	var refs []ref
+	var refs []javaClassRef
 	for _, f := range req.ChangedFiles {
 		if !strings.HasSuffix(f, ".java") {
 			continue
@@ -1546,11 +1550,44 @@ func javaDependentDirs(req Request, files []string) map[string]bool {
 			}
 		}
 		for c := range classes {
-			refs = append(refs, ref{pkg, c})
+			refs = append(refs, javaClassRef{pkg, c})
 		}
 	}
-	javaFile := fileSet(files)
 	out := map[string]bool{}
+	javaFilesNaming(req, files, refs, out, nil)
+	change := javaChangeOf(req)
+	if len(change.names) == 0 {
+		return out
+	}
+	types := newJavaTypes(req.Symbols, javaPackages(req.Root, files))
+	changed := fileSet(req.ChangedFiles)
+	heirs := func(from []*javaType) []javaClassRef {
+		seen := map[javaClassRef]bool{}
+		var list []javaClassRef
+		for x := range types.subtypes(from) {
+			top, _, _ := strings.Cut(javaQualified(x.SymbolRecord), ".")
+			r := javaClassRef{types.pkgs[x.FilePath], top}
+			if !changed[x.FilePath] && !seen[r] {
+				seen[r] = true
+				list = append(list, r)
+			}
+		}
+		return list
+	}
+	members, clauses := change.seeds(types)
+	javaFilesNaming(req, files, heirs(members), out, change.names)
+	// A changed extends clause can bring in or take away any name.
+	javaFilesNaming(req, files, heirs(clauses), out, nil)
+	return out
+}
+
+// javaFilesNaming adds to out the package dirs of the files that can name one
+// of the classes: by import, from the same package, or written out in full.
+// With names, only files that mention one of them count.
+func javaFilesNaming(req Request, files []string, refs []javaClassRef, out map[string]bool, names map[string]bool) {
+	if len(refs) == 0 {
+		return
+	}
 	// The same package under another source root (src/test/java next to
 	// src/main/java) binds without an import: a renamed StopWatch.split left
 	// StopWatchTest's call on the removed method (fuzz, 2026-10-15).
@@ -1560,41 +1597,154 @@ func javaDependentDirs(req Request, files []string) map[string]bool {
 			pkgDirs[strings.ReplaceAll(r.pkg, ".", "/")] = true
 		}
 	}
+	samePackage := map[string]bool{}
 	for _, f := range files {
 		d := packageDir(f)
-		for pd := range pkgDirs {
-			if d == pd || strings.HasSuffix(d, "/"+pd) {
-				out[d] = true
+		for at := d; ; {
+			if pkgDirs[at] {
+				samePackage[d] = true
+				break
 			}
+			_, rest, ok := strings.Cut(at, "/")
+			if !ok {
+				break
+			}
+			at = rest
 		}
+	}
+	if names == nil {
+		for d := range samePackage {
+			out[d] = true
+		}
+	}
+	javaFile := fileSet(files)
+	whole, wildcard := map[string]bool{}, map[string]bool{}
+	for _, r := range refs {
+		if r.pkg == "" {
+			whole[r.class] = true
+			continue
+		}
+		whole[r.pkg+"."+r.class], wildcard[r.pkg+".*"] = true, true
 	}
 	for i := range req.Symbols {
 		s := &req.Symbols[i]
-		if !javaFile[s.FilePath] || out[packageDir(s.FilePath)] {
+		if s.ParentSymbol != "" || !javaFile[s.FilePath] || out[packageDir(s.FilePath)] {
 			continue
 		}
-		for _, r := range refs {
-			fq := r.class
-			if r.pkg != "" {
-				fq = r.pkg + "." + r.class
+		hit := samePackage[packageDir(s.FilePath)]
+		for _, imp := range s.Imports {
+			imp = strings.TrimPrefix(imp, "static ")
+			if hit = hit || wildcard[imp]; hit {
+				break
 			}
-			hit := false
-			for _, imp := range s.Imports {
-				imp = strings.TrimPrefix(imp, "static ")
-				if imp == fq || strings.HasPrefix(imp, fq+".") || (r.pkg != "" && imp == r.pkg+".*") {
-					hit = true
+			for at := imp; at != "" && !hit; at = scopeOf(at) {
+				hit = whole[at]
+			}
+		}
+		// Raw text on purpose: a name in a comment only widens the
+		// re-attributed set (more javac work), never an edge.
+		if !hit {
+			for _, r := range refs {
+				if hit = r.pkg != "" && strings.Contains(s.RawText, r.pkg+"."+r.class); hit {
 					break
 				}
 			}
-			// Raw text on purpose: a fully qualified name in a comment only
-			// widens the re-attributed set (more javac work), never an edge.
-			if hit || (r.pkg != "" && s.ParentSymbol == "" && strings.Contains(s.RawText, fq)) {
-				out[packageDir(s.FilePath)] = true
-				break
+		}
+		if hit && (names == nil || mentionsAny(s.RawText, names)) {
+			out[packageDir(s.FilePath)] = true
+		}
+	}
+}
+
+func mentionsAny(text string, names map[string]bool) bool {
+	for _, at := range javaNameRe.FindAllStringIndex(text, -1) {
+		for _, part := range strings.Split(text[at[0]:at[1]], ".") {
+			if names[strings.TrimSpace(part)] {
+				return true
 			}
 		}
 	}
-	return out
+	return false
+}
+
+// javaChange is what the changed files declare differently than before.
+type javaChange struct {
+	names map[string]bool // simple names added, removed or declared differently
+	in    map[string]bool // file + "\x00" + qualified name of the types they are in
+	// clauses are the types whose own declaration changed: what they inherit
+	// may have.
+	clauses map[string]bool
+	// gone are the simple names of the types that are no longer declared.
+	gone map[string]bool
+}
+
+func javaChangeOf(req Request) javaChange {
+	c := javaChange{names: map[string]bool{}, in: map[string]bool{}, clauses: map[string]bool{}, gone: map[string]bool{}}
+	changed := fileSet(req.ChangedFiles)
+	type decl struct{ file, kind, name string }
+	collect := func(list []core.SymbolRecord) map[decl][]string {
+		out := map[decl][]string{}
+		for _, s := range list {
+			if changed[s.FilePath] && strings.HasSuffix(s.FilePath, ".java") {
+				k := decl{s.FilePath, string(s.Kind), javaQualified(s)}
+				out[k] = append(out[k], s.Signature)
+			}
+		}
+		for _, sigs := range out {
+			sort.Strings(sigs)
+		}
+		return out
+	}
+	before, after := collect(req.PrevChanged), collect(req.Symbols)
+	note := func(k decl, other map[decl][]string, sigs []string) {
+		was, there := other[k]
+		if there && slices.Equal(was, sigs) {
+			return
+		}
+		scope := scopeOf(k.name)
+		c.names[k.name[strings.LastIndexByte(k.name, '.')+1:]] = true
+		if scope != "" {
+			c.in[k.file+"\x00"+scope] = true
+		}
+		if there && javaTypeKind(core.SymbolKind(k.kind)) {
+			c.clauses[k.file+"\x00"+k.name] = true
+		}
+	}
+	for k, sigs := range before {
+		note(k, after, sigs)
+		if _, there := after[k]; !there && javaTypeKind(core.SymbolKind(k.kind)) {
+			c.gone[k.name[strings.LastIndexByte(k.name, '.')+1:]] = true
+		}
+	}
+	for k, sigs := range after {
+		note(k, before, sigs)
+	}
+	return c
+}
+
+// seeds are the types whose heirs the change can reach: members by a changed
+// name, clauses by any.
+func (c javaChange) seeds(types *javaTypes) (members, clauses []*javaType) {
+	for key := range c.in {
+		members = append(members, types.inFile[key]...)
+	}
+	for key := range c.clauses {
+		clauses = append(clauses, types.inFile[key]...)
+	}
+	if len(c.gone) == 0 {
+		return members, clauses
+	}
+	// Heirs of a type that is gone: only their clauses still name it.
+	for _, list := range types.inFile {
+		for _, x := range list {
+			for _, name := range javaSuperNames(x.SymbolRecord) {
+				if c.gone[lastDottedName(name)] {
+					clauses = append(clauses, x)
+				}
+			}
+		}
+	}
+	return members, clauses
 }
 
 var javaPackageDecl = regexp.MustCompile(`(?m)^\s*package\s+([A-Za-z_$][\w$.]*)\s*;`)
@@ -1603,6 +1753,13 @@ var javaPackageDecl = regexp.MustCompile(`(?m)^\s*package\s+([A-Za-z_$][\w$.]*)\
 // package), read from masked source so a commented-out or Javadoc
 // `package x;` line is not taken for the declaration.
 func javaPackageOf(data []byte) string {
+	// The declaration is almost always in the first few KB, and the mask is a
+	// forward lexer: the mask of a prefix is a prefix of the mask.
+	if len(data) > declHeaderProbe {
+		if m := javaPackageDecl.FindStringSubmatch(maskCode("java", string(data[:declHeaderProbe]))); m != nil {
+			return m[1]
+		}
+	}
 	if m := javaPackageDecl.FindStringSubmatch(maskCode("java", string(data))); m != nil {
 		return m[1]
 	}

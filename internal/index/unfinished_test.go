@@ -182,14 +182,18 @@ func TestHangingGoPassIsMadeUpFor(t *testing.T) {
 	if after := nativeFacts(t, st); !strings.Contains(after, "b/main.go::Main calls a/a.go::T.Run") {
 		t.Errorf("another package's compiler edges are gone:\n%s", after)
 	}
-	if notes := run(); !strings.Contains(notes, "go has not got through 1 changed file(s) (timed out after 2s); next retry in 1m0s") {
+	// The first time-out is tried again at once, the second waits.
+	if notes := run(); !strings.Contains(notes, "go: retrying the changes its last pass did not get through") || !strings.Contains(notes, "go: timed out after 2s") {
+		t.Errorf("notes of the next run:\n%s", notes)
+	}
+	if notes := run(); !strings.Contains(notes, "go has not got through 1 changed file(s) (timed out after 2s); next retry in 2m0s") {
 		t.Errorf("notes of a run with no change:\n%s", notes)
 	}
 	if err := os.Remove(flag); err != nil {
 		t.Fatal(err)
 	}
 	idx.nativeConfig.Timeout = 20 * time.Second
-	clock.t = clock.t.Add(2 * time.Minute)
+	clock.t = clock.t.Add(3 * time.Minute)
 	if notes := run(); !strings.Contains(notes, "go: retrying the changes its last pass did not get through") || !strings.Contains(notes, "go: incremental pass") {
 		t.Errorf("notes of the retry:\n%s", notes)
 	}

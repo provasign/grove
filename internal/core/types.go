@@ -208,6 +208,10 @@ type Status struct {
 	// last run; IndexFinished is empty while a run is in progress.
 	IndexStarted  string `json:"indexStarted,omitempty"`
 	IndexFinished string `json:"indexFinished,omitempty"`
+	// Pending lists the analysis the index still waits for. It is stored in
+	// the index: a run that changes nothing, or a copy on another machine,
+	// says the same.
+	Pending []PendingAnalysis `json:"pending,omitempty"`
 	// Native is the per-analyzer verdict of the run that produced the stored
 	// edges — "csharp: skipped: no .csproj file", "go: resolved 1 native
 	// call edge(s)" — so a consumer reading the database later knows which
@@ -237,12 +241,31 @@ const (
 	// MetaNativeComplete: JSON list of native analyzers that have completed
 	// a full pass on this index (later passes may be incremental).
 	MetaNativeComplete = "native-complete"
+	// MetaNativePending: JSON list of PendingAnalysis.
+	MetaNativePending = "native-pending"
 	// MetaNativeLastGood: JSON object analyzer -> the diagnostic lines of
 	// its last pass that produced edges. A run that carries an analyzer's
 	// stored edges forward reports these lines once, followed by the
 	// current attempt's lines (see index.carryForwardVerdict).
 	MetaNativeLastGood = "native-last-good"
 )
+
+// PendingAnalysis is compiler-backed analysis the index still waits for: an
+// analyzer ran out of time or failed.
+type PendingAnalysis struct {
+	Analyzer  string   `json:"analyzer"`
+	Languages []string `json:"languages"`
+	// Files is the number of changed files to analyze, 0 when all of them
+	// are.
+	Files int `json:"files,omitempty"`
+	// Reason is how the last attempt ended ("timed out after 12s").
+	Reason   string `json:"reason"`
+	TimedOut bool   `json:"timedOut,omitempty"`
+	// Stale: the analyzer had finished before, so what the index holds from
+	// it for the changed files is from before the change. Otherwise there is
+	// nothing from it.
+	Stale bool `json:"stale,omitempty"`
+}
 
 type IndexResult struct {
 	Root         string   `json:"root"`
@@ -254,6 +277,8 @@ type IndexResult struct {
 	EdgeCount    int      `json:"edgeCount"`
 	Errors       []string `json:"errors,omitempty"`
 	Native       []string `json:"native,omitempty"`
+	// Pending: see Status.Pending.
+	Pending []PendingAnalysis `json:"pending,omitempty"`
 	// AlreadyCurrent: the run was skipped because Options.StillNeeded
 	// reported the index current once the lock was held.
 	AlreadyCurrent bool `json:"alreadyCurrent,omitempty"`
