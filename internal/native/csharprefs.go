@@ -3,7 +3,6 @@ package native
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -12,6 +11,7 @@ import (
 	"github.com/provasign/grove/internal/core"
 	"github.com/provasign/grove/internal/csrefs"
 	"github.com/provasign/grove/internal/manifest"
+	"github.com/provasign/grove/internal/regular"
 )
 
 // csharpTypes knows which namespaces declare which top-level types: the
@@ -66,7 +66,7 @@ func newCSharpTypes(root string, symbols []core.SymbolRecord) (*csharpTypes, int
 		}
 		if _, ok := nsCache[s.FilePath]; !ok {
 			nsCache[s.FilePath] = nil
-			if b, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(s.FilePath))); err == nil {
+			if b, err := regular.Read(filepath.Join(root, filepath.FromSlash(s.FilePath))); err == nil {
 				src := string(b)
 				for _, m := range csharpNamespaceDecl.FindAllStringSubmatchIndex(src, -1) {
 					line := strings.Count(src[:m[0]], "\n") + 1

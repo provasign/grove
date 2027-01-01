@@ -1,10 +1,11 @@
 package native
 
 import (
-	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+
+	"github.com/provasign/grove/internal/grovedir"
 )
 
 // A repository can need a Go experiment to build: jwx v4 imports
@@ -25,8 +26,10 @@ func goExperiment(root string) string {
 		return v.(string)
 	}
 	e := ""
-	if b, err := os.ReadFile(filepath.Join(root, ".grove", goExperimentFile)); err == nil {
-		e = strings.TrimSpace(string(b))
+	if b, err := grovedir.Read(root, goExperimentFile); err == nil {
+		if strings.TrimSpace(string(b)) == "jsonv2" { // the one goExperimentNeeded finds
+			e = "jsonv2"
+		}
 	}
 	goExperiments.Store(root, e)
 	return e
@@ -48,10 +51,7 @@ func goExperimentNeeded(stderr string) string {
 // setGoExperiment records the experiment the Go pass turns on for root.
 func setGoExperiment(root, e string) {
 	goExperiments.Store(root, e)
-	dir := filepath.Join(root, ".grove")
-	if err := os.MkdirAll(dir, 0o755); err == nil {
-		_ = os.WriteFile(filepath.Join(dir, goExperimentFile), []byte(e+"\n"), 0o644)
-	}
+	_ = grovedir.Write(root, goExperimentFile, []byte(e+"\n"), 0o644)
 }
 
 // withGoExperiment adds e to env's GOEXPERIMENT.

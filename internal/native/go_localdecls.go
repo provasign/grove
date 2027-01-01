@@ -25,7 +25,7 @@ import (
 func goLocalDecls(fset *token.FileSet, files []string, parsed []*ast.File, info *types.Info) ([]compilerDecl, map[types.Object]string) {
 	var decls []compilerDecl
 	localTypes := map[types.Object]string{}
-	line := func(p token.Pos) int { return fset.Position(p).Line }
+	line := func(p token.Pos) int { return fset.PositionFor(p, false).Line }
 	for fi, file := range parsed {
 		rel := files[fi]
 		for _, d := range file.Decls {

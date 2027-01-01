@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"encoding/binary"
 	"errors"
+	"github.com/provasign/grove/internal/regular"
 	"io"
 	"os"
 	"path/filepath"
@@ -249,7 +250,7 @@ func (cp *jvmClasspath) class(name string) *jvmClass {
 	var data []byte
 	for _, e := range cp.entries {
 		if st, err := os.Stat(e); err == nil && st.IsDir() {
-			if b, err := os.ReadFile(filepath.Join(e, filepath.FromSlash(file))); err == nil {
+			if b, err := regular.Read(filepath.Join(e, filepath.FromSlash(file))); err == nil {
 				data = b
 				break
 			}

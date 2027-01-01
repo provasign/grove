@@ -13,9 +13,14 @@ import (
 
 	"github.com/provasign/astkit/textmask"
 	"github.com/provasign/grove/internal/core"
+	"github.com/provasign/grove/internal/regular"
 )
 
-type Engine struct{}
+type Engine struct {
+	// Tree is the filter for the scans that walk a repository (References,
+	// MemberOccurrences); nil for the directory rules alone.
+	Tree TreeFilterFunc
+}
 
 const MaxFileSizeBytes int64 = 10 * 1024 * 1024
 
@@ -28,15 +33,7 @@ func (e *Engine) ExtractFile(path string, root string) ([]core.SymbolRecord, err
 	if language == "" {
 		return nil, nil
 	}
-	info, err := os.Stat(path)
-	if err != nil {
-		return nil, err
-	}
-	if info.Size() > MaxFileSizeBytes {
-		return nil, fmt.Errorf("skip %s: file exceeds %d bytes", path, MaxFileSizeBytes)
-	}
-
-	content, err := os.ReadFile(path)
+	content, err := regular.ReadFile(path, MaxFileSizeBytes)
 	if err != nil {
 		return nil, err
 	}

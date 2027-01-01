@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/provasign/grove/internal/parser"
+	"github.com/provasign/grove/internal/regular"
 )
 
 type ignoreRule struct {
@@ -82,28 +83,30 @@ func (p segPattern) match(v string) bool {
 
 // matchCompiled is matchSegments over compiled segments.
 func matchCompiled(pat []segPattern, segs []string) bool {
-	for len(pat) > 0 {
-		if pat[0].kind == '*' {
-			if len(pat) == 1 {
-				return true
-			}
-			for i := 0; i <= len(segs); i++ {
-				if matchCompiled(pat[1:], segs[i:]) {
-					return true
-				}
-			}
+	// What a later "**" takes up, an earlier one need not try again, so
+	// only the last one seen is gone back to. Trying every split for each
+	// of them took a minute for one file and a rule with fourteen.
+	p, i := 0, 0
+	lastStar, from := -1, 0
+	for i < len(segs) {
+		switch {
+		case p < len(pat) && pat[p].kind == '*':
+			lastStar, from = p, i
+			p++
+		case p < len(pat) && pat[p].match(segs[i]):
+			p++
+			i++
+		case lastStar >= 0:
+			from++
+			p, i = lastStar+1, from
+		default:
 			return false
 		}
-		if len(segs) == 0 {
-			return false
-		}
-		if !pat[0].match(segs[0]) {
-			return false
-		}
-		pat = pat[1:]
-		segs = segs[1:]
 	}
-	return len(segs) == 0
+	for p < len(pat) && pat[p].kind == '*' {
+		p++
+	}
+	return p == len(pat)
 }
 
 func compileRule(rule *ignoreRule) {
@@ -138,7 +141,7 @@ func (m *ignoreMatcher) LoadDir(absDir, relDir string) {
 		relDir = ""
 	}
 	for _, name := range []string{".groveignore", ".gitignore"} {
-		data, err := os.ReadFile(filepath.Join(absDir, name))
+		data, err := regular.ReadFile(filepath.Join(absDir, name), parser.MaxFileSizeBytes)
 		if err != nil {
 			continue
 		}

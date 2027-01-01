@@ -185,20 +185,36 @@ func pnpmLocalRef(v string) (name, kind, dir string, ok bool) {
 // pnpmV5Key is a key of lockfile version 5: a name, a slash and a version.
 var pnpmV5Key = regexp.MustCompile(`^((?:@[^/@]+/)?[^/@]+)/(\d+\.\d+\.\d+[^/]*)$`)
 
+// nameEnd is the place of the @ that ends the package name in "name@version",
+// "@scope/name@version" or "name@https://git@host/...", 0 where there is none.
+func nameEnd(s string) int {
+	if len(s) < 2 {
+		return 0
+	}
+	at := strings.IndexByte(s[1:], '@') + 1
+	if at > 0 && strings.Contains(s[:at], "://") {
+		return 0 // a URL without a name before it
+	}
+	return at
+}
+
 // pnpmPackageKey splits a key of the packages section: "name@1.0.0",
 // "/name@1.0.0" (v6), "/name/1.0.0" (v5), scoped names included.
 func pnpmPackageKey(k string) (name, version string) {
 	if n, kind, dir, ok := pnpmLocalRef(k); ok && n != "" {
 		return n, kind + dir // a directory of the repository, not a version
 	}
-	k = strings.TrimPrefix(k, "/")
+	// Before the key is cut: a token before the @ of a URL would be in the
+	// name, and the rest of the URL in the version, where neither is seen
+	// as one any more.
+	k = strings.TrimPrefix(redactURLs(k), "/")
 	if m := pnpmV5Key.FindStringSubmatch(k); m != nil {
 		return m[1], pnpmVersion(m[2]) // before the peers: "a/1.0.0_@s+p@2.0.0"
 	}
 	if i := strings.IndexByte(k, '('); i > 0 {
 		k = k[:i] // a peer suffix: "a@1.0.0(p@2.0.0)"
 	}
-	if at := strings.LastIndex(k, "@"); at > 0 {
+	if at := nameEnd(k); at > 0 {
 		return k[:at], pnpmVersion(k[at+1:])
 	}
 	if i := strings.LastIndex(k, "/"); i > 0 {

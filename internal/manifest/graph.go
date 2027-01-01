@@ -395,7 +395,7 @@ func (g *graphScan) pnpmLockGraph(data []byte, dir, scope, source string) {
 			}
 			return unitNode("npm", joinUnit(scope, p))
 		}
-		v = pnpmVersion(strings.TrimPrefix(v, "/"))
+		v = pnpmVersion(strings.TrimPrefix(redactURLs(v), "/")) // as pnpmPackageKey has it
 		if at := strings.LastIndexByte(v, '@'); at > 0 && !strings.Contains(v, ":") {
 			return GraphNode{Ecosystem: "npm", Name: v[:at], Version: v[at+1:]}
 		}

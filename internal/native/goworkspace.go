@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/provasign/grove/internal/regular"
 	"golang.org/x/mod/modfile"
 )
 
@@ -51,7 +52,7 @@ func goWorkspaceFor(root string) (goWorkspace, bool) {
 	}
 	for dir := filepath.Dir(root); ; {
 		file := filepath.Join(dir, "go.work")
-		if data, err := os.ReadFile(file); err == nil {
+		if data, err := regular.Read(file); err == nil {
 			w, err := modfile.ParseWork(file, data, nil)
 			if err != nil {
 				return goWorkspace{}, false
@@ -61,7 +62,7 @@ func goWorkspaceFor(root string) (goWorkspace, bool) {
 			// Only members this repository requires can change how it
 			// type-checks; the rest are not fingerprinted.
 			required := map[string]bool{}
-			if mod, err := os.ReadFile(filepath.Join(root, "go.mod")); err == nil {
+			if mod, err := regular.Read(filepath.Join(root, "go.mod")); err == nil {
 				if f, err := modfile.ParseLax("go.mod", mod, nil); err == nil {
 					for _, r := range f.Require {
 						required[r.Mod.Path] = true
@@ -73,7 +74,7 @@ func goWorkspaceFor(root string) (goWorkspace, bool) {
 				if p == root {
 					member = true
 				} else if !isUnder(root, p) {
-					if mod, err := os.ReadFile(filepath.Join(p, "go.mod")); err == nil && required[modfile.ModulePath(mod)] {
+					if mod, err := regular.Read(filepath.Join(p, "go.mod")); err == nil && required[modfile.ModulePath(mod)] {
 						ws.members = append(ws.members, p)
 					}
 				}
@@ -96,7 +97,7 @@ func goWorkspaceFor(root string) (goWorkspace, bool) {
 // to what the root module builds from, and it stays off.
 func rootWorkspace(root string, untrusted bool) (goWorkspace, bool) {
 	file := filepath.Join(root, "go.work")
-	data, err := os.ReadFile(file)
+	data, err := regular.Read(file)
 	if err != nil || !workspaceVendored(root) {
 		return goWorkspace{}, false
 	}
@@ -154,7 +155,7 @@ func workspaceVendored(root string) bool {
 // against, so cached listings and export data must not outlive it.
 func (w goWorkspace) fingerprint() string {
 	var b strings.Builder
-	if data, err := os.ReadFile(w.file); err == nil {
+	if data, err := regular.Read(w.file); err == nil {
 		b.Write(data)
 	}
 	for _, m := range w.members {

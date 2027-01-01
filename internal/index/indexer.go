@@ -24,6 +24,7 @@ import (
 	"github.com/provasign/grove/internal/manifest"
 	"github.com/provasign/grove/internal/native"
 	"github.com/provasign/grove/internal/parser"
+	"github.com/provasign/grove/internal/regular"
 	"github.com/provasign/grove/internal/store"
 )
 
@@ -527,23 +528,11 @@ func (i *Indexer) indexWithOptions(ctx context.Context, root string, opts Option
 		if filter.ignore.Ignored(relPath, false) {
 			return nil
 		}
-		// A symlinked FILE entry inside root can point anywhere; WalkDir
-		// already refuses to descend into a symlinked DIRECTORY (its
-		// DirEntry.IsDir() is false for a symlink even when the target is a
-		// dir, so it falls through to this file branch and typically fails
-		// parser.Supported below) — but a symlinked file whose target has a
-		// recognized extension would otherwise have its content read,
-		// parsed, and exposed under the in-repo symlink name even though
-		// the real bytes live outside the indexed tree. Reject any entry
-		// whose resolved target escapes root before it is ever parsed.
-		if entry.Type()&os.ModeSymlink != 0 {
-			resolved, e := filepath.EvalSymlinks(path)
-			if e != nil {
-				return nil
-			}
-			if r, e := filepath.Rel(root, resolved); e != nil || r == ".." || strings.HasPrefix(r, ".."+string(filepath.Separator)) {
-				return nil
-			}
+		// A symbolic link to a file can point anywhere (WalkDir enters no
+		// linked directory): outside the root, or to a file below it that
+		// is left out under its own name.
+		if entry.Type()&os.ModeSymlink != 0 && !filter.LinkRead(path) {
+			return nil
 		}
 		// Sockets, FIFOs and devices are not source; opening a FIFO blocks.
 		if t := entry.Type(); t&(os.ModeNamedPipe|os.ModeSocket|os.ModeDevice|os.ModeCharDevice|os.ModeIrregular) != 0 {
@@ -1991,7 +1980,7 @@ func (i *Indexer) syncCompilerInputs(ctx context.Context, root string, inputs ma
 // stat alone.
 func compilerInputHash(path string, state compilerInputState) string {
 	if state.Size <= parser.MaxFileSizeBytes {
-		if data, err := os.ReadFile(path); err == nil && int64(len(data)) <= parser.MaxFileSizeBytes {
+		if data, err := regular.ReadFile(path, parser.MaxFileSizeBytes); err == nil {
 			sum := sha1.Sum(data)
 			return hex.EncodeToString(sum[:])
 		}

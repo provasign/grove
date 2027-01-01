@@ -3,10 +3,10 @@
 package native
 
 import (
-	"os"
 	"strconv"
 	"strings"
 
+	"github.com/provasign/grove/internal/regular"
 	"golang.org/x/sys/unix"
 )
 
@@ -21,7 +21,7 @@ func systemMemoryBytes() uint64 {
 		total = uint64(info.Totalram) * uint64(info.Unit)
 	}
 	for _, path := range []string{"/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"} {
-		data, err := os.ReadFile(path)
+		data, err := regular.Read(path)
 		if err != nil {
 			continue
 		}

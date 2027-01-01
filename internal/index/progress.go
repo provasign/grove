@@ -4,14 +4,15 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/provasign/grove/internal/core"
+	"github.com/provasign/grove/internal/regular"
 	"github.com/provasign/grove/internal/store"
 )
 
@@ -48,6 +49,24 @@ func newIndexProgress(st *store.Store) *indexProgress {
 	return &indexProgress{store: st}
 }
 
+// What gitHead takes from .git: the tree may not be the user's own, and
+// these files can name any other file of theirs, whose content would be kept
+// in the index as the commit.
+const maxGitFile = 64 << 10
+
+var (
+	gitRefName = regexp.MustCompile(`^refs/[^\x00-\x20\x7f\\~^:?*\[]+$`)
+	gitCommit  = regexp.MustCompile(`^([0-9a-f]{40}|[0-9a-f]{64})$`)
+)
+
+// commitID is s when it is the name of a commit, else "".
+func commitID(s string) string {
+	if gitCommit.MatchString(s) {
+		return s
+	}
+	return ""
+}
+
 // gitHead reads the checked-out commit and branch from .git directly: no
 // subprocess on every index run. It follows a worktree's "gitdir:" file and
 // resolves a branch through loose refs, then packed-refs. Anything it cannot
@@ -58,7 +77,7 @@ func gitHead(root string) (head, ref string) {
 		return "", ""
 	}
 	gitDir := filepath.Join(root, ".git")
-	if data, err := os.ReadFile(gitDir); err == nil { // worktree or submodule
+	if data, err := regular.ReadFile(gitDir, maxGitFile); err == nil { // worktree or submodule
 		line := strings.TrimSpace(string(data))
 		p, ok := strings.CutPrefix(line, "gitdir:")
 		if !ok {
@@ -69,20 +88,23 @@ func gitHead(root string) (head, ref string) {
 			gitDir = filepath.Join(root, gitDir)
 		}
 	}
-	data, err := os.ReadFile(filepath.Join(gitDir, "HEAD"))
+	data, err := regular.ReadFile(filepath.Join(gitDir, "HEAD"), maxGitFile)
 	if err != nil {
 		return "", ""
 	}
 	line := strings.TrimSpace(string(data))
 	name, symbolic := strings.CutPrefix(line, "ref:")
 	if !symbolic {
-		return line, "" // detached
+		return commitID(line), "" // detached
 	}
 	name = strings.TrimSpace(name)
+	if !gitRefName.MatchString(name) || strings.Contains(name, "..") {
+		return "", ""
+	}
 	ref = strings.TrimPrefix(name, "refs/heads/")
 	// A worktree keeps HEAD in its own directory and refs in the common one.
 	common := gitDir
-	if data, err := os.ReadFile(filepath.Join(gitDir, "commondir")); err == nil {
+	if data, err := regular.ReadFile(filepath.Join(gitDir, "commondir"), maxGitFile); err == nil {
 		c := strings.TrimSpace(string(data))
 		if !filepath.IsAbs(c) {
 			c = filepath.Join(gitDir, c)
@@ -90,14 +112,14 @@ func gitHead(root string) (head, ref string) {
 		common = c
 	}
 	for _, dir := range []string{gitDir, common} {
-		if data, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(name))); err == nil {
-			return strings.TrimSpace(string(data)), ref
+		if data, err := regular.ReadFile(filepath.Join(dir, filepath.FromSlash(name)), maxGitFile); err == nil {
+			return commitID(strings.TrimSpace(string(data))), ref
 		}
 	}
-	if data, err := os.ReadFile(filepath.Join(common, "packed-refs")); err == nil {
+	if data, err := regular.Read(filepath.Join(common, "packed-refs")); err == nil {
 		for _, l := range strings.Split(string(data), "\n") {
 			if sha, n, ok := strings.Cut(strings.TrimSpace(l), " "); ok && n == name {
-				return sha, ref
+				return commitID(sha), ref
 			}
 		}
 	}

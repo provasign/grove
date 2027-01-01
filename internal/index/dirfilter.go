@@ -1,8 +1,12 @@
 package index
 
 import (
+	"os"
+	"path"
 	"path/filepath"
+	"strings"
 
+	"github.com/provasign/grove/internal/grovedir"
 	"github.com/provasign/grove/internal/parser"
 )
 
@@ -47,6 +51,42 @@ func (f *DirFilter) FileIgnored(absPath string) bool {
 		return true
 	}
 	return isSensitivePath(rel) || f.ignore.Ignored(rel, false)
+}
+
+// LinkRead reports whether the symbolic link absPath leads to a file below
+// the root that is read under its own name as well. A link gives a file a
+// second name, and the rules go by names: settings.py -> .env had the
+// secrets in it indexed. A directory the walk skips as no source of the
+// project (vendor) does not count: who links to a file there means it.
+func (f *DirFilter) LinkRead(absPath string) bool {
+	target, err := filepath.EvalSymlinks(absPath)
+	if err != nil {
+		return false
+	}
+	root, err := filepath.EvalSymlinks(f.root)
+	if err != nil {
+		return false
+	}
+	if fi, err := os.Stat(target); err != nil || !fi.Mode().IsRegular() {
+		return false
+	}
+	at := &DirFilter{root: root, ignore: newIgnoreMatcher(root)}
+	rel, ok := at.rel(target)
+	if !ok || rel == "" {
+		return false
+	}
+	dir := ""
+	for parts := strings.Split(rel, "/"); len(parts) > 1; parts = parts[1:] {
+		if name := strings.ToLower(parts[0]); name == ".git" || name == grovedir.Name {
+			return false
+		}
+		dir = path.Join(dir, parts[0])
+		if at.ignore.Ignored(dir, true) {
+			return false
+		}
+		at.ignore.LoadDir(filepath.Join(root, filepath.FromSlash(dir)), dir)
+	}
+	return !at.FileIgnored(target)
 }
 
 func (f *DirFilter) rel(abs string) (string, bool) {

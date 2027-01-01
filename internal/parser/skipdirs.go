@@ -1,10 +1,13 @@
 package parser
 
 import (
-	"os/exec"
+	"context"
 	"path"
 	"path/filepath"
 	"strings"
+	"time"
+
+	"github.com/provasign/grove/internal/gitcmd"
 )
 
 // DirSkipper decides which directories a repository walk skips. Some names
@@ -22,7 +25,9 @@ type DirSkipper struct {
 // (or without git) the name rule alone applies.
 func NewDirSkipper(root string) *DirSkipper {
 	s := &DirSkipper{}
-	out, err := exec.Command("git", "-C", root, "ls-files", "-z").Output()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	out, err := gitcmd.Output(ctx, root, "ls-files", "-z")
 	if err != nil {
 		return s
 	}

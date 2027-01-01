@@ -22,6 +22,7 @@ import (
 	_ "modernc.org/sqlite"
 
 	"github.com/provasign/grove/internal/core"
+	"github.com/provasign/grove/internal/grovedir"
 	"github.com/provasign/grove/internal/parser"
 )
 
@@ -64,6 +65,11 @@ func diagnoseOpenErr(groveDir, dbPath string, err error) error {
 }
 
 func Open(root string) (*Store, error) {
+	// Before anything is made, tightened or written: a .grove that leads
+	// elsewhere would have all of it done there.
+	if err := grovedir.Check(root); err != nil {
+		return nil, err
+	}
 	groveDir := filepath.Join(root, ".grove")
 	// The database stores full source bodies, so the index is private to the
 	// owner: 0700 dir, 0600 db. Chmod tightens directories created 0755 by
@@ -172,6 +178,9 @@ func (s *Store) Close() error {
 // behalf of another, where the caller must leave the tree exactly as found.
 // It fails when the root has no index.
 func OpenReadOnly(root string) (*Store, error) {
+	if err := grovedir.Check(root); err != nil {
+		return nil, err
+	}
 	dbPath := filepath.Join(root, ".grove", "grove.db")
 	if _, err := os.Stat(dbPath); err != nil {
 		return nil, fmt.Errorf("no index at %s: %w", dbPath, err)

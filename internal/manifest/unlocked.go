@@ -258,6 +258,9 @@ func UnlockedManifests(root string) []Unlocked {
 			add(dir, u.File, u.Reason)
 		}
 	}
+	for i := range out {
+		out[i].Reason = redactURLs(out[i].Reason) // it quotes what the build file asks for
+	}
 	sort.Slice(out, func(i, j int) bool { return out[i].File < out[j].File })
 	return out
 }

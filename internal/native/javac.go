@@ -25,6 +25,8 @@ import (
 	"time"
 
 	"github.com/provasign/grove/internal/core"
+	"github.com/provasign/grove/internal/grovedir"
+	"github.com/provasign/grove/internal/regular"
 )
 
 //go:embed javac_resolver.java.txt
@@ -256,7 +258,7 @@ func buildClasspathAt(ctx context.Context, j *jdk, root, tmp string) (string, st
 		if !printed {
 			_ = os.Remove(out)
 			_, runErr = runMavenBuildClasspath(ctx, j, root, offline, out)
-			b, err := os.ReadFile(out)
+			b, err := regular.Read(out)
 			if err != nil {
 				continue
 			}
@@ -334,7 +336,7 @@ func withSkippedModules(root, log string, contexts []JavaClasspathContext, modul
 	for _, a := range silent {
 		d := modules[a]
 		name := a
-		if b, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(d), "pom.xml")); err == nil {
+		if b, err := regular.Read(filepath.Join(root, filepath.FromSlash(d), "pom.xml")); err == nil {
 			if m := pomName.FindStringSubmatch(pomParentBlock.ReplaceAllString(string(b), "")); m != nil {
 				name = strings.ReplaceAll(m[1], "${project.artifactId}", a)
 			}
@@ -515,7 +517,7 @@ func mavenLocalRepository(ctx context.Context, root, listLog string) string {
 		}
 	}
 	args := buildRunOf(ctx).mavenArgs()
-	if b, err := os.ReadFile(filepath.Join(root, ".mvn", "maven.config")); err == nil {
+	if b, err := regular.Read(filepath.Join(root, ".mvn", "maven.config")); err == nil {
 		args = append(args, strings.Fields(string(b))...)
 	}
 	for _, f := range args {
@@ -527,7 +529,7 @@ func mavenLocalRepository(ctx context.Context, root, listLog string) string {
 		}
 	}
 	home, _ := os.UserHomeDir()
-	if b, err := os.ReadFile(filepath.Join(home, ".m2", "settings.xml")); err == nil {
+	if b, err := regular.Read(filepath.Join(home, ".m2", "settings.xml")); err == nil {
 		if m := settingsLocalRepo.FindStringSubmatch(string(b)); m != nil {
 			return strings.ReplaceAll(m[1], "${user.home}", home)
 		}
@@ -556,7 +558,7 @@ func mavenArgs(ctx context.Context, root string, offline bool, args ...string) [
 	const timeout = "aether.connector.requestTimeout"
 	set := strings.Join(extra, " ") + " " + os.Getenv("MAVEN_OPTS")
 	for _, f := range []string{"maven.config", "jvm.config"} {
-		b, _ := os.ReadFile(filepath.Join(root, ".mvn", f))
+		b, _ := regular.Read(filepath.Join(root, ".mvn", f))
 		set += " " + string(b)
 	}
 	if strings.Contains(set, timeout) {
@@ -696,7 +698,7 @@ func mavenModuleDirs(root string) map[string]string {
 			return
 		}
 		seen[rel] = true
-		b, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(rel), "pom.xml"))
+		b, err := regular.Read(filepath.Join(root, filepath.FromSlash(rel), "pom.xml"))
 		if err != nil {
 			return
 		}
@@ -1020,7 +1022,7 @@ func readGradleOut(out string) ([]byte, error) {
 	}
 	var b []byte
 	for _, f := range files {
-		d, err := os.ReadFile(f)
+		d, err := regular.Read(f)
 		if err != nil {
 			return nil, err
 		}
@@ -1205,7 +1207,7 @@ func javacClasspathCachedContexts(ctx context.Context, j *jdk, root, tmp string,
 		return memo.cp, memo.note, memo.contexts
 	}
 	key := buildFilesKey(root, j.home)
-	cachePath := filepath.Join(root, ".grove", "java-classpath.json")
+	const cacheName = "java-classpath.json"
 	// Format 2 adds per-context classpaths, 3 Maven's main and test
 	// contexts with their source roots, 4 Gradle's dependency edges, 5
 	// Maven optional dependencies in the main context, 6 Maven modules
@@ -1222,7 +1224,7 @@ func javacClasspathCachedContexts(ctx context.Context, j *jdk, root, tmp string,
 		Format               int
 		Contexts             []JavaClasspathContext `json:",omitempty"`
 	}
-	if b, err := os.ReadFile(cachePath); err == nil && json.Unmarshal(b, &cached) == nil &&
+	if b, err := grovedir.Read(root, cacheName); err == nil && json.Unmarshal(b, &cached) == nil &&
 		key != "" && cached.Key == key && cached.Format == format && classpathEntriesExist(cached.Classpath) {
 		// The merged list keeps only the entries that existed when it was
 		// made; a module's own list keeps them all. A jar downloaded since
@@ -1230,7 +1232,7 @@ func javacClasspathCachedContexts(ctx context.Context, j *jdk, root, tmp string,
 		if merged, grew := withContextEntries(cached.Classpath, cached.Contexts); grew {
 			cached.Classpath = merged
 			if b, err := json.Marshal(cached); err == nil {
-				_ = os.WriteFile(cachePath, b, 0o644)
+				_ = grovedir.Write(root, cacheName, b, 0o644)
 			}
 		}
 		usable = true
@@ -1253,8 +1255,7 @@ func javacClasspathCachedContexts(ctx context.Context, j *jdk, root, tmp string,
 	if key != "" && cp != "" {
 		cached.Key, cached.Classpath, cached.Note, cached.Format, cached.Contexts = key, cp, note, format, contexts
 		if b, err := json.Marshal(cached); err == nil {
-			_ = os.MkdirAll(filepath.Dir(cachePath), 0o755)
-			_ = os.WriteFile(cachePath, b, 0o644)
+			_ = grovedir.Write(root, cacheName, b, 0o644)
 		}
 	}
 	return cp, note, contexts
@@ -1282,7 +1283,7 @@ func buildFilesKey(root, jdkHome string) string {
 		}
 		rel, _ := filepath.Rel(root, path)
 		if jvmBuildFile(filepath.ToSlash(rel)) {
-			if b, err := os.ReadFile(path); err == nil {
+			if b, err := regular.Read(path); err == nil {
 				h.Write([]byte(rel + "\x00"))
 				h.Write(b)
 				n++
@@ -1337,7 +1338,7 @@ func JavaClasspathWasUntrusted(root string) bool {
 	if untrustedMode(root) {
 		return false
 	}
-	b, err := os.ReadFile(filepath.Join(root, ".grove", JavaClasspathUsedFile))
+	b, err := grovedir.Read(root, JavaClasspathUsedFile)
 	if err != nil {
 		return false
 	}
@@ -1348,8 +1349,7 @@ func JavaClasspathWasUntrusted(root string) bool {
 // recordJavacErrors adds javac's attributed-file and error counts to the
 // classpath record of the pass that just ran.
 func recordJavacErrors(root string, files, errors int) {
-	path := filepath.Join(root, ".grove", JavaClasspathUsedFile)
-	b, err := os.ReadFile(path)
+	b, err := grovedir.Read(root, JavaClasspathUsedFile)
 	if err != nil {
 		return
 	}
@@ -1359,7 +1359,7 @@ func recordJavacErrors(root string, files, errors int) {
 	}
 	rec.AttributedFiles, rec.CompileErrors = files, errors
 	if b, err := json.Marshal(rec); err == nil {
-		_ = os.WriteFile(path, b, 0o644)
+		_ = grovedir.Write(root, JavaClasspathUsedFile, b, 0o644)
 	}
 }
 
@@ -1376,8 +1376,7 @@ func writeJavaClasspathUsed(root, cp, note, linkedSourcepath string, contexts []
 		}
 	}
 	if b, err := json.Marshal(rec); err == nil {
-		_ = os.MkdirAll(filepath.Join(root, ".grove"), 0o755)
-		_ = os.WriteFile(filepath.Join(root, ".grove", JavaClasspathUsedFile), b, 0o644)
+		_ = grovedir.Write(root, JavaClasspathUsedFile, b, 0o644)
 	}
 }
 
@@ -1543,7 +1542,7 @@ func javaDependentDirs(req Request, files []string) map[string]bool {
 		if !strings.HasSuffix(f, ".java") {
 			continue
 		}
-		data, err := os.ReadFile(filepath.Join(req.Root, f))
+		data, err := regular.Read(filepath.Join(req.Root, f))
 		pkg := ""
 		if err == nil {
 			pkg = javaPackageOf(data)
@@ -2621,6 +2620,7 @@ func shortHash(s string) string {
 // Java edit does not pay it. No-op when workers are off, no JDK is found, or
 // the repo has no Java files.
 func WarmJavaWorker(ctx context.Context, root string, files []string) {
+	root = rootKey(root) // as the index run names it
 	if !javaWorkerEnabled() {
 		return
 	}
@@ -2717,7 +2717,7 @@ func javaLinkedSourceRoots(root string, linked []string) []string {
 			if !strings.HasSuffix(p, ".java") {
 				return nil
 			}
-			data, err := os.ReadFile(p)
+			data, err := regular.Read(p)
 			if err != nil {
 				return nil
 			}
@@ -2918,7 +2918,7 @@ func mavenSourceRoots(root, dir string) (mainRoots, testRoots []string) {
 		if d == "." {
 			d = ""
 		}
-		if b, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(d), "pom.xml")); err == nil {
+		if b, err := regular.Read(filepath.Join(root, filepath.FromSlash(d), "pom.xml")); err == nil {
 			text := string(b)
 			if m := pomSourceDirectory.FindStringSubmatch(text); m != nil && main == "" {
 				main = m[1]

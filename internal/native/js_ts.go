@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/provasign/grove/internal/core"
+	"github.com/provasign/grove/internal/grovedir"
+	"github.com/provasign/grove/internal/regular"
 )
 
 type jsTSAnalyzer struct{}
@@ -90,9 +92,20 @@ func untrustedMode(root string) bool {
 // trusted repository and an untrusted linked one (SEC-01).
 var untrustedRoots sync.Map
 
+// rootKey is the one spelling of a root that what is recorded for it goes
+// under. An engine is opened with the path it was given, a relative one or
+// one through a link, and the analyzers ask with the resolved path: the two
+// differed, and an untrusted repository was analyzed as a trusted one.
+func rootKey(root string) string {
+	if abs, err := filepath.Abs(root); err == nil {
+		root = abs
+	}
+	return cleanResolved(root)
+}
+
 // SetUntrusted marks root as untrusted (or clears it) for every analyzer.
 func SetUntrusted(root string, untrusted bool) {
-	key := filepath.Clean(root)
+	key := rootKey(root)
 	if untrusted {
 		untrustedRoots.Store(key, true)
 	} else {
@@ -104,7 +117,7 @@ func untrustedRoot(root string) bool {
 	if root == "" {
 		return false
 	}
-	_, ok := untrustedRoots.Load(filepath.Clean(root))
+	_, ok := untrustedRoots.Load(rootKey(root))
 	return ok
 }
 
@@ -142,7 +155,7 @@ func tsNativeCompilerReason(v string) string {
 func typescriptVersion(entry string) string {
 	dir := filepath.Dir(strings.TrimSpace(entry))
 	for i := 0; i < 6 && dir != filepath.Dir(dir); i++ {
-		data, err := os.ReadFile(filepath.Join(dir, "package.json"))
+		data, err := regular.Read(filepath.Join(dir, "package.json"))
 		if err == nil {
 			var pkg struct {
 				Name    string `json:"name"`
@@ -179,8 +192,8 @@ func tsBootstrapFailure(root string, err error, output string, heapMB int64) str
 		return "typescript language service bootstrap failed: " + err.Error()
 	}
 	if msg, ok := tsOutOfMemory(output, heapMB, project, files); ok {
-		logPath := filepath.Join(root, ".grove", "ts-bootstrap.log")
-		if werr := os.WriteFile(logPath, []byte(output+"\n"), 0o600); werr == nil {
+		logPath := grovedir.Path(root, "ts-bootstrap.log")
+		if werr := grovedir.Write(root, "ts-bootstrap.log", []byte(output+"\n"), 0o600); werr == nil {
 			msg += " (full output: " + logPath + ")"
 		}
 		return msg
@@ -197,8 +210,8 @@ func tsBootstrapFailure(root string, err error, output string, heapMB int64) str
 		first = strings.TrimSpace(strings.SplitN(output, "\n", 2)[0])
 	}
 	msg := "typescript language service bootstrap failed: " + err.Error() + ": " + clip(first, 300)
-	logPath := filepath.Join(root, ".grove", "ts-bootstrap.log")
-	if werr := os.WriteFile(logPath, []byte(output+"\n"), 0o600); werr == nil {
+	logPath := grovedir.Path(root, "ts-bootstrap.log")
+	if werr := grovedir.Write(root, "ts-bootstrap.log", []byte(output+"\n"), 0o600); werr == nil {
 		msg += " (full output: " + logPath + ")"
 	}
 	return msg
@@ -239,7 +252,7 @@ func plainJavaScriptProject(root string) bool {
 		case "tsconfig.json", "jsconfig.json":
 			plain = false
 		case "package.json":
-			if data, err := os.ReadFile(path); err == nil && bytes.Contains(data, []byte(`"typescript"`)) {
+			if data, err := regular.Read(path); err == nil && bytes.Contains(data, []byte(`"typescript"`)) {
 				plain = false
 			}
 		}
@@ -1778,6 +1791,7 @@ if (process.env.GROVE_TS_WORKER === '1') {
 // the first edit after startup re-walked every importer: typeorm 5.5s vs
 // 2.2s). It is a no-op when workers are off or the repo has no TS/JS files.
 func WarmTSWorker(ctx context.Context, root string, files []string) {
+	root = rootKey(root) // as the index run names it
 	if !tsWorkerEnabled() {
 		return
 	}

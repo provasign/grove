@@ -2,7 +2,6 @@ package parser
 
 import (
 	"bytes"
-	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -49,48 +48,35 @@ func JSExportSpecifiers(root, name string) ([]core.JSExportSpecifier, int) {
 	if name == "" {
 		return nil, 0
 	}
-	byName, skipped := scanJSExports(root, []byte(name), name)
+	byName, skipped := scanJSExports(root, nil, []byte(name), name)
 	return byName[name], skipped
 }
 
 // JSExportIndex scans every TS/JS file under root once and returns all
 // export specifiers keyed by local name — the engine builds it lazily per
 // installed graph so repeated change-impact queries do not re-walk the tree.
-func JSExportIndex(root string) (map[string][]core.JSExportSpecifier, int) {
-	return scanJSExports(root, nil, "")
+func JSExportIndex(root string, tree TreeFilterFunc) (map[string][]core.JSExportSpecifier, int) {
+	return scanJSExports(root, tree, nil, "")
 }
 
-func scanJSExports(root string, prefilter []byte, name string) (map[string][]core.JSExportSpecifier, int) {
+func scanJSExports(root string, tree TreeFilterFunc, prefilter []byte, name string) (map[string][]core.JSExportSpecifier, int) {
 	out := map[string][]core.JSExportSpecifier{}
 	skipped := 0
-	skipDirs := NewDirSkipper(root)
-	_ = filepath.Walk(root, func(p string, info os.FileInfo, err error) error {
-		if err != nil {
-			skipped++
-			return nil
-		}
-		if info.IsDir() {
-			if p != root && skipDirs.Skip(relOf(root, p), info.Name()) {
-				return filepath.SkipDir
-			}
-			return nil
-		}
+	_ = walkSource(root, tree, func() { skipped++ }, func(p, rel string) {
 		if !jsSourceExt(p) {
-			return nil
+			return
 		}
-		src, rerr := os.ReadFile(p)
+		src, rerr := readScanned(p)
 		if rerr != nil {
 			skipped++
-			return nil
+			return
 		}
 		if prefilter != nil && !bytes.Contains(src, prefilter) || !bytes.Contains(src, []byte("export")) {
-			return nil
+			return
 		}
-		rel := filepath.ToSlash(relPath(root, p))
 		for _, spec := range jsExportSpecifiersIn(rel, src, name) {
 			out[spec.Local] = append(out[spec.Local], spec)
 		}
-		return nil
 	})
 	for k := range out {
 		specs := out[k]

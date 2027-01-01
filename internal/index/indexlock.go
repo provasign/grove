@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"time"
+
+	"github.com/provasign/grove/internal/grovedir"
 )
 
 const indexLockRetry = 25 * time.Millisecond
@@ -22,6 +24,9 @@ func acquireIndexLock(ctx context.Context, root string) (func() error, error) {
 	}
 	if !info.IsDir() {
 		return nil, fmt.Errorf("index root is not a directory: %s", root)
+	}
+	if err := grovedir.Check(root); err != nil {
+		return nil, err
 	}
 	lockDir := filepath.Join(root, ".grove")
 	if err := os.MkdirAll(lockDir, 0o700); err != nil {

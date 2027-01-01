@@ -99,8 +99,9 @@ func StopTSWorkers(root string) {
 func stopResidentWorkers(root, prefix string) {
 	residentWorkers.Lock()
 	defer residentWorkers.Unlock()
+	at := rootKey(root)
 	for key, w := range residentWorkers.m {
-		if (root == "" || w.root == root) && strings.HasPrefix(key, prefix) {
+		if (root == "" || rootKey(w.root) == at) && strings.HasPrefix(key, prefix) {
 			w.mu.Lock()
 			w.stopLocked()
 			w.mu.Unlock()

@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/provasign/grove/internal/native"
+
+	"github.com/provasign/grove/internal/grovedir"
 )
 
 // JavaArtifact is one classpath entry the Java pass gave javac, with what
@@ -75,7 +77,7 @@ type JavaOrigin struct {
 // search order, with each entry's coordinates. ok is false when no Java pass
 // has recorded one (no Java, an older index).
 func JavaClasspath(root string) (entries []JavaArtifact, used native.JavaClasspathUsed, ok bool) {
-	b, err := os.ReadFile(filepath.Join(root, ".grove", native.JavaClasspathUsedFile))
+	b, err := grovedir.Read(root, native.JavaClasspathUsedFile)
 	if err != nil || json.Unmarshal(b, &used) != nil {
 		return nil, used, false
 	}

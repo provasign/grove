@@ -3,6 +3,7 @@ package native
 import (
 	"context"
 	"fmt"
+	"github.com/provasign/grove/internal/regular"
 	"os"
 	"path"
 	"path/filepath"
@@ -37,7 +38,7 @@ var buildOptionsByRoot sync.Map
 
 // SetBuildOptions records the options for the builds of root.
 func SetBuildOptions(root string, o BuildOptions) {
-	buildOptionsByRoot.Store(filepath.Clean(root), o)
+	buildOptionsByRoot.Store(rootKey(root), o)
 }
 
 type buildOptionsKey struct{}
@@ -47,7 +48,7 @@ type buildOptionsKey struct{}
 // what the caller set.
 func withBuildOptions(ctx context.Context, root string) context.Context {
 	var o BuildOptions
-	if v, ok := buildOptionsByRoot.Load(filepath.Clean(root)); ok {
+	if v, ok := buildOptionsByRoot.Load(rootKey(root)); ok {
 		o = v.(BuildOptions)
 	}
 	o.UserMavenArgs = append(slices.Clone(o.UserMavenArgs), SplitArgs(os.Getenv("GROVE_MAVEN_ARGS"))...)
@@ -220,7 +221,7 @@ func (r buildRun) settingsEnv() (passed, withheld []string) {
 	home, _ := os.UserHomeDir()
 	files := []string{filepath.Join(home, ".m2", "settings.xml")}
 	args := r.mavenArgs()
-	if b, err := os.ReadFile(filepath.Join(r.root, ".mvn", "maven.config")); err == nil && r.root != "" {
+	if b, err := regular.Read(filepath.Join(r.root, ".mvn", "maven.config")); err == nil && r.root != "" {
 		args = append(SplitArgs(string(b)), args...)
 	}
 	for i, a := range args {
@@ -242,7 +243,7 @@ func (r buildRun) settingsEnv() (passed, withheld []string) {
 		files = append(files, file)
 	}
 	for _, f := range files {
-		b, err := os.ReadFile(f)
+		b, err := regular.Read(f)
 		if err != nil {
 			continue
 		}
@@ -295,11 +296,11 @@ func (r buildRun) withheldNote() string {
 // every Maven run: its configured arguments and .mvn.
 func projectBuildConfig(root string) string {
 	var b strings.Builder
-	if v, ok := buildOptionsByRoot.Load(filepath.Clean(root)); ok {
+	if v, ok := buildOptionsByRoot.Load(rootKey(root)); ok {
 		b.WriteString(strings.Join(v.(BuildOptions).MavenArgs, "\x00"))
 	}
 	for _, f := range []string{"maven.config", "jvm.config", "extensions.xml", "settings.xml"} {
-		if c, err := os.ReadFile(filepath.Join(root, ".mvn", f)); err == nil {
+		if c, err := regular.Read(filepath.Join(root, ".mvn", f)); err == nil {
 			b.WriteString("\x01" + f + "\x00" + string(c))
 		}
 	}

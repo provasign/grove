@@ -11,6 +11,8 @@ import (
 
 	"golang.org/x/mod/modfile"
 	"golang.org/x/mod/semver"
+
+	"github.com/provasign/grove/internal/grovedir"
 )
 
 // How a dependency's version is known.
@@ -81,15 +83,14 @@ func WriteGoWorkspaceUsed(root, goWork string) {
 	if err != nil {
 		return
 	}
-	_ = os.MkdirAll(filepath.Join(root, ".grove"), 0o755)
-	_ = os.WriteFile(filepath.Join(root, ".grove", GoWorkspaceUsedFile), b, 0o644)
+	_ = grovedir.Write(root, GoWorkspaceUsedFile, b, 0o644)
 }
 
 // goWorkFor is the go.work that decides the root module's versions: the one
 // the Go pass recorded, else the nearest go.work strictly above root that
 // uses it (a go.work inside the repository is part of it and not followed).
 func goWorkFor(root string) (string, bool) {
-	if b, err := readFile(filepath.Join(root, ".grove", GoWorkspaceUsedFile)); err == nil {
+	if b, err := grovedir.Read(root, GoWorkspaceUsedFile); err == nil {
 		var rec GoWorkspaceUsed
 		if json.Unmarshal(b, &rec) == nil {
 			return rec.GoWork, rec.GoWork != ""

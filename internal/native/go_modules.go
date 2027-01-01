@@ -10,6 +10,7 @@ import (
 	"golang.org/x/mod/modfile"
 
 	"github.com/provasign/grove/internal/core"
+	"github.com/provasign/grove/internal/regular"
 )
 
 // goModuleDirs places the repository's Go packages by the go.mod files in
@@ -30,7 +31,7 @@ func newGoModuleDirs(root string, files []string) *goModuleDirs {
 	module := func(dir string) string {
 		p, ok := modulePath[dir]
 		if !ok {
-			if data, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(dir), "go.mod")); err == nil {
+			if data, err := regular.Read(filepath.Join(root, filepath.FromSlash(dir), "go.mod")); err == nil {
 				p = modfile.ModulePath(data)
 				m.mods[dir] = data
 			}

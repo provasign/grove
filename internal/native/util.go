@@ -9,6 +9,8 @@ import (
 	"strings"
 
 	"github.com/provasign/grove/internal/core"
+	"github.com/provasign/grove/internal/gitcmd"
+	"github.com/provasign/grove/internal/regular"
 )
 
 func bytesReader(b []byte) *bytes.Reader {
@@ -65,6 +67,9 @@ func scrubbedEnv(extra ...string) []string {
 			out = append(out, kv)
 		}
 	}
+	// A tool that runs inside a repository may start git there (the go
+	// command does).
+	out = append(out, gitcmd.FSMonitorOff...)
 	return append(out, extra...)
 }
 
@@ -76,7 +81,7 @@ func appendEnv(values ...string) []string {
 }
 
 func osReadFile(path string) ([]byte, error) {
-	return os.ReadFile(path)
+	return regular.Read(path)
 }
 
 func countNativeEdges(edges []core.Edge, edgeType core.EdgeType) int {

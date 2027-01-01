@@ -2,9 +2,10 @@ package manifest
 
 import (
 	"encoding/json"
-	"os"
 	"path/filepath"
 	"time"
+
+	"github.com/provasign/grove/internal/grovedir"
 )
 
 // ResolvedAtIndexFile records, under .grove, the versions the build files
@@ -24,8 +25,7 @@ func WriteResolvedAtIndex(root string) {
 	if err != nil {
 		return
 	}
-	_ = os.MkdirAll(filepath.Join(root, ".grove"), 0o755)
-	_ = os.WriteFile(filepath.Join(root, ".grove", ResolvedAtIndexFile), b, 0o644)
+	_ = grovedir.Write(root, ResolvedAtIndexFile, b, 0o644)
 }
 
 // ResolvedAsIndexed gives the versions the index was built against, so
@@ -36,7 +36,7 @@ func WriteResolvedAtIndex(root string) {
 // versions were recorded) it is ScanResolved(root).
 func ResolvedAsIndexed(root string) []Resolved {
 	current := ScanResolved(root)
-	b, err := readFile(filepath.Join(root, ".grove", ResolvedAtIndexFile))
+	b, err := grovedir.Read(root, ResolvedAtIndexFile)
 	var snap resolvedSnapshot
 	if err != nil || json.Unmarshal(b, &snap) != nil {
 		return current

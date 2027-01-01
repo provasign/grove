@@ -9,9 +9,11 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	goversion "go/version"
 
+	"github.com/provasign/grove/internal/regular"
 	"golang.org/x/mod/modfile"
 )
 
@@ -31,7 +33,10 @@ var goLocalEnv struct {
 
 func loadGoLocalEnv() {
 	goLocalEnv.once.Do(func() {
-		cmd := exec.Command("go", "env", "GOVERSION", "GOMODCACHE")
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		cmd := oneShot(ctx, "go", "env", "GOVERSION", "GOMODCACHE")
+		cmd.Dir = privateWorkDir("")
 		cmd.Env = scrubbedEnv("GOTOOLCHAIN=local", "GOWORK=off")
 		out, err := cmd.Output()
 		if err != nil {
@@ -61,7 +66,7 @@ func goRequiredVersion(root string) string {
 			need = v
 		}
 	}
-	if data, err := os.ReadFile(filepath.Join(root, "go.mod")); err == nil {
+	if data, err := regular.Read(filepath.Join(root, "go.mod")); err == nil {
 		// Parse, not ParseLax: ParseLax drops the toolchain line.
 		f, err := modfile.Parse("go.mod", data, nil)
 		if err != nil {
@@ -77,7 +82,7 @@ func goRequiredVersion(root string) string {
 		}
 	}
 	if ws, ok := goWorkspaceFor(root); ok {
-		if data, err := os.ReadFile(ws.file); err == nil {
+		if data, err := regular.Read(ws.file); err == nil {
 			if w, err := modfile.ParseWork(ws.file, data, nil); err == nil {
 				if w.Go != nil {
 					bump(w.Go.Version)
@@ -151,6 +156,13 @@ func goCommand(ctx context.Context, root string, args ...string) *exec.Cmd {
 			}
 		}
 		env = append(withoutEnv(env, "GOROOT"), "GOROOT="+tc.goroot)
+	}
+	if untrustedMode(root) && len(args) > 1 && args[0] == "list" && args[1] != "-m" {
+		// For a main package the go command asks git for the state of the
+		// checkout (git status), and that runs what the repository's
+		// .git/config names: core.fsmonitor, and the filters of changed
+		// files.
+		args = append([]string{"list", "-buildvcs=false"}, args[1:]...)
 	}
 	cmd := oneShot(ctx, name, args...)
 	cmd.Dir = root

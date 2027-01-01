@@ -9,6 +9,8 @@ import (
 
 	"golang.org/x/mod/modfile"
 	"golang.org/x/mod/semver"
+
+	"github.com/provasign/grove/internal/grovedir"
 )
 
 // GoModulesFile records, under .grove, the module build list the Go pass
@@ -38,22 +40,22 @@ type GoModuleUsed struct {
 
 // WriteGoModules records rec under root; an empty record removes the file.
 func WriteGoModules(root string, rec GoModules) {
-	file := filepath.Join(root, ".grove", GoModulesFile)
 	if len(rec.Modules) == 0 && rec.Problem == "" {
-		_ = os.Remove(file)
+		if grovedir.Check(root) == nil {
+			_ = os.Remove(grovedir.Path(root, GoModulesFile))
+		}
 		return
 	}
 	sort.Slice(rec.Modules, func(i, j int) bool { return rec.Modules[i].Path < rec.Modules[j].Path })
 	rec.At = time.Now().UTC().Format(time.RFC3339)
 	if b, err := json.Marshal(rec); err == nil {
-		_ = os.MkdirAll(filepath.Join(root, ".grove"), 0o755)
-		_ = os.WriteFile(file, b, 0o644)
+		_ = grovedir.Write(root, GoModulesFile, b, 0o644)
 	}
 }
 
 func readGoModules(root string) (GoModules, bool) {
 	var rec GoModules
-	b, err := readFile(filepath.Join(root, ".grove", GoModulesFile))
+	b, err := grovedir.Read(root, GoModulesFile)
 	if err != nil || json.Unmarshal(b, &rec) != nil {
 		return rec, false
 	}

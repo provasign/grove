@@ -13,7 +13,6 @@ import (
 	"go/types"
 	"io"
 	"os"
-	"os/exec"
 	"path"
 	"path/filepath"
 	"regexp"
@@ -24,7 +23,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"github.com/provasign/grove/internal/core"
+	"github.com/provasign/grove/internal/grovedir"
 	"github.com/provasign/grove/internal/manifest"
+	"github.com/provasign/grove/internal/regular"
 	"runtime"
 	"sort"
 	"sync"
@@ -97,7 +98,15 @@ func ensureGOROOT() {
 		if _, err := os.Stat(runtime.GOROOT()); err == nil {
 			return // baked path is valid on this machine
 		}
-		out, err := exec.Command("go", "env", "GOROOT").Output()
+		// In a directory of the user's own, with the toolchain that is
+		// installed: in the repository, the toolchain line of its go.mod
+		// had the go command download another and run it.
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		cmd := oneShot(ctx, "go", "env", "GOROOT")
+		cmd.Dir = privateWorkDir("")
+		cmd.Env = scrubbedEnv("GOTOOLCHAIN=local", "GOWORK=off", "GOFLAGS=")
+		out, err := cmd.Output()
 		if err != nil {
 			return
 		}
@@ -372,8 +381,7 @@ func goListPackages(ctx context.Context, req Request, modules *goModuleDirs) (pk
 	// blocks — never on function bodies. Cache it keyed by exactly those
 	// inputs, so content-only edits skip the ~3s subprocess entirely.
 	topoKey = goListTopologyKey(req.Root, req.Files, req.Symbols, modules)
-	cachePath := filepath.Join(req.Root, ".grove", "golist-cache.json")
-	out, cacheHit := loadGoListCache(cachePath, topoKey)
+	out, cacheHit := loadGoListCache(req.Root, goListCache, topoKey)
 	if !cacheHit {
 		args := []string{"list", goModFlag(req.Root), "-json", "./..."}
 		_, inWorkspace := goWorkspaceFor(req.Root)
@@ -441,7 +449,7 @@ func goListPackages(ctx context.Context, req Request, modules *goModuleDirs) (pk
 			}
 			return nil, "", false, diagnostic
 		}
-		saveGoListCache(cachePath, topoKey, out)
+		saveGoListCache(req.Root, goListCache, topoKey, out)
 	}
 	// Which go.work the listing used decides which module versions the
 	// analysis saw; dependency answers read it back.
@@ -605,7 +613,9 @@ func goAnalyzerEnv(root string) []string {
 		// Cut network module fetches so a hostile go.mod cannot drive egress to
 		// attacker-named modules. In trusted mode the operator's GOPROXY (from
 		// the allowlist) is honored so dependency resolution works normally.
-		env = append(env, "GOPROXY=off", "GONOSUMCHECK=1")
+		// No cgo: compiling its packages runs the C compiler and pkg-config
+		// on what the repository says.
+		env = append(env, "GOPROXY=off", "CGO_ENABLED=0")
 	}
 	return env
 }
@@ -615,6 +625,9 @@ func goAnalyzerEnv(root string) []string {
 // cache is written with read-only directory permissions, so directories are
 // made writable before removal.
 func CleanupLegacyCaches(root string) {
+	if grovedir.Check(root) != nil {
+		return
+	}
 	for _, dir := range []string{
 		filepath.Join(root, ".grove", "home"),
 		filepath.Join(root, ".grove", "go-build"),
@@ -990,7 +1003,7 @@ func goSemanticPackageEdges(root, pkgPath, dir string, files []string, symbolIdx
 			if te, ok := err.(types.Error); ok {
 				// A continuation ("\tother declaration of X") belongs to
 				// the error before it, which is reported or dropped on its own.
-				if strings.HasPrefix(te.Msg, "\t") || offHost[fset.Position(te.Pos).Filename] {
+				if strings.HasPrefix(te.Msg, "\t") || offHost[fset.PositionFor(te.Pos, false).Filename] {
 					return
 				}
 			}
@@ -1754,7 +1767,9 @@ func goLineReader(fset *token.FileSet) func(token.Pos) (int, int) {
 		if !pos.IsValid() {
 			return 0, 0
 		}
-		at := fset.Position(pos)
+		// Not fset.Position: a //line comment in the source names the file and
+		// line that gives, any file, and it was opened and read.
+		at := fset.PositionFor(pos, false)
 		src, ok := files[at.Filename]
 		if !ok {
 			if data, err := osReadFile(at.Filename); err == nil {
@@ -2289,10 +2304,13 @@ func goListTopologyKey(root string, files []string, symbols []core.SymbolRecord,
 	for _, env := range []string{"GOOS", "GOARCH", "GOFLAGS", "CGO_ENABLED"} {
 		h.Write([]byte(env + "=" + os.Getenv(env) + ";"))
 	}
+	if untrustedMode(root) {
+		h.Write([]byte("untrusted;")) // listed without cgo, see goAnalyzerEnv
+	}
 	h.Write([]byte(runtime.Version()))
 	h.Write([]byte(modules.fingerprint()))
 	for _, mod := range []string{"go.mod", "go.sum", "go.work", "go.work.sum"} {
-		if b, err := os.ReadFile(filepath.Join(root, mod)); err == nil {
+		if b, err := regular.Read(filepath.Join(root, mod)); err == nil {
 			h.Write([]byte(mod))
 			h.Write(b)
 		}
@@ -2352,13 +2370,19 @@ func buildConstraintLines(path string) []byte {
 	return out
 }
 
+// The listings of the Go packages kept between runs (see grovedir).
+const (
+	goListCache   = "golist-cache.json"
+	goExportCache = "goexport-cache.json"
+)
+
 type goListCacheFile struct {
 	Key    string `json:"key"`
 	Output []byte `json:"output"`
 }
 
-func loadGoListCache(path, key string) ([]byte, bool) {
-	b, err := os.ReadFile(path)
+func loadGoListCache(root, name, key string) ([]byte, bool) {
+	b, err := grovedir.Read(root, name)
 	if err != nil {
 		return nil, false
 	}
@@ -2369,31 +2393,9 @@ func loadGoListCache(path, key string) ([]byte, bool) {
 	return c.Output, true
 }
 
-func saveGoListCache(path, key string, output []byte) {
-	b, err := json.Marshal(goListCacheFile{Key: key, Output: output})
-	if err != nil {
-		return
-	}
-	_ = os.MkdirAll(filepath.Dir(path), 0o755)
-	// temp+rename keeps READERS safe from torn JSON; a unique temp name keeps
-	// concurrent WRITERS from truncating each other's file mid-rename (the
-	// fixed path+".tmp" name was a writer/writer race).
-	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp*")
-	if err != nil {
-		return
-	}
-	name := tmp.Name()
-	if _, werr := tmp.Write(b); werr != nil {
-		_ = tmp.Close()
-		_ = os.Remove(name)
-		return
-	}
-	if cerr := tmp.Close(); cerr != nil {
-		_ = os.Remove(name)
-		return
-	}
-	if os.Rename(name, path) != nil {
-		_ = os.Remove(name)
+func saveGoListCache(root, name, key string, output []byte) {
+	if b, err := json.Marshal(goListCacheFile{Key: key, Output: output}); err == nil {
+		_ = grovedir.Write(root, name, b, 0o644)
 	}
 }
 
@@ -2405,16 +2407,15 @@ func saveGoListCache(path, key string, output []byte) {
 // dependency missing from the module cache, a project package mid-edit);
 // those simply have no export data and are reported by the type checker.
 func goExportData(ctx context.Context, root, topoKey string) (goDeps, string) {
-	cachePath := filepath.Join(root, ".grove", "goexport-cache.json")
 	for attempt := 0; attempt < 2; attempt++ {
 		out, hit := []byte(nil), false
 		if attempt == 0 {
-			out, hit = loadGoListCache(cachePath, topoKey)
+			out, hit = loadGoListCache(root, goExportCache, topoKey)
 		}
 		if !hit {
 			var err error
 			var timedOut bool
-			out, timedOut, err = goListExportBounded(ctx, root, topoKey, cachePath)
+			out, timedOut, err = goListExportBounded(ctx, root, topoKey)
 			if timedOut {
 				// A cold build cache: compiling the whole build graph can
 				// take many minutes. Type the dependencies from source this
@@ -2453,7 +2454,7 @@ func goExportData(ctx context.Context, root, topoKey string) (goDeps, string) {
 			continue
 		}
 		if !hit {
-			saveGoListCache(cachePath, topoKey, out)
+			saveGoListCache(root, goExportCache, topoKey, out)
 		}
 		return goDeps{exports: exports, root: root}, ""
 	}
@@ -2488,7 +2489,7 @@ func goExportWait(ctx context.Context) time.Duration {
 // goListExportBounded runs `go list -export`, waiting at most
 // goExportWait. Past it, the command keeps running in the background and
 // saves its listing to the cache when it finishes (until ctx ends).
-func goListExportBounded(ctx context.Context, root, topoKey, cachePath string) ([]byte, bool, error) {
+func goListExportBounded(ctx context.Context, root, topoKey string) ([]byte, bool, error) {
 	cmd := goCommand(ctx, root, "list", "-e", "-deps", "-export", "-json=ImportPath,Export", "./...")
 	var stdout bytes.Buffer
 	var stderr strings.Builder
@@ -2511,7 +2512,7 @@ func goListExportBounded(ctx context.Context, root, topoKey, cachePath string) (
 	case <-time.After(goExportWait(ctx)):
 		go func() {
 			if err := <-done; err == nil {
-				saveGoListCache(cachePath, topoKey, stdout.Bytes())
+				saveGoListCache(root, goExportCache, topoKey, stdout.Bytes())
 			}
 		}()
 		return nil, true, nil
@@ -2823,7 +2824,7 @@ func goFileImportEdges(root string, files []string, pkgs []goListPackage, pkgByI
 			if err != nil {
 				continue
 			}
-			pos := fset.Position(spec.Path.Pos())
+			pos := fset.PositionFor(spec.Path.Pos(), false)
 			lines := strconv.Itoa(pos.Line) + ":" + strconv.Itoa(pos.Column)
 			for _, to := range libraryFiles(packageDir(from), imp) {
 				if to == from {

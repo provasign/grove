@@ -2,7 +2,6 @@ package parser
 
 import (
 	"bytes"
-	"os"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -55,26 +54,14 @@ func (e *Engine) MemberOccurrences(root, name string, languages []string) ([]cor
 	type task struct{ abs, rel string }
 	var tasks []task
 	var skipped atomic.Int64
-	skipDirs := NewDirSkipper(root)
-	err := filepath.Walk(root, func(p string, info os.FileInfo, err error) error {
-		if err != nil {
-			skipped.Add(1)
-			return nil
-		}
-		if info.IsDir() {
-			if p != root && skipDirs.Skip(relOf(root, p), info.Name()) {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if lang := astkit.DetectLanguage(p, ""); lang != astkit.LangUnknown {
+	err := walkSource(root, e.Tree, func() { skipped.Add(1) }, func(abs, rel string) {
+		if lang := astkit.DetectLanguage(abs, ""); lang != astkit.LangUnknown {
 			// .h may be C or C++; content decides later, so admit any
 			// C-family header when any C-family language is wanted.
-			if want[lang] || (strings.EqualFold(filepath.Ext(p), ".h") && (want[astkit.LangC] || want[astkit.LangCPP] || want[astkit.LangObjC])) {
-				tasks = append(tasks, task{abs: p, rel: filepath.ToSlash(relPath(root, p))})
+			if want[lang] || (strings.EqualFold(filepath.Ext(abs), ".h") && (want[astkit.LangC] || want[astkit.LangCPP] || want[astkit.LangObjC])) {
+				tasks = append(tasks, task{abs: abs, rel: rel})
 			}
 		}
-		return nil
 	})
 	results := make([][]core.MemberOccurrence, len(tasks))
 	if len(tasks) > 0 {
@@ -91,10 +78,10 @@ func (e *Engine) MemberOccurrences(root, name string, languages []string) ([]cor
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				eng := astkit.NewEngine()
+				eng, _ := bridge()
 				for i := range ch {
 					t := tasks[i]
-					src, rerr := os.ReadFile(t.abs)
+					src, rerr := readScanned(t.abs)
 					if rerr != nil {
 						skipped.Add(1)
 						continue
@@ -161,11 +148,7 @@ func memberOccurrencesIn(root *sitter.Node, src []byte, lang, leaf, file string)
 		}
 	}
 	var out []core.MemberOccurrence
-	var walk func(n *sitter.Node)
-	walk = func(n *sitter.Node) {
-		if n == nil {
-			return
-		}
+	eachNode(root, func(n *sitter.Node) {
 		hit := memberHitTypes[n.Type()] || (lang == "go" && n.Type() == "type_identifier")
 		if hit && memberNameMatches(n.Content(src), leaf) {
 			if occ, ok := classifyMemberHit(n, src, lang); ok {
@@ -178,11 +161,7 @@ func memberOccurrencesIn(root *sitter.Node, src []byte, lang, leaf, file string)
 				out = append(out, occ)
 			}
 		}
-		for i := 0; i < int(n.ChildCount()); i++ {
-			walk(n.Child(i))
-		}
-	}
-	walk(root)
+	})
 	return out
 }
 

@@ -4,8 +4,8 @@ import (
 	"bytes"
 	"encoding/xml"
 	"fmt"
+	"github.com/provasign/grove/internal/regular"
 	"io"
-	"os"
 	"strings"
 	"unicode/utf16"
 )
@@ -14,7 +14,7 @@ import (
 // Windows tools write a byte order mark, which no parser here takes, and
 // `pip freeze > requirements.txt` in PowerShell writes UTF-16.
 func readFile(name string) ([]byte, error) {
-	data, err := os.ReadFile(name)
+	data, err := regular.Read(name)
 	return asUTF8(data), err
 }
 

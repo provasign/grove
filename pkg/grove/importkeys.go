@@ -1,7 +1,7 @@
 package grove
 
 import (
-	"os"
+	"github.com/provasign/grove/internal/regular"
 	"path"
 	"path/filepath"
 	"regexp"
@@ -21,7 +21,7 @@ var (
 )
 
 func readDecl(root, filePath string, re *regexp.Regexp) (string, bool) {
-	data, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(filePath)))
+	data, err := regular.Read(filepath.Join(root, filepath.FromSlash(filePath)))
 	if err != nil {
 		return "", false
 	}
@@ -84,7 +84,7 @@ func RustKeys(root, filePath, qualifiedName string) []string {
 	}
 	file := filepath.ToSlash(filePath)
 	for d := path.Dir(file); ; d = path.Dir(d) {
-		data, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(d), "Cargo.toml"))
+		data, err := regular.Read(filepath.Join(root, filepath.FromSlash(d), "Cargo.toml"))
 		if err == nil {
 			name := ""
 			if m := cargoLibName.FindSubmatch(data); m != nil {

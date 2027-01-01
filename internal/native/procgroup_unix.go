@@ -3,7 +3,7 @@
 package native
 
 import (
-	"os"
+	"github.com/provasign/grove/internal/regular"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -43,7 +43,7 @@ func processTable() string {
 	if stats, _ := filepath.Glob("/proc/[0-9]*/stat"); len(stats) > 0 {
 		var b strings.Builder
 		for _, f := range stats {
-			data, err := os.ReadFile(f)
+			data, err := regular.Read(f)
 			if err != nil {
 				continue
 			}

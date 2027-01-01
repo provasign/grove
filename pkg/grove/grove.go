@@ -208,6 +208,11 @@ func Open(ctx context.Context, cfg Config) (*Engine, error) {
 	}
 	native.SetUntrusted(cfg.RepoRoot, cfg.Untrusted)
 	native.SetBuildOptions(cfg.RepoRoot, native.BuildOptions{MavenArgs: cfg.MavenArgs, UserMavenArgs: cfg.UserMavenArgs, PassEnv: cfg.BuildEnv})
+	if cfg.Untrusted {
+		if err := index.DropShipped(ctx, cfg.RepoRoot); err != nil {
+			return nil, err
+		}
+	}
 	// store.Open runs schema migrations itself; no second Migrate needed.
 	st, err := store.Open(cfg.RepoRoot)
 	if err != nil {
@@ -794,12 +799,17 @@ func (r ChangeImpactResult) Sites() []Symbol {
 	return out
 }
 
+// scanEngine reads the files the index reads, by the same rules.
+func scanEngine() *parser.Engine { return &parser.Engine{Tree: indexFilter} }
+
+func indexFilter(root string) parser.TreeFilter { return index.NewDirFilter(root) }
+
 // memberScanner is the source pass data-member change impact runs over the
 // engine root (see graph/memberimpact.go).
 func (e *Engine) memberScanner() graph.MemberScanner {
 	root := e.root
 	return func(name string, languages []string) ([]core.MemberOccurrence, int) {
-		occs, skipped, err := parser.NewEngine().MemberOccurrences(root, name, languages)
+		occs, skipped, err := scanEngine().MemberOccurrences(root, name, languages)
 		if err != nil {
 			skipped++
 		}
@@ -820,7 +830,7 @@ func (e *Engine) jsExportScanner() graph.JSExportScanner {
 	var byName map[string][]core.JSExportSpecifier
 	var skipped int
 	return func(name string) ([]core.JSExportSpecifier, int) {
-		once.Do(func() { byName, skipped = parser.JSExportIndex(root) })
+		once.Do(func() { byName, skipped = parser.JSExportIndex(root, indexFilter) })
 		return byName[name], skipped
 	}
 }
@@ -1075,7 +1085,7 @@ func (e *Engine) Neighbors(ctx context.Context, query, direction string, kinds .
 // dynamic usage is invisible, so "no references" is best-effort, not proof of
 // dead code.
 func (e *Engine) References(ctx context.Context, name string) (ReferenceResult, error) {
-	return parser.NewEngine().References(e.Root(), name)
+	return scanEngine().References(e.Root(), name)
 }
 
 // ICR computes the Isolated Change Region for a given intent.

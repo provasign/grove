@@ -16,6 +16,7 @@ import (
 	"github.com/provasign/grove/internal/config"
 	"github.com/provasign/grove/internal/core"
 	"github.com/provasign/grove/internal/graph"
+	"github.com/provasign/grove/internal/grovedir"
 	"github.com/provasign/grove/internal/index"
 	"github.com/provasign/grove/internal/mcp"
 	"github.com/provasign/grove/internal/native"
@@ -120,7 +121,7 @@ func initWorkspace(args []string) int {
 	configPath := filepath.Join(root, ".grove", "config.yaml")
 	if _, err := os.Stat(configPath); os.IsNotExist(err) {
 		content := []byte("version: 1\nstore: .grove/grove.db\n")
-		if err := os.WriteFile(configPath, content, 0o644); err != nil {
+		if err := grovedir.Write(root, "config.yaml", content, 0o644); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			return 1
 		}

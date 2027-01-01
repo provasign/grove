@@ -2,7 +2,6 @@ package parser
 
 import (
 	"bytes"
-	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -74,22 +73,10 @@ func (e *Engine) References(root, name string) (ReferenceResult, error) {
 	}
 	var tasks []task
 	var skipped atomic.Int64
-	skipDirs := NewDirSkipper(root)
-	err := filepath.Walk(root, func(p string, info os.FileInfo, err error) error {
-		if err != nil {
-			skipped.Add(1) // unreadable dir/file: count it, never silently absent
-			return nil
+	err := walkSource(root, e.Tree, func() { skipped.Add(1) }, func(abs, rel string) {
+		if lang, ok := detectRefLang(abs); ok {
+			tasks = append(tasks, task{abs: abs, rel: rel, lang: lang})
 		}
-		if info.IsDir() {
-			if p != root && skipDirs.Skip(relOf(root, p), info.Name()) {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if lang, ok := detectRefLang(p); ok {
-			tasks = append(tasks, task{abs: p, rel: relPath(root, p), lang: lang})
-		}
-		return nil
 	})
 
 	// Phase 2 (parallel): read + parse the candidate files. Most files don't
@@ -116,10 +103,10 @@ func (e *Engine) References(root, name string) (ReferenceResult, error) {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				eng := astkit.NewEngine()
+				eng, _ := bridge()
 				for idx := range taskCh {
 					t := tasks[idx]
-					src, rerr := os.ReadFile(t.abs)
+					src, rerr := readScanned(t.abs)
 					if rerr != nil {
 						skipped.Add(1)
 						continue
@@ -128,7 +115,7 @@ func (e *Engine) References(root, name string) (ReferenceResult, error) {
 						continue
 					}
 					// Definitions named `leaf` here, and spans for enclosing.
-					syms, _ := e.ExtractFile(t.abs, root)
+					syms, _ := e.ExtractContent(t.rel, src)
 					defs := 0
 					for i := range syms {
 						if syms[i].Name == leaf {
@@ -137,6 +124,7 @@ func (e *Engine) References(root, name string) (ReferenceResult, error) {
 					}
 					tree, perr := parseWithin(eng, t.lang, src)
 					if perr != nil || tree == nil {
+						skipped.Add(1)
 						outcomes[idx] = outcome{defs: defs}
 						continue
 					}
@@ -173,16 +161,31 @@ func leafName(name string) string {
 	return name
 }
 
-func walkRefs(n *sitter.Node, src []byte, name, file string, syms []core.SymbolRecord, out *[]Reference) {
-	if n == nil {
-		return
-	}
-	if referenceNodeTypes[n.Type()] && string(n.Content(src)) == name {
-		line := int(n.StartPoint().Row) + 1
-		*out = append(*out, Reference{File: file, Line: line, Enclosing: enclosingSymbol(syms, line)})
-	}
-	for i := 0; i < int(n.ChildCount()); i++ {
-		walkRefs(n.Child(i), src, name, file, syms, out)
+func walkRefs(root *sitter.Node, src []byte, name, file string, syms []core.SymbolRecord, out *[]Reference) {
+	eachNode(root, func(n *sitter.Node) {
+		if referenceNodeTypes[n.Type()] && string(n.Content(src)) == name {
+			line := int(n.StartPoint().Row) + 1
+			*out = append(*out, Reference{File: file, Line: line, Enclosing: enclosingSymbol(syms, line)})
+		}
+	})
+}
+
+// eachNode calls f for root and every node below it, parents first and in
+// the order of the source. It keeps its own stack: code nests as deep as its
+// writer likes, and a call for each level ran out of the goroutine's, which
+// ends the process.
+func eachNode(root *sitter.Node, f func(*sitter.Node)) {
+	stack := []*sitter.Node{root}
+	for len(stack) > 0 {
+		n := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if n == nil {
+			continue
+		}
+		f(n)
+		for i := int(n.ChildCount()) - 1; i >= 0; i-- {
+			stack = append(stack, n.Child(i))
+		}
 	}
 }
 

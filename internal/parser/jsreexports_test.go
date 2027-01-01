@@ -57,7 +57,7 @@ func TestJSExportIndexMatchesPerNameScan(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "a.ts"), []byte("export { f as g, h } from './b';\nexport { f };\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	idx, _ := JSExportIndex(dir)
+	idx, _ := JSExportIndex(dir, nil)
 	one, _ := JSExportSpecifiers(dir, "f")
 	if len(idx["f"]) != 2 || len(one) != 2 || idx["f"][0] != one[0] || idx["f"][1] != one[1] || len(idx["h"]) != 1 {
 		t.Fatalf("index = %+v, scan = %+v", idx, one)

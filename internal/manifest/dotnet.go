@@ -3,6 +3,7 @@ package manifest
 import (
 	"encoding/binary"
 	"errors"
+	"github.com/provasign/grove/internal/regular"
 	"os"
 	"path/filepath"
 	"sort"
@@ -20,14 +21,21 @@ var errNotDotnet = errors.New("not a .NET assembly")
 // AssemblyPublicTypes reads the public top-level types of a .NET assembly
 // from its metadata (ECMA-335 TypeDef table). Nothing is loaded or run.
 func AssemblyPublicTypes(path string) ([]DotnetType, error) {
-	b, err := os.ReadFile(path)
+	b, err := regular.Read(path)
 	if err != nil {
 		return nil, err
 	}
 	return assemblyPublicTypes(b)
 }
 
-func assemblyPublicTypes(b []byte) ([]DotnetType, error) {
+func assemblyPublicTypes(b []byte) (types []DotnetType, err error) {
+	// The file says where its own tables are; one that is cut short or made
+	// for the purpose leads outside of it.
+	defer func() {
+		if recover() != nil {
+			types, err = nil, errNotDotnet
+		}
+	}()
 	u16 := func(o int) int {
 		if o < 0 || o+2 > len(b) {
 			return -1
@@ -200,11 +208,20 @@ func NuGetPackagesDir() string {
 	return filepath.Join(home, ".nuget", "packages")
 }
 
+// oneElement reports a name that stays in the directory it is joined to.
+func oneElement(s string) bool {
+	return s != "" && s != "." && s != ".." && !strings.ContainsAny(s, "/\\:\x00")
+}
+
 // NuGetAssemblies lists the assemblies of a restored package: its
 // lib/<framework>/ and ref/<framework>/ DLLs, satellite resource assemblies
 // left out. The exact version's folder, else (no version, a range, or not
 // restored at that version) the highest restored one; "" with no folder.
 func NuGetAssemblies(name, version string) (dir string, dlls []string) {
+	// Both come from the project's files, and each is one folder's name.
+	if !oneElement(name) || version != "" && !oneElement(version) {
+		return "", nil
+	}
 	base := filepath.Join(NuGetPackagesDir(), strings.ToLower(name))
 	dir = filepath.Join(base, strings.ToLower(version))
 	if st, err := os.Stat(dir); version == "" || err != nil || !st.IsDir() {

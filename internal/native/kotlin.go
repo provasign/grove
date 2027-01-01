@@ -13,6 +13,7 @@ import (
 	"github.com/provasign/grove/internal/core"
 	"github.com/provasign/grove/internal/csrefs"
 	"github.com/provasign/grove/internal/ktrefs"
+	"github.com/provasign/grove/internal/regular"
 )
 
 // kotlinAnalyzer records Kotlin's references to libraries from the source
@@ -86,7 +87,7 @@ func (kotlinAnalyzer) Analyze(ctx context.Context, req Request) Result {
 		if !strings.HasSuffix(f, ".kt") && !strings.HasSuffix(f, ".kts") && !strings.HasSuffix(f, ".java") {
 			continue
 		}
-		b, err := os.ReadFile(filepath.Join(req.Root, filepath.FromSlash(f)))
+		b, err := regular.Read(filepath.Join(req.Root, filepath.FromSlash(f)))
 		if err != nil {
 			continue
 		}

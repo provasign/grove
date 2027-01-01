@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"os"
 	"path"
 	"path/filepath"
 	"regexp"
@@ -16,6 +15,7 @@ import (
 	"github.com/provasign/grove/internal/core"
 	"github.com/provasign/grove/internal/graph"
 	"github.com/provasign/grove/internal/index"
+	"github.com/provasign/grove/internal/regular"
 	"github.com/provasign/grove/internal/store"
 	"golang.org/x/mod/modfile"
 )
@@ -526,7 +526,7 @@ func GoKey(root, filePath, qualifiedName string) (key string, ok bool) {
 	}
 	dir := path.Dir(filepath.ToSlash(filePath))
 	for d := dir; ; d = path.Dir(d) {
-		data, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(d), "go.mod"))
+		data, err := regular.Read(filepath.Join(root, filepath.FromSlash(d), "go.mod"))
 		if err == nil {
 			mod := modfile.ModulePath(data)
 			if mod == "" {
@@ -702,7 +702,7 @@ func JavaKey(root, filePath, qualifiedName string) (key string, ok bool) {
 	if qualifiedName == "" || !strings.HasSuffix(filePath, ".java") {
 		return "", false
 	}
-	data, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(filePath)))
+	data, err := regular.Read(filepath.Join(root, filepath.FromSlash(filePath)))
 	if err != nil {
 		return "", false
 	}
@@ -786,7 +786,7 @@ func npmKey(root, filePath, qualifiedName, kind string) (key string, ok bool) {
 		return "", false
 	}
 	for d := path.Dir(filepath.ToSlash(filePath)); ; d = path.Dir(d) {
-		data, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(d), "package.json"))
+		data, err := regular.Read(filepath.Join(root, filepath.FromSlash(d), "package.json"))
 		if err == nil {
 			var pkg struct {
 				Name string `json:"name"`

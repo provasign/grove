@@ -90,7 +90,8 @@ func readBunLock(file string) (*bunLock, map[string]bunPackage, error) {
 		if json.Unmarshal(entry[0], &id) != nil {
 			continue
 		}
-		i := strings.LastIndex(id, "@")
+		id = redactURLs(id)
+		i := nameEnd(id)
 		if i <= 0 {
 			continue
 		}

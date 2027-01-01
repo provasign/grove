@@ -137,13 +137,8 @@ func sniffMainframe(head []byte) string {
 // when nothing matches).
 func DetectLanguageFile(path string) string {
 	if strings.EqualFold(filepath.Ext(path), ".h") {
-		if f, err := os.Open(path); err == nil {
-			head := make([]byte, sniffHeadBytes)
-			n, _ := f.Read(head)
-			f.Close()
-			if lang := sniffHeader(head[:n]); lang != "" {
-				return lang
-			}
+		if lang := sniffHeader(readHead(path)); lang != "" {
+			return lang
 		}
 	}
 	if lang := DetectLanguage(path); lang != "" {
@@ -156,19 +151,24 @@ func DetectLanguageFile(path string) string {
 	if strings.HasPrefix(base, ".") {
 		return "" // dotfiles are config, not PDS members
 	}
-	// Open only regular files: opening a FIFO for reading blocks until a
-	// writer appears, which hung every index of a repository holding one.
+	return sniffMainframe(readHead(path))
+}
+
+// readHead is the beginning of a regular file, nil for anything else:
+// opening a FIFO for reading blocks until a writer appears, which hung every
+// index of a repository holding one.
+func readHead(path string) []byte {
 	if fi, err := os.Stat(path); err != nil || !fi.Mode().IsRegular() {
-		return ""
+		return nil
 	}
 	f, err := os.Open(path)
 	if err != nil {
-		return ""
+		return nil
 	}
 	defer f.Close()
 	head := make([]byte, sniffHeadBytes)
 	n, _ := f.Read(head)
-	return sniffMainframe(head[:n])
+	return head[:n]
 }
 
 // DetectLanguageContent is DetectLanguage plus the same sniffs applied to
