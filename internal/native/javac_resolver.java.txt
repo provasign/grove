@@ -63,6 +63,17 @@ public class GroveJavacResolver {
 
     static String fileName(String path) { return path.substring(path.lastIndexOf('/') + 1); }
 
+    static Path nothingDir;
+
+    // nothing is an empty directory that only this user can write to.
+    static synchronized String nothing() throws IOException {
+        if (nothingDir == null || !Files.isDirectory(nothingDir)) {
+            nothingDir = Files.createTempDirectory("grove-nothing");
+            nothingDir.toFile().deleteOnExit();
+        }
+        return nothingDir.toString();
+    }
+
     public static void main(String[] args) throws Exception {
         Writer out = new OutputStreamWriter(new FileOutputStream(FileDescriptor.out), StandardCharsets.UTF_8);
         if (args.length > 0 && args[0].equals("--serve")) {
@@ -128,7 +139,12 @@ public class GroveJavacResolver {
         // classpath must not shadow the sources being analyzed.
         List<String> opts = new ArrayList<>(Arrays.asList("-proc:none", "-implicit:none", "-nowarn", "-Xprefer:source",
             "-XDshould-stop.ifError=FLOW", "-XDshould-stop.ifNoError=FLOW", "-Xmaxerrs", "100000"));
-        if (!cp.isEmpty()) { opts.add("-classpath"); opts.add(cp); }
+        // javac searches the directory it runs in where it is given no class
+        // path, and starts the plugins it finds on the class path, whatever
+        // -proc says. Both are always named: an empty directory of this
+        // user's where there is nothing to give.
+        opts.add("-classpath"); opts.add(cp.isEmpty() ? nothing() : cp);
+        opts.add("-processorpath"); opts.add(nothing());
         // Optional: source roots of linked repositories (a dependency checked
         // out beside this project). javac reads a dependency's declarations
         // from them when its jar is not on the classpath. They are NOT added

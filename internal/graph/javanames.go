@@ -185,6 +185,13 @@ func javaIsNamed(idx *edgeIndex, full, own string, t *core.SymbolRecord) int {
 		return javaNotNamed
 	}
 	pkg = strings.ReplaceAll(pkg, ".", "/")
+	if declared, ok := idx.kotlinPackage[t.FilePath]; ok {
+		// The file says its package, and its directory says another.
+		if declared == pkg {
+			return javaImported
+		}
+		return javaNotNamed
+	}
 	dir := idx.javaDir(t.FilePath)
 	switch {
 	case javaDirIs(dir, pkg):
@@ -254,8 +261,13 @@ func javaOnePackage(a, b string) bool {
 }
 
 // javaFlat reports whether a directory says nothing of a package: sources put
-// together in one place.
+// together in one place. A directory below a source root is that of a
+// package whatever its last part is: com/acme/test is the package
+// com.acme.test, and a library's Base was linked to the Base in it.
 func javaFlat(dir string) bool {
+	if pkg, ok := javaPackageSuffix(dir); ok && pkg != "" {
+		return false
+	}
 	switch baseOf(dir) {
 	case "", ".", "src", "main", "java", "kotlin", "test", "tests", "source", "sources":
 		return true

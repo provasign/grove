@@ -2,7 +2,6 @@ package parser
 
 import (
 	"bytes"
-	"context"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -136,7 +135,7 @@ func (e *Engine) References(root, name string) (ReferenceResult, error) {
 							defs++
 						}
 					}
-					tree, perr := eng.Parse(context.Background(), t.lang, src)
+					tree, perr := parseWithin(eng, t.lang, src)
 					if perr != nil || tree == nil {
 						outcomes[idx] = outcome{defs: defs}
 						continue

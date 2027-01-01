@@ -2,7 +2,6 @@ package parser
 
 import (
 	"bytes"
-	"context"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -115,7 +114,7 @@ func (e *Engine) MemberOccurrences(root, name string, languages []string) ([]cor
 					if lang == astkit.LangObjC && !want[lang] && strings.EqualFold(filepath.Ext(t.abs), ".h") {
 						lang = astkit.LangC
 					}
-					tree, perr := eng.Parse(context.Background(), lang, src)
+					tree, perr := parseWithin(eng, lang, src)
 					if perr != nil || tree == nil {
 						skipped.Add(1)
 						continue

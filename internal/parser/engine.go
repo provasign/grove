@@ -252,16 +252,28 @@ func FileBlobSHA(path string) (string, error) {
 	return sha1Hex(content), nil
 }
 
-var javaPackageDecl = regexp.MustCompile(`(?m)^\s*package\s+([\pL_$][\pL\pN_$.]*)\s*;`)
+var (
+	javaPackageDecl   = regexp.MustCompile(`(?m)^\s*package\s+([\pL_$][\pL\pN_$.]*)\s*;`)
+	kotlinPackageDecl = regexp.MustCompile(`(?m)^\s*package\s+([\pL_][\pL\pN_.]*)\s*;?\s*$`)
+)
 
-// javaPackageElsewhere is the package a Java file declares where its
-// directory does not end with it, "" where it does.
+// javaPackageElsewhere is the package a Java or Kotlin file declares where
+// its directory does not end with it, "" where it does. Kotlin projects often
+// leave out of their directories what all their packages begin with, or keep
+// a class a directory below its package: the directory then says another
+// package than the file, and an import of the class did not find it.
 func javaPackageElsewhere(language, relPath, src string) string {
-	if language != "java" {
+	var decl *regexp.Regexp
+	switch language {
+	case "java":
+		decl = javaPackageDecl
+	case "kotlin":
+		decl = kotlinPackageDecl
+	default:
 		return ""
 	}
 	elsewhere := func(text string) string {
-		m := javaPackageDecl.FindStringSubmatch(text)
+		m := decl.FindStringSubmatch(text)
 		if m == nil || strings.HasSuffix("/"+filepath.ToSlash(filepath.Dir(relPath)), "/"+strings.ReplaceAll(m[1], ".", "/")) {
 			return ""
 		}

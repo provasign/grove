@@ -33,6 +33,13 @@ func parseTimeout(n int) time.Duration {
 	return 30*time.Second + time.Duration(n>>20)*30*time.Second
 }
 
+// parseWithin parses src with the time a file of its size may take.
+func parseWithin(eng *astkit.Engine, key astkit.LanguageKey, src []byte) (*sitter.Tree, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), parseTimeout(len(src)))
+	defer cancel()
+	return eng.Parse(ctx, key, src)
+}
+
 var (
 	sharedEngineOnce sync.Once
 	sharedEngine     *astkit.Engine
@@ -41,7 +48,11 @@ var (
 
 func bridge() (*astkit.Engine, *astkit.Registry) {
 	sharedEngineOnce.Do(func() {
-		sharedEngine = astkit.NewEngine()
+		// astkit stops a parse after 2 seconds of its own, whatever the
+		// caller allows. parseTimeout is the limit here: with astkit's in
+		// force it never applied, and a large file on a busy machine still
+		// lost what it declares.
+		sharedEngine = astkit.NewEngine().WithTimeout(parseTimeout(int(MaxFileSizeBytes)))
 		sharedRegistry = strategies.Default()
 	})
 	return sharedEngine, sharedRegistry

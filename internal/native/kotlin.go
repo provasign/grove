@@ -1464,6 +1464,9 @@ func ktResolveTypeName(name string, imports []string, own map[string]bool, cp *j
 	simple := parts[0]
 	for _, imp := range imports {
 		imp = strings.TrimSpace(imp)
+		if _, own := core.ParseJavaPackage(imp); own {
+			continue // the file's own package, not an import
+		}
 		full, alias, hasAlias := strings.Cut(imp, " as ")
 		full = strings.TrimSpace(full)
 		local := full[strings.LastIndex(full, ".")+1:]

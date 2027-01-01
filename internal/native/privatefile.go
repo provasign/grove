@@ -3,6 +3,7 @@ package native
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 )
 
@@ -92,4 +93,33 @@ var rustBuildEnv = map[string]bool{
 	"PKG_CONFIG_PATH": true, "OPENSSL_DIR": true, "OPENSSL_LIB_DIR": true, "OPENSSL_INCLUDE_DIR": true,
 	"LIBCLANG_PATH": true, "PROTOC": true, "PROTOC_INCLUDE": true, "SDKROOT": true, "DEVELOPER_DIR": true,
 	"SSL_CERT_FILE": true, "SSL_CERT_DIR": true,
+}
+
+// privateWorkDir is where a child runs that looks for code in its working
+// directory: node goes up from it for node_modules, cargo and rustup read a
+// toolchain file there, java and javac search it for classes. The system's
+// temporary directory is every user's to write to on a shared machine, so
+// another user's code ran there. This one is the user's own and outside
+// root; where there is no such place, a new one is made, and the root of the
+// file system is the last resort.
+func privateWorkDir(root string) string {
+	outside := func(dir string) bool { return root == "" || !isUnder(cleanResolved(root), cleanResolved(dir)) }
+	if base, err := os.UserCacheDir(); err == nil && filepath.IsAbs(base) {
+		dir := filepath.Join(base, "grove", "cwd")
+		if os.MkdirAll(dir, 0o700) == nil && outside(dir) {
+			if fi, err := os.Lstat(dir); err == nil && fi.IsDir() && (runtime.GOOS == "windows" || fi.Mode().Perm()&0o022 == 0) {
+				return dir
+			}
+		}
+	}
+	if dir, err := os.MkdirTemp("", "grove-cwd-*"); err == nil {
+		if outside(dir) {
+			return dir
+		}
+		_ = os.Remove(dir)
+	}
+	if abs, err := filepath.Abs(os.TempDir()); err == nil {
+		return filepath.VolumeName(abs) + string(filepath.Separator)
+	}
+	return string(filepath.Separator)
 }

@@ -16,7 +16,7 @@ on:
       - ".github/workflows/eval.yml"
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
-  GO_VERSION: "1.26.3"
+  GO_VERSION: "1.26.12"
   GIN_COMMIT: d75fcd4
   COBRA_COMMIT: adbc881
 jobs:

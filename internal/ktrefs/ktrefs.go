@@ -45,6 +45,9 @@ func Keyer(imports []string) func(callee string) string {
 		if strings.HasSuffix(imp, ".*") || !strings.Contains(imp, ".") {
 			continue
 		}
+		if _, own := core.ParseJavaPackage(imp); own {
+			continue // the file's own package, not an import
+		}
 		if _, _, renamed := core.ParseKotlinImportAlias(imp); !renamed {
 			bindings[imp[strings.LastIndex(imp, ".")+1:]] = imp
 		}

@@ -6,7 +6,7 @@ on:
     branches: [main]
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
-  GO_VERSION: "1.26.3"
+  GO_VERSION: "1.26.12"
   # The prism release grove dogfoods its own diffs against. BUMP THIS WITH
   # EVERY PRISM RELEASE: a stale pin means the gate reporting on grove PRs is
   # an old gate — v0.30.0 sat here through four releases, so grove's dogfood

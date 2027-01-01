@@ -1,6 +1,8 @@
 package parser
 
 import (
+	"fmt"
+	"github.com/provasign/astkit"
 	"github.com/provasign/grove/internal/core"
 	"os"
 	"path/filepath"
@@ -1731,5 +1733,30 @@ func TestParseTimeoutGrowsWithTheFile(t *testing.T) {
 		if got := parseTimeout(size); got < least {
 			t.Errorf("%d bytes: %v, want at least %v", size, got, least)
 		}
+	}
+}
+
+// TestParseTimeoutIsTheOneInForce: astkit stops a parse after 2 seconds of
+// its own unless it is told otherwise, and parseTimeout never applied. A
+// header that takes longer than that to read still has its tree.
+func TestParseTimeoutIsTheOneInForce(t *testing.T) {
+	if testing.Short() {
+		t.Skip("parses a 9 MB file")
+	}
+	var b strings.Builder
+	for i := 0; b.Len() < 9<<20; i++ {
+		fmt.Fprintf(&b, "template <typename T> really_inline WARN_UNUSED error_code f%d(T &&a, size_t b) noexcept REQUIRES(std::is_integral<T>) {\n  TRY( g%d(a, b) ) else UNLIKELY { return %d; }\n  return SUCCESS;\n}\n\n", i, i, i)
+	}
+	src := []byte(b.String())
+	eng, _ := bridge()
+	start := time.Now()
+	tree, err := parseWithin(eng, astkit.LangCPP, src)
+	took := time.Since(start)
+	if err != nil || tree == nil {
+		t.Fatalf("a parse of %s had %s and stopped: %v", took.Round(time.Millisecond), parseTimeout(len(src)), err)
+	}
+	tree.Close()
+	if took < astkit.DefaultParseTimeout {
+		t.Logf("the parse took %s, under astkit's own %s: nothing shown on this machine", took.Round(time.Millisecond), astkit.DefaultParseTimeout)
 	}
 }

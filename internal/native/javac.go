@@ -1193,6 +1193,13 @@ func withClasspathMemo(ctx context.Context) context.Context {
 // missing (a login, a network, a module nobody had installed) is not in them,
 // and the partial classpath stayed for good.
 func javacClasspathCachedContexts(ctx context.Context, j *jdk, root, tmp string, again bool) (string, string, []JavaClasspathContext) {
+	if untrustedMode(root) {
+		// The record lies in the repository, and what it names is the
+		// repository's too: its build output. javac loads classes from
+		// there, and a branch that is not trusted can put any in it. What
+		// an earlier, trusted run found is not used.
+		return "", untrustedClasspathNote, nil
+	}
 	memo, _ := ctx.Value(classpathMemoKey{}).(*classpathMemo)
 	if memo != nil && memo.asked {
 		return memo.cp, memo.note, memo.contexts
@@ -2414,7 +2421,9 @@ func runJavacResolver(ctx context.Context, j *jdk, root, tmp, src, cpFile string
 		}
 		// Any other worker failure: fall back to the one-shot process.
 	}
-	cmd := oneShot(ctx, j.java, "-Xss8m", src, root, list, cpFile, spFile, lspFile)
+	// -cp: without one the launcher's own class path is the directory it
+	// runs in, and the compiler's plugins are looked for there too.
+	cmd := oneShot(ctx, j.java, "-Xss8m", "-cp", privateWorkDir(root), src, root, list, cpFile, spFile, lspFile)
 	cmd.Dir = tmp
 	cmd.Env = j.env()
 	var stderr strings.Builder
@@ -2594,8 +2603,9 @@ func javaWorkerFor(root string, j *jdk) *residentWorker {
 		if err != nil {
 			src = filepath.Join(os.DevNull, "no-place-for-the-resolver") // the launch fails and is reported
 		}
-		cmd := exec.Command(j.java, "-Xss8m", src, "--serve")
-		cmd.Dir = os.TempDir()
+		work := privateWorkDir(root) // java looks for classes where it runs
+		cmd := exec.Command(j.java, "-Xss8m", "-cp", work, src, "--serve")
+		cmd.Dir = work
 		cmd.Env = j.env()
 		return cmd
 	})

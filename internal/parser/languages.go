@@ -67,7 +67,7 @@ var securityExtensions = map[string]bool{
 // (a class-level table naming hashlib.sha384 or algorithms.AES).
 // 2027-01-01.2: Kotlin imports keep the name after `as`; a Java file whose
 // directory is not that of its package carries the package.
-const ExtractorVersion = "2027-01-01.2"
+const ExtractorVersion = "2027-01-01.3"
 
 // DetectLanguage returns the Grove language tag for a file path.
 // Returns "" for unsupported or security-excluded files.

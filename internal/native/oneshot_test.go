@@ -168,7 +168,8 @@ func TestPartialClasspathIsAskedForAgain(t *testing.T) {
 
 func TestNeutralDirectoryIsOutsideTheRepository(t *testing.T) {
 	root := t.TempDir()
-	if dir := neutralNodeCWD(root); dir != os.TempDir() {
+	// Not the temporary directory either: other users write to it.
+	if dir := neutralNodeCWD(root); cleanResolved(dir) == cleanResolved(os.TempDir()) || isUnder(cleanResolved(root), cleanResolved(dir)) {
 		t.Errorf("neutral directory %q", dir)
 	}
 	inside := filepath.Join(root, "tmp")

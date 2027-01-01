@@ -139,6 +139,12 @@ type edgeIndex struct {
 	// javaPackageDir: Java file that lies elsewhere than its package says ->
 	// the directory it would be in (see javaDir).
 	javaPackageDir map[string]string
+	// kotlinPackage: Kotlin file whose directory does not end with its
+	// package -> that package, as a path. It says which class an import
+	// names. The directory stays what says which files are near: a Kotlin
+	// project that leaves the common start of its packages out of its
+	// directories has most of its files here, in every module and platform.
+	kotlinPackage map[string]string
 
 	// pySubclasses is the inverse of pyBaseClasses over every indexed
 	// Python class (base name → direct subclass names), built lazily for
@@ -167,6 +173,7 @@ func newEdgeIndex(symbols []core.SymbolRecord) *edgeIndex {
 		goImportAliases:    make(map[string]map[string]string),
 		ktImportAliases:    make(map[string]map[string]string),
 		javaPackageDir:     make(map[string]string),
+		kotlinPackage:      make(map[string]string),
 	}
 	seenPyBinding := map[string]bool{}
 	for i := range symbols {
@@ -241,7 +248,11 @@ func newEdgeIndex(symbols []core.SymbolRecord) *edgeIndex {
 				continue
 			}
 			if pkg, declared := core.ParseJavaPackage(imp); declared {
-				idx.javaPackageDir[s.FilePath] = javaUsualRoot + strings.ReplaceAll(pkg, ".", "/")
+				if kotlinFile(s.FilePath) {
+					idx.kotlinPackage[s.FilePath] = strings.ReplaceAll(pkg, ".", "/")
+				} else {
+					idx.javaPackageDir[s.FilePath] = javaUsualRoot + strings.ReplaceAll(pkg, ".", "/")
+				}
 				continue
 			}
 			if strings.Contains(imp, "#") {

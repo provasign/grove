@@ -27,17 +27,9 @@ type jsTSAnalyzer struct{}
 // degrades to the tree-sitter path. The repo root is passed to the script in
 // its request for file access, never as the module-resolution cwd.
 //
-// A temporary directory inside the repository (TMPDIR=./tmp) is not outside
-// it: the root of the file system is used then.
-func neutralNodeCWD(root string) string {
-	dir := os.TempDir()
-	if isUnder(cleanResolved(root), cleanResolved(dir)) {
-		if abs, err := filepath.Abs(dir); err == nil {
-			return filepath.VolumeName(abs) + string(filepath.Separator)
-		}
-	}
-	return dir
-}
+// The directory is the user's own (privateWorkDir): the system's temporary
+// directory is not, and a node_modules another user put there was loaded.
+func neutralNodeCWD(root string) string { return privateWorkDir(root) }
 
 // tsPayloadSentinel precedes the resolver's JSON on stdout (see Analyze).
 const tsPayloadSentinel = "@@GROVE_TS_PAYLOAD@@"

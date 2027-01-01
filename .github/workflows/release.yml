@@ -9,7 +9,7 @@ permissions:
   attestations: write
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
-  GO_VERSION: "1.26.3"
+  GO_VERSION: "1.26.12"
 jobs:
   build-linux:
     name: Build linux/${{ matrix.goarch }}
