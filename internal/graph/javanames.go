@@ -122,8 +122,10 @@ func javaWay(idx *edgeIndex, file, scope, name string, t *core.SymbolRecord) int
 		}
 		way += 2
 	}
-	if t.FilePath == file && in == "" {
-		return javaInFile // an import of the same name does not compile beside it
+	if t.FilePath == file && in == "" && !(kotlinFile(file) && javaSaysWhich(idx, file, first)) {
+		// In Java an import of the same name does not compile beside it. In
+		// Kotlin it does, and the import is the one meant.
+		return javaInFile
 	}
 	imported, onDemand := javaNotNamed, false
 	elsewhere := false

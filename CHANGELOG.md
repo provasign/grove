@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- **A type in a Java or Kotlin signature is the one its file names** (`internal/graph/javamentions.go`). Each name in a signature was linked to every class of that name in the files that are imported: `Request` to dozens of them, also where the file imports one from a library and where it is a type parameter (`<Request extends ActionRequest>`). In v0.75.3 parents and constructors were put right; this is the same for `uses-type`, so change impact on a class no longer lists the users of another one. Of a class that two modules declare the nearest is meant.
+- **What javac found for a name rules out other guesses for it**, as for Go.
+- **A Java name inherited through `Outer.Base` is found**, whatever other classes are called `Base`.
+- **A Kotlin import renamed with `as` is known by that name only**, for parents, uses and library references. An import goes before a class of the same name in the file.
+- **ExtractorVersion and ResolverVersion bumped**: an existing index rebuilds once.
+
 ## v0.75.3 - 2026-12-31
 
 - **A Java or Kotlin class has the parent its file names, not every class of that name** (`internal/graph/javanames.go`). `class KqlBaseParser extends Parser`, with `Parser` imported from a library, was linked to each class called `Parser` in the repository, beside the right answer where the compiler had one. The name is now followed as the language does: the classes around it and what they inherit, the imports, the package, the imports on demand. A name that leads nowhere is a library's. The same holds for the constructors that `new X()` and `super(...)` call in Java. Kotlin keeps the outer name of a parent (`Dns.Callback` is not the `Callback` of the package); where its folders do not show the package and the file does not say either, all classes of the name stay possible.

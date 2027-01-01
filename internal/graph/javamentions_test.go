@@ -105,9 +105,10 @@ func TestKotlinSignatureMeansTheTypeNamed(t *testing.T) {
 		"lib/src/main/kotlin/p/a/Lib.kt":  "package p.a\nimport org.other.Rule\nfun lib(r: Rule) {}\n",
 		"lib/src/main/kotlin/p/a/Own.kt":  "package p.a\nimport p.b.Rule\nfun own(r: Rule) {}\n",
 		"lib/src/main/kotlin/p/a/As.kt":   "package p.a\nimport org.other.Rule as Theirs\nimport p.b.Rule as Second\nfun mine(r: Rule) {}\nfun theirs(r: Theirs) {}\nfun second(r: Second) {}\nclass Kid : Second()\nclass Alien : Theirs()\n",
+		"lib/src/main/kotlin/p/c/Rule.kt": "package p.c\nimport p.b.Rule\nclass Rule { val inner: Rule = Rule() }\n",
 		"lib/src/main/kotlin/p/a/Gen.kt":  "package p.a\ninline fun <reified Rule : Any> gen(r: Rule) {}\n",
 	}))
-	sameLinks(t, "uses", javaLinks(edges, core.EdgeUsesType), []string{"a:own -> b:Rule", "a:mine -> a:Rule", "a:second -> b:Rule", "a:Kid -> b:Rule"})
+	sameLinks(t, "uses", javaLinks(edges, core.EdgeUsesType), []string{"a:own -> b:Rule", "a:mine -> a:Rule", "a:second -> b:Rule", "a:Kid -> b:Rule", "c:Rule.inner -> b:Rule"})
 	sameLinks(t, "parents", javaLinks(edges, core.EdgeExtends), []string{"a:Kid -> b:Rule"})
 	for _, e := range edges {
 		if e.Type == core.EdgeImports && strings.Contains(e.To, "@") {
