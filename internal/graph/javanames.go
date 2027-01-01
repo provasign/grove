@@ -388,3 +388,12 @@ func javaAllParentNames(s *core.SymbolRecord) []string {
 	text := stripAngleBrackets(declHeader(s))
 	return append(matchNameList(extendsRe, text), matchNameList(implementsRe, text)...)
 }
+
+// javaWithoutPermits leaves out the subclasses that a sealed type permits:
+// they follow its parents, and are not parents.
+func javaWithoutPermits(sig string) string {
+	if i := inheritanceKeyword(sig, "permits"); i >= 0 {
+		return sig[:i]
+	}
+	return sig
+}

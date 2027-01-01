@@ -87,6 +87,9 @@ func tsBaseClasses(idx *edgeIndex, className, preferDir string) []string {
 	// "extends"/"{" is the parameter list; the base's own generic arguments
 	// come after "extends" and are untouched (tsBareType strips them later).
 	sig := stripLeadingGenericParams(chosen.Signature)
+	if chosen.Language == "java" {
+		sig = javaWithoutPermits(sig)
+	}
 	if chosen.Language == "cpp" {
 		bases := cppBaseClasses(sig)
 		if split := strings.LastIndex(chosen.QualifiedName, "::"); split >= 0 {
@@ -234,9 +237,18 @@ func inheritanceClauseText(sig, keyword string, stopKeywords ...string) (string,
 	return rest[:end], true
 }
 
+// inheritanceKeyword finds a keyword of the declaration itself, not one in
+// type arguments or parameters.
 func inheritanceKeyword(sig, keyword string) int {
+	depth := 0
 	for i := 0; i+len(keyword) <= len(sig); i++ {
-		if wordAt(sig, i, keyword) {
+		switch sig[i] {
+		case '<', '(', '[':
+			depth++
+		case '>', ')', ']':
+			depth = max(depth-1, 0)
+		}
+		if depth == 0 && wordAt(sig, i, keyword) {
 			return i
 		}
 	}
@@ -1265,6 +1277,9 @@ func constructorBaseClasses(idx *edgeIndex, language, className, preferDir strin
 			return nil
 		}
 		sig := stripLeadingGenericParams(chosen.Signature)
+		if chosen.Language == "java" {
+			sig = javaWithoutPermits(sig)
+		}
 		return uniqueStrings(inheritanceClauseTypes(sig, "extends", "implements"))
 	}
 	return baseClassesFor(idx, language, className, preferDir)

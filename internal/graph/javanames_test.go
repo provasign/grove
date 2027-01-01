@@ -192,3 +192,20 @@ func TestKotlinParentIsTheOneNamed(t *testing.T) {
 		t.Errorf("KidJob has %d parents, want the common and the jvm Job", n)
 	}
 }
+
+// TestJavaSealedParents: what a sealed type permits is below it. Its own
+// parent lends it the classes it declares.
+func TestJavaSealedParents(t *testing.T) {
+	symbols := javaSymbols(t, map[string]string{
+		"src/main/java/p/a/Block.java": "package p.a;\npublic interface Block { class Ref { public Ref() {} } }\n",
+		"src/main/java/p/b/Ints.java":  "package p.b;\nimport p.a.Block;\nsealed interface Ints extends Block permits One, Two { default Object o() { return new Ref(); } }\n",
+		"src/main/java/p/b/One.java":   "package p.b;\nfinal class One implements Ints {}\n",
+		"src/main/java/p/b/Two.java":   "package p.b;\nfinal class Two implements Ints {}\n",
+	})
+	sameLinks(t, "parents", javaLinks(BuildEdges(symbols), core.EdgeExtends, core.EdgeImplements), []string{
+		"b:Ints -> a:Block", "b:One -> b:Ints", "b:Two -> b:Ints",
+	})
+	if got := baseClassesFor(newEdgeIndex(symbols), "java", "Ints", "src/main/java/p/b"); strings.Join(got, ",") != "Block" {
+		t.Errorf("parents of Ints: %v", got)
+	}
+}

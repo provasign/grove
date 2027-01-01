@@ -101,9 +101,18 @@ func inheritanceClause(text, keyword string, stops ...string) []string {
 	return splitNominalTypeList(rest[:end])
 }
 
+// nominalKeyword finds a keyword of the declaration itself, not one in type
+// arguments or parameters: `implements Iterable<? extends Entry>`.
 func nominalKeyword(text, keyword string) int {
+	depth := 0
 	for i := 0; i+len(keyword) <= len(text); i++ {
-		if nominalWordAt(text, i, keyword) {
+		switch text[i] {
+		case '<', '(', '[':
+			depth++
+		case '>', ')', ']':
+			depth = max(depth-1, 0)
+		}
+		if depth == 0 && nominalWordAt(text, i, keyword) {
 			return i
 		}
 	}

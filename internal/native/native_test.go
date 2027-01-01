@@ -515,6 +515,22 @@ func TestJavaInheritanceAndGenericConstructionParsing(t *testing.T) {
 	if len(refs) != 3 || refs[0].Name != "Parent" || refs[1].Name != "Comparable" || refs[2].Name != "java.io.Serializable" {
 		t.Fatalf("Java class ancestry: %#v", refs)
 	}
+	refs = javaInheritanceRefs("public sealed interface IntBlock extends Block permits IntArrayBlock, IntVectorBlock {")
+	if len(refs) != 1 || refs[0].Name != "Block" {
+		t.Fatalf("the types a sealed one permits are not its parents: %#v", refs)
+	}
+	refs = javaInheritanceRefs("abstract sealed class Lazy implements Evaluator permits Lazy.One, Lazy.Two {")
+	if len(refs) != 1 || refs[0].Name != "Evaluator" {
+		t.Fatalf("the types a sealed class permits are not its parents: %#v", refs)
+	}
+	refs = javaInheritanceRefs("final class Suggest implements Iterable<Part<? extends Entry<? extends Option>>>, Writeable {")
+	if len(refs) != 2 || refs[0].Name != "Iterable" || refs[1].Name != "Writeable" {
+		t.Fatalf("a bound in type arguments is not a parent: %#v", refs)
+	}
+	refs = javaInheritanceRefs("record Batch<T extends L>(List<? extends Task<T>> tasks) implements Work {")
+	if len(refs) != 1 || refs[0].Name != "Work" {
+		t.Fatalf("a bound in a record's parts is not a parent: %#v", refs)
+	}
 	var got []string
 	for _, n := range javaNames("new ArrayList<>(); new HashMap<String, List<Integer>>(); of(1);") {
 		if n.made {

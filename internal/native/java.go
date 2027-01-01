@@ -171,10 +171,10 @@ func javaInheritanceRefs(text string) []javaInheritanceRef {
 	// the right nested type — stripping it here re-created the bare-name
 	// fan-out the scoping exists to prevent.
 	tail := javaDeclarationTail(text)
-	for _, name := range inheritanceClause(tail, "extends", "implements") {
+	for _, name := range inheritanceClause(tail, "extends", "implements", "permits") {
 		refs = append(refs, javaInheritanceRef{Name: name, EdgeType: core.EdgeExtends})
 	}
-	for _, name := range inheritanceClause(tail, "implements") {
+	for _, name := range inheritanceClause(tail, "implements", "permits") {
 		refs = append(refs, javaInheritanceRef{Name: name, EdgeType: core.EdgeImplements})
 	}
 	return refs
