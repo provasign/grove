@@ -2268,6 +2268,7 @@ func declarationOnlySymbol(s *core.SymbolRecord) bool {
 func buildUsesType(idx *edgeIndex, symbols []core.SymbolRecord) []core.Edge {
 	var edges []core.Edge
 	seen := make(map[string]bool)
+	jvm := newJavaMentions(idx)
 	for _, symbol := range symbols {
 		if symbol.Signature == "" {
 			continue
@@ -2306,6 +2307,31 @@ func buildUsesType(idx *edgeIndex, symbols []core.SymbolRecord) []core.Edge {
 			for _, name := range csharpAttributeTypeNames(idx, &symbol) {
 				matches = append(matches, []string{name, name})
 			}
+		}
+		link := func(targets []*core.SymbolRecord) {
+			for _, target := range targets {
+				key := symbol.ID + "::uses-type::" + target.ID
+				if seen[key] {
+					continue
+				}
+				seen[key] = true
+				edges = append(edges, core.Edge{
+					From:       symbol.ID,
+					To:         target.ID,
+					Type:       core.EdgeUsesType,
+					Confidence: 0.5,
+					Source:     core.EvidenceSourceHeuristic,
+					Reason:     core.ReasonTypeRef,
+				})
+			}
+		}
+		if symbol.Language == "java" || symbol.Language == "kotlin" {
+			for _, written := range javaNamesIn(sig) {
+				if javaSimpleName(written) != symbol.Name {
+					link(jvm.typesNamed(&symbol, written, scope))
+				}
+			}
+			continue
 		}
 		for _, m := range matches {
 			candidateName := m[1]
@@ -2353,21 +2379,7 @@ func buildUsesType(idx *edgeIndex, symbols []core.SymbolRecord) []core.Edge {
 					}
 				}
 			}
-			for _, target := range targets {
-				key := symbol.ID + "::uses-type::" + target.ID
-				if seen[key] {
-					continue
-				}
-				seen[key] = true
-				edges = append(edges, core.Edge{
-					From:       symbol.ID,
-					To:         target.ID,
-					Type:       core.EdgeUsesType,
-					Confidence: 0.5,
-					Source:     core.EvidenceSourceHeuristic,
-					Reason:     core.ReasonTypeRef,
-				})
-			}
+			link(targets)
 		}
 	}
 	return edges

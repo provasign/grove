@@ -329,11 +329,20 @@ func mergeEdges(base, enriched []core.Edge) []core.Edge {
 	// name-matched reference from the same symbol to a same-named type in
 	// another package is ruled out: graphui's own Server methods were also
 	// linked to httpapi.Server, a false graphui -> httpapi dependency in
-	// prism map and arch (2026-11-22).
+	// prism map and arch (2026-11-22). In Java the type itself has to be the
+	// one javac found: modules hold copies of a class, and one file several
+	// local classes of a name.
+	typePlace := func(from, to string) string {
+		if javaSymbolID(from) {
+			return to
+		}
+		toFile, _, _ := strings.Cut(to, "::")
+		return path.Dir(toFile)
+	}
 	typeDirs := map[string]map[string]map[string]bool{}
 	for _, k := range ordered {
 		e := byKey[k]
-		if e.Type != core.EdgeUsesType || e.Source != core.EvidenceSourceNative || !goSymbolID(e.From) {
+		if e.Type != core.EdgeUsesType || e.Source != core.EvidenceSourceNative || !goSymbolID(e.From) && !javaSymbolID(e.From) {
 			continue
 		}
 		byName := typeDirs[e.From]
@@ -345,16 +354,14 @@ func mergeEdges(base, enriched []core.Edge) []core.Edge {
 		if byName[name] == nil {
 			byName[name] = map[string]bool{}
 		}
-		toFile, _, _ := strings.Cut(e.To, "::")
-		byName[name][path.Dir(toFile)] = true
+		byName[name][typePlace(e.From, e.To)] = true
 	}
 	typeRuledOut := func(e core.Edge) bool {
 		dirs := typeDirs[e.From][calleeNameOf(e.To)]
 		if dirs == nil {
 			return false
 		}
-		toFile, _, _ := strings.Cut(e.To, "::")
-		return !dirs[path.Dir(toFile)]
+		return !dirs[typePlace(e.From, e.To)]
 	}
 	marked := resolvedCallMarks(byKey, ordered)
 	superseded := func(e core.Edge) bool {
@@ -747,6 +754,11 @@ func compilerResolvedNode(id string) bool {
 func goSymbolID(id string) bool {
 	file, _, _ := strings.Cut(id, "::")
 	return strings.HasSuffix(file, ".go")
+}
+
+func javaSymbolID(id string) bool {
+	file, _, _ := strings.Cut(id, "::")
+	return strings.HasSuffix(file, ".java")
 }
 
 // symbolQual splits a symbol ID into its qualified name and whether it is a

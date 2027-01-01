@@ -231,16 +231,90 @@ func javaInherits(idx *edgeIndex, file, scope, outer string) bool {
 		return known.(map[string]bool)[outer]
 	}
 	parents := map[string]bool{}
-	for next := []string{javaSimpleName(scope)}; len(next) > 0 && len(parents) < 200; next = next[1:] {
-		for _, base := range baseClassesFor(idx, languageOfFile(idx, file), next[0], dirOf(file)) {
-			if base = javaSimpleName(base); !parents[base] {
-				parents[base] = true
-				next = append(next, base)
-			}
+	for next := javaParentsAt(idx, file, scope); len(next) > 0 && len(parents) < 200; next = next[1:] {
+		base := javaSimpleName(next[0])
+		if parents[base] {
+			continue
 		}
+		parents[base] = true
+		next = append(next, javaParentsOfNamed(idx, file, next[0])...)
 	}
 	idx.javaParents.Store(key, parents)
 	return parents[outer]
+}
+
+// javaParentsAt are the parents, as written, of the class at scope in a file.
+func javaParentsAt(idx *edgeIndex, file, scope string) []string {
+	for _, s := range idx.byFile[file] {
+		if s.Language == "java" && javaHasParents(s) && javaTypeName(s) == scope {
+			return javaAllParentNames(s)
+		}
+	}
+	return baseClassesFor(idx, languageOfFile(idx, file), javaSimpleName(scope), dirOf(file))
+}
+
+// javaParentsOfNamed are the parents of a class by its name, as written in
+// file. Of Outer.Base they are those of the Base in Outer, wherever that is:
+// other classes called Base have other parents.
+func javaParentsOfNamed(idx *edgeIndex, file, name string) []string {
+	simple := javaSimpleName(name)
+	for outer, rest, ok := strings.Cut(name, "."); ok && !isUpperIdent(outer); outer, rest, ok = strings.Cut(name, ".") {
+		name = rest // the package
+	}
+	if name != simple && !kotlinFile(file) {
+		var out []string
+		found := false
+		for _, s := range idx.byName[strings.ToLower(simple)] {
+			if s.Language != "java" || s.Name != simple || !javaHasParents(s) {
+				continue
+			}
+			if own := javaTypeName(s); own == name || strings.HasSuffix(own, "."+name) {
+				found = true
+				out = append(out, javaAllParentNames(s)...)
+			}
+		}
+		if found {
+			return out
+		}
+	}
+	return baseClassesFor(idx, languageOfFile(idx, file), simple, dirOf(file))
+}
+
+// javaNearestCopies leaves out a class that is declared once more, nearer to
+// the file: modules that hold the same sources (guava and android/guava). Two
+// that are equally near stay.
+func javaNearestCopies(file string, types []*core.SymbolRecord) []*core.SymbolRecord {
+	if len(types) < 2 {
+		return types
+	}
+	var out []*core.SymbolRecord
+	for _, t := range types {
+		nearest := true
+		for _, o := range types {
+			if javaTypeName(o) == javaTypeName(t) && javaOnePackage(dirOf(o.FilePath), dirOf(t.FilePath)) &&
+				sharedDirs(file, o.FilePath) > sharedDirs(file, t.FilePath) {
+				nearest = false
+				break
+			}
+		}
+		if nearest {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+// sharedDirs is how many directories two files have in common, from the root.
+func sharedDirs(a, b string) int {
+	n := 0
+	for {
+		x, restA, okA := strings.Cut(a, "/")
+		y, restB, okB := strings.Cut(b, "/")
+		if !okA || !okB || x != y {
+			return n
+		}
+		n, a, b = n+1, restA, restB
+	}
 }
 
 // javaNamedFrom is javaNamed for a name in the code of a method or a
