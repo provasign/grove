@@ -134,6 +134,8 @@ type edgeIndex struct {
 	jsImportAliases  map[string]map[string]string
 	jsReExports      map[string]map[string]struct{}
 	goImportAliases  map[string]map[string]string
+	// ktImportAliases: Kotlin file -> name after `as` -> what it imports.
+	ktImportAliases map[string]map[string]string
 
 	// pySubclasses is the inverse of pyBaseClasses over every indexed
 	// Python class (base name → direct subclass names), built lazily for
@@ -160,6 +162,7 @@ func newEdgeIndex(symbols []core.SymbolRecord) *edgeIndex {
 		jsPackageImports:   make(map[string]map[string]string),
 		jsReExports:        make(map[string]map[string]struct{}),
 		goImportAliases:    make(map[string]map[string]string),
+		ktImportAliases:    make(map[string]map[string]string),
 	}
 	seenPyBinding := map[string]bool{}
 	for i := range symbols {
@@ -224,6 +227,13 @@ func newEdgeIndex(symbols []core.SymbolRecord) *edgeIndex {
 				// The target still belongs to ordinary import scope; the alias
 				// map only supplies the stricter qualifier-to-target binding.
 				idx.fileImports[s.FilePath][target] = struct{}{}
+				continue
+			}
+			if local, target, alias := core.ParseKotlinImportAlias(imp); alias {
+				if idx.ktImportAliases[s.FilePath] == nil {
+					idx.ktImportAliases[s.FilePath] = map[string]string{}
+				}
+				idx.ktImportAliases[s.FilePath][local] = target
 				continue
 			}
 			if strings.Contains(imp, "#") {
@@ -1840,6 +1850,9 @@ func buildDefinesAndImports(symbols []core.SymbolRecord) []core.Edge {
 				continue
 			}
 			if _, reexport := core.ParseJSImportReExport(imp); reexport {
+				continue
+			}
+			if _, _, alias := core.ParseKotlinImportAlias(imp); alias {
 				continue
 			}
 			if strings.Contains(imp, "#") {
@@ -5654,6 +5667,9 @@ func goEmbeddedTypes(body string) []string {
 // Candidates must be type declarations — the byName index also holds
 // constructors, which share their class's name.
 func resolveTypeEdges(idx *edgeIndex, symbol core.SymbolRecord, targetName string, edgeType core.EdgeType, confidence float64) []core.Edge {
+	if symbol.Language == "kotlin" {
+		targetName = kotlinUnaliased(idx, symbol.FilePath, targetName)
+	}
 	simple := targetName
 	qualifier := ""
 	if i := strings.LastIndexByte(simple, '.'); i >= 0 {

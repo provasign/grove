@@ -45,6 +45,7 @@ func (m *javaMentions) typesNamed(symbol *core.SymbolRecord, written string, fil
 	if known, ok := m.named[key]; ok {
 		return known
 	}
+	written = kotlinUnaliased(m.idx, symbol.FilePath, written)
 	simple := javaSimpleName(written)
 	var types []*core.SymbolRecord
 	for _, t := range m.idx.byName[strings.ToLower(simple)] {

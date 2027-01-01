@@ -57,7 +57,31 @@ func javaSaysWhich(idx *edgeIndex, file, name string) bool {
 		return true
 	}
 	for imp := range idx.fileImports[file] {
-		if strings.HasSuffix(imp, "."+first) {
+		if strings.HasSuffix(imp, "."+first) && !kotlinRenamed(idx, file, imp) {
+			return true
+		}
+	}
+	return false
+}
+
+// kotlinUnaliased is a name with what the file imports under its first part:
+// after `import a.b.Flow as JFlow`, JFlow.Publisher is a.b.Flow.Publisher.
+func kotlinUnaliased(idx *edgeIndex, file, name string) string {
+	first, rest, dotted := strings.Cut(name, ".")
+	target, ok := idx.ktImportAliases[file][first]
+	switch {
+	case !ok:
+		return name
+	case dotted:
+		return target + "." + rest
+	}
+	return target
+}
+
+// kotlinRenamed reports whether the file knows an import by another name only.
+func kotlinRenamed(idx *edgeIndex, file, imp string) bool {
+	for _, target := range idx.ktImportAliases[file] {
+		if target == imp {
 			return true
 		}
 	}
@@ -109,7 +133,7 @@ func javaWay(idx *edgeIndex, file, scope, name string, t *core.SymbolRecord) int
 			onDemand = onDemand || javaIsNamed(from+"."+first, head, t) != javaNotNamed
 			continue
 		}
-		if strings.HasSuffix(imp, "."+first) {
+		if strings.HasSuffix(imp, "."+first) && !kotlinRenamed(idx, file, imp) {
 			elsewhere = true
 			if way := javaIsNamed(imp, head, t); imported == javaNotNamed || way != javaNotNamed && way < imported {
 				imported = way

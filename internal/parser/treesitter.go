@@ -553,6 +553,9 @@ func extractImportsFromAST(language string, src []byte) ([]string, bool) {
 		}
 		seen[importPath] = true
 		imports = append(imports, importPath)
+		if key == astkit.LangKotlin && imp.Alias != "" {
+			imports = append(imports, core.KotlinImportAlias(dropComments(language, imp.Alias), importPath))
+		}
 	}
 	if key == astkit.LangPython {
 		// From-import members as "module#name" candidates: a member that

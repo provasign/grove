@@ -8,6 +8,8 @@ package ktrefs
 import (
 	"strings"
 	"unicode"
+
+	"github.com/provasign/grove/internal/core"
 )
 
 // Platform: Kotlin's and the JDK's own packages.
@@ -43,7 +45,18 @@ func Keyer(imports []string) func(callee string) string {
 		if strings.HasSuffix(imp, ".*") || !strings.Contains(imp, ".") {
 			continue
 		}
-		bindings[imp[strings.LastIndex(imp, ".")+1:]] = imp
+		if _, _, renamed := core.ParseKotlinImportAlias(imp); !renamed {
+			bindings[imp[strings.LastIndex(imp, ".")+1:]] = imp
+		}
+	}
+	for _, imp := range imports {
+		// `import a.b.Name as Local`: only Local is bound.
+		if local, full, ok := core.ParseKotlinImportAlias(strings.TrimSpace(imp)); ok && strings.Contains(full, ".") {
+			if name := full[strings.LastIndex(full, ".")+1:]; bindings[name] == full {
+				delete(bindings, name)
+			}
+			bindings[local] = full
+		}
 	}
 	if len(bindings) == 0 {
 		return nil
