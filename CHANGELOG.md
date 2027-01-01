@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- **A Java or Kotlin class has the parent its file names, not every class of that name** (`internal/graph/javanames.go`). `class KqlBaseParser extends Parser`, with `Parser` imported from a library, was linked to each class called `Parser` in the repository, beside the right answer where the compiler had one. The name is now followed as the language does: the classes around it and what they inherit, the imports, the package, the imports on demand. A name that leads nowhere is a library's. The same holds for the constructors that `new X()` and `super(...)` call in Java. Kotlin keeps the outer name of a parent (`Dns.Callback` is not the `Callback` of the package); where its folders do not show the package and the file does not say either, all classes of the name stay possible.
+- **An update redoes what a class inherits when a parent further up changes**, also in files that do not import it.
+- **ResolverVersion bumped**: an existing index is resolved again once.
+
 ## v0.75.2 - 2026-12-31
 
 - **An update of a very large Java or Kotlin repository takes about half the time** (`importedFiles`). To find the files of a package, every file went through every directory. They are looked up now. One edited and one added file in Elasticsearch, without compilers: 211 s before, 115 s now, of which this step was 101 s and is 1.3 s. The index is the same, row for row (7.7 million edges).

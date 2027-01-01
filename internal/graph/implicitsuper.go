@@ -22,15 +22,16 @@ import (
 // picked a sibling file's Builder (and its base) — 35 false
 // `AbstractBuilder()` edges on commons-io.
 func implicitSuperBases(idx *edgeIndex, ctor *core.SymbolRecord) []string {
+	if ctor.Language == "java" {
+		if class := javaClassAround(idx, ctor); class != nil {
+			return javaParentNames(class)
+		}
+	}
 	for _, cls := range idx.byFile[ctor.FilePath] {
 		if cls.Kind != core.KindClass || cls.Name != ctor.ParentSymbol {
 			continue
 		}
-		sig := declHeader(cls)
-		switch ctor.Language {
-		case "java":
-			return uniqueStrings(inheritanceClauseTypes(stripLeadingGenericParams(sig), "extends", "implements"))
-		case "csharp":
+		if ctor.Language == "csharp" {
 			return csBaseClasses(idx, cls.Name, dirOf(cls.FilePath))
 		}
 	}
@@ -48,8 +49,17 @@ func implicitSuperBaseDecl(idx *edgeIndex, ctor *core.SymbolRecord, base string)
 	if i := strings.LastIndexByte(base, '.'); i >= 0 {
 		simple = base[i+1:]
 	}
+	named := idx.byName[strings.ToLower(simple)]
+	if ctor.Language == "java" {
+		if class := javaClassAround(idx, ctor); class != nil {
+			named = javaClassesNamed(idx, class, base)
+			if len(named) == 1 {
+				return named[0]
+			}
+		}
+	}
 	var sameDir, first *core.SymbolRecord
-	for _, cand := range idx.byName[strings.ToLower(simple)] {
+	for _, cand := range named {
 		if cand.Name != simple || cand.Kind != core.KindClass || cand.Language != ctor.Language {
 			continue
 		}

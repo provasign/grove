@@ -127,6 +127,9 @@ func BuildEdgesDeltaMetaWith(prevEdges []core.Edge, prevSymbols, symbols []core.
 	for id := range reachedThroughRemoved(prevSymbols, symbols, changedFiles) {
 		affected[id] = true
 	}
+	for id := range javaHeirCallers(prevSymbols, symbols, changedFiles) {
+		affected[id] = true
+	}
 	for id := range semanticNew {
 		affected[id] = true
 	}

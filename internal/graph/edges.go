@@ -36,6 +36,9 @@ type edgeIndex struct {
 	// javaPackageFiles maps a package path (javaPackageSuffix) to the files
 	// of every directory that has it: src/main and src/test, in any module.
 	javaPackageFiles map[string][]string
+	// javaParents keeps javaInherits: file + "\x00" + class -> the names of
+	// its parents. Written by the parallel call workers.
+	javaParents sync.Map
 
 	// dirFilesLower / dirFilesByBase support O(import-depth) resolution of
 	// package/directory imports: a dir matches an import when the import
@@ -2176,7 +2179,7 @@ func buildExtendsImplements(idx *edgeIndex, symbols []core.SymbolRecord) []core.
 			}
 			text := declHeader(&symbol)
 			for _, raw := range kotlinBaseNames(text) {
-				name, isCtorCall := kotlinBaseNameAndCtor(raw)
+				name, isCtorCall := kotlinBaseWritten(raw)
 				if name == "" {
 					continue
 				}
@@ -3665,7 +3668,7 @@ func resolveSymbolCallEdges(idx *edgeIndex, symbol core.SymbolRecord, sat *inter
 				}
 				cands = ctorsOnly
 				if symbol.Language == "java" {
-					cands = narrowByExplicitImport(idx, &symbol, calleeName, cands)
+					cands = javaConstructorsNamed(idx, &symbol, javaWritten(qualifier, fullChain, calleeName), cands)
 				}
 			}
 			if symbol.Language == "java" {
@@ -4107,8 +4110,20 @@ func resolveSymbolCallEdges(idx *edgeIndex, symbol core.SymbolRecord, sat *inter
 				}
 			}
 			if calleeName == "super()" && symbol.ParentSymbol != "" {
-				for _, base := range constructorBaseClasses(idx, symbol.Language, symbol.ParentSymbol, dirOf(symbol.FilePath)) {
-					targets := constructorTargets(idx, base, scope)
+				bases := constructorBaseClasses(idx, symbol.Language, symbol.ParentSymbol, dirOf(symbol.FilePath))
+				var class *core.SymbolRecord
+				if symbol.Language == "java" {
+					if class = javaClassAround(idx, &symbol); class != nil {
+						bases = javaParentNames(class)
+					}
+				}
+				for _, base := range bases {
+					var targets []*core.SymbolRecord
+					if class != nil {
+						targets = javaConstructorTargets(idx, class, base, scope)
+					} else {
+						targets = constructorTargets(idx, base, scope)
+					}
 					switch symbol.Language {
 					case "java":
 						targets = narrowJavaCall(targets, cs, scope)
@@ -4122,7 +4137,7 @@ func resolveSymbolCallEdges(idx *edgeIndex, symbol core.SymbolRecord, sat *inter
 						// in the caller's own package over same-named
 						// classes elsewhere in a monorepo.
 						for _, cand := range idx.byName["constructor"] {
-							if cand.ParentSymbol == base && cand.Kind == core.KindConstructor &&
+							if cand.ParentSymbol == base && cand.Kind == core.KindConstructor && class == nil &&
 								samePackageRoot(cand.FilePath, symbol.FilePath) {
 								targets = append(targets, cand)
 							}
@@ -4431,9 +4446,13 @@ func resolveSymbolCallEdges(idx *edgeIndex, symbol core.SymbolRecord, sat *inter
 				} else if calleeName == "cls" && symbol.ParentSymbol != "" {
 					ctorName = symbol.ParentSymbol
 				}
-				ctors := constructorTargets(idx, ctorName, scope)
+				var ctors []*core.SymbolRecord
 				if symbol.Language == "java" {
-					ctors = narrowByExplicitImport(idx, &symbol, ctorName, ctors)
+					ctors = javaConstructorTargets(idx, &symbol, javaWritten(qualifier, fullChain, ctorName), scope)
+				} else {
+					ctors = constructorTargets(idx, ctorName, scope)
+				}
+				if symbol.Language == "java" {
 					ctors = filterByArgc(ctors, cs.Argc)
 					if len(ctors) > 1 && len(cs.Args) > 0 {
 						ctors = narrowOverloadsByArgTypes(ctors, cs.Args, javaTypesFor(ctors, cs))
@@ -4978,8 +4997,18 @@ func splitJavaParamGroups(params string) []string {
 // that actually runs. A class without its own constructor inherits one:
 // the base-class chain is walked until a constructor is found.
 func constructorTargets(idx *edgeIndex, calleeName string, scope map[string]struct{}) []*core.SymbolRecord {
+	return constructorsOf(idx, calleeName, idx.byName[strings.ToLower(calleeName)], scope)
+}
+
+// javaConstructorTargets is constructorTargets for a class that from names as
+// written ("Outer.Inner").
+func javaConstructorTargets(idx *edgeIndex, from *core.SymbolRecord, written string, scope map[string]struct{}) []*core.SymbolRecord {
+	return constructorsOf(idx, javaSimpleName(written), javaClassesNamed(idx, from, written), scope)
+}
+
+func constructorsOf(idx *edgeIndex, calleeName string, classes []*core.SymbolRecord, scope map[string]struct{}) []*core.SymbolRecord {
 	var out []*core.SymbolRecord
-	for _, cls := range idx.byName[strings.ToLower(calleeName)] {
+	for _, cls := range classes {
 		if cls.Name != calleeName {
 			continue
 		}
@@ -4990,6 +5019,20 @@ func constructorTargets(idx *edgeIndex, calleeName string, scope map[string]stru
 			continue
 		}
 		out = append(out, classConstructors(idx, cls.Name, cls.FilePath)...)
+		if len(out) == 0 && cls.Language == "java" {
+			for level, class := 0, cls; level < 3 && class != nil && len(out) == 0; level++ {
+				from := class
+				class = nil
+				for _, name := range javaParentNames(from) {
+					for _, base := range javaClassesNamed(idx, from, name) {
+						class = base
+						out = append(out, classConstructors(idx, base.Name, base.FilePath)...)
+						break
+					}
+				}
+			}
+			continue
+		}
 		if len(out) == 0 {
 			bases := baseClassesFor(idx, languageOfFile(idx, cls.FilePath), cls.Name, dirOf(cls.FilePath))
 			for level := 0; level < 3 && len(bases) > 0 && len(out) == 0; level++ {
@@ -5512,6 +5555,13 @@ func kotlinBaseNames(text string) []string {
 // the syntactic marker for Kotlin's superclass — every other entry in the
 // list is an interface).
 func kotlinBaseNameAndCtor(raw string) (name string, isCtorCall bool) {
+	written, isCtorCall := kotlinBaseWritten(raw)
+	return javaSimpleName(written), isCtorCall
+}
+
+// kotlinBaseWritten is kotlinBaseNameAndCtor with what stands before the name:
+// Dns.Callback is not the Callback of the package.
+func kotlinBaseWritten(raw string) (name string, isCtorCall bool) {
 	raw = strings.TrimSpace(raw)
 	isCtorCall = strings.ContainsRune(raw, '(')
 	if i := strings.IndexByte(raw, '('); i >= 0 {
@@ -5520,11 +5570,7 @@ func kotlinBaseNameAndCtor(raw string) (name string, isCtorCall bool) {
 	if i := strings.IndexByte(raw, '<'); i >= 0 {
 		raw = raw[:i]
 	}
-	raw = strings.TrimSpace(raw)
-	if i := strings.LastIndexByte(raw, '.'); i >= 0 {
-		raw = raw[i+1:]
-	}
-	return raw, isCtorCall
+	return strings.TrimSpace(raw), isCtorCall
 }
 
 // objcSuperclassRe captures the single superclass name of an
@@ -5670,6 +5716,9 @@ func resolveTypeEdges(idx *edgeIndex, symbol core.SymbolRecord, targetName strin
 			}
 			cands = inPkg
 		}
+	}
+	if symbol.Language == "java" || symbol.Language == "kotlin" {
+		cands = javaNamedFrom(idx, &symbol, targetName, cands)
 	}
 	var local []*core.SymbolRecord
 	for _, c := range cands {
