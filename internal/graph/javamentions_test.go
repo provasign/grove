@@ -58,6 +58,7 @@ func TestJavaSignatureInCopiedModules(t *testing.T) {
 		"lib/src/p/b/Use.java":         "package p.b;\nclass Use { void f(Set s) { } }\n",
 		"android/lib/src/p/b/Set.java": "package p.b;\npublic class Set { }\n",
 		"android/lib/src/p/b/Use.java": "package p.b;\nclass Use { void f(Set s) { } }\n",
+		"kids/src/p/b/SetKid.java":     "package p.b;\nclass SetKid extends Set { }\n",
 		"tests/src/p/b/SetTest.java":   "package p.b;\nclass SetTest { void g(Set s) { } }\n",
 	})
 	edges := BuildEdges(symbols)
@@ -93,6 +94,20 @@ func TestJavaSignatureInCopiedModules(t *testing.T) {
 		Type: core.EdgeUsesType, Confidence: 0.94, Source: core.EvidenceSourceNative}
 	if got := count(mergeEdges(edges, []core.Edge{found}), "tests/"); strings.Join(got, " ") != "lib/src/p/b/Set.java" {
 		t.Errorf("with the compiler's answer the test uses %v", got)
+	}
+	parents := func(edges []core.Edge) int {
+		n := 0
+		for _, e := range edges {
+			if e.Type == core.EdgeExtends && strings.HasPrefix(e.From, "kids/") {
+				n++
+			}
+		}
+		return n
+	}
+	parent := found
+	parent.From, parent.Type = id("kids/src/p/b/SetKid.java", "SetKid"), core.EdgeExtends
+	if before, after := parents(edges), parents(mergeEdges(edges, []core.Edge{parent})); before != 2 || after != 1 {
+		t.Errorf("the heir has %d parents, %d with the compiler's answer; want 2 and 1", before, after)
 	}
 }
 

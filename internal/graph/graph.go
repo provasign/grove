@@ -332,6 +332,16 @@ func mergeEdges(base, enriched []core.Edge) []core.Edge {
 	// prism map and arch (2026-11-22). In Java the type itself has to be the
 	// one javac found: modules hold copies of a class, and one file several
 	// local classes of a name.
+	// That holds for its parents as well, apart from what it only uses.
+	typeKey := func(e core.Edge) (string, bool) {
+		switch e.Type {
+		case core.EdgeUsesType:
+			return e.From, goSymbolID(e.From) || javaSymbolID(e.From)
+		case core.EdgeExtends, core.EdgeImplements:
+			return "parent\x00" + e.From, javaSymbolID(e.From)
+		}
+		return "", false
+	}
 	typePlace := func(from, to string) string {
 		if javaSymbolID(from) {
 			return to
@@ -342,13 +352,14 @@ func mergeEdges(base, enriched []core.Edge) []core.Edge {
 	typeDirs := map[string]map[string]map[string]bool{}
 	for _, k := range ordered {
 		e := byKey[k]
-		if e.Type != core.EdgeUsesType || e.Source != core.EvidenceSourceNative || !goSymbolID(e.From) && !javaSymbolID(e.From) {
+		from, ok := typeKey(e)
+		if !ok || e.Source != core.EvidenceSourceNative {
 			continue
 		}
-		byName := typeDirs[e.From]
+		byName := typeDirs[from]
 		if byName == nil {
 			byName = map[string]map[string]bool{}
-			typeDirs[e.From] = byName
+			typeDirs[from] = byName
 		}
 		name := calleeNameOf(e.To)
 		if byName[name] == nil {
@@ -357,7 +368,11 @@ func mergeEdges(base, enriched []core.Edge) []core.Edge {
 		byName[name][typePlace(e.From, e.To)] = true
 	}
 	typeRuledOut := func(e core.Edge) bool {
-		dirs := typeDirs[e.From][calleeNameOf(e.To)]
+		from, ok := typeKey(e)
+		if !ok {
+			return false
+		}
+		dirs := typeDirs[from][calleeNameOf(e.To)]
 		if dirs == nil {
 			return false
 		}
@@ -432,7 +447,7 @@ func mergeEdges(base, enriched []core.Edge) []core.Edge {
 			}
 			continue
 		}
-		if e.Type == core.EdgeUsesType && e.Source != core.EvidenceSourceNative && typeRuledOut(e) {
+		if e.Source != core.EvidenceSourceNative && typeRuledOut(e) {
 			continue
 		}
 		out = append(out, e)
