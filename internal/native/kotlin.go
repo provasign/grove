@@ -1159,6 +1159,9 @@ func (f *ktFile) memberName(owner, name string, call, write bool) string {
 }
 
 func ktAccessors(name string, write bool) []string {
+	if name == "" {
+		return nil // x.`` while somebody is typing
+	}
 	up := strings.ToUpper(name[:1]) + name[1:]
 	if write {
 		if strings.HasPrefix(name, "is") && len(name) > 2 {

@@ -126,16 +126,25 @@ func parseTypeParams(s string, i int) ([]jTParam, int) {
 // typeParams: a class's type parameters, an inner class's after its outer
 // class's.
 func (cp *jvmClasspath) typeParams(class string) []jTParam {
-	c := cp.class(class)
-	if c == nil {
-		return nil
+	var own [][]jTParam // innermost first
+	seen := map[string]bool{}
+	// A class file can name any other as its outer class, one that names it
+	// back included.
+	for class != "" && !seen[class] {
+		seen[class] = true
+		c := cp.class(class)
+		if c == nil {
+			break
+		}
+		params, _ := parseTypeParams(c.sig, 0)
+		own = append(own, params)
+		class = c.innerOf
 	}
 	var out []jTParam
-	if c.innerOf != "" && c.innerOf != class {
-		out = cp.typeParams(c.innerOf)
+	for i := len(own) - 1; i >= 0; i-- {
+		out = append(out, own[i]...)
 	}
-	own, _ := parseTypeParams(c.sig, 0)
-	return append(out, own...)
+	return out
 }
 
 // supertypes: a class's superclass and interfaces, with the type arguments

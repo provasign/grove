@@ -700,7 +700,7 @@ func (i *Indexer) indexWithOptions(ctx context.Context, root string, opts Option
 						outcomes[idx] = parseOutcome{err: err}
 						continue
 					}
-					symbols, parseErr := i.parser.ExtractFile(tasks[idx].absPath, root)
+					symbols, parseErr := i.extractGuarded(tasks[idx].absPath, root)
 					outcomes[idx] = parseOutcome{symbols: symbols, err: parseErr}
 					if n := parsed.Add(1); n&255 == 0 {
 						prog.progressAsync(fmt.Sprintf("%d/%d changed files parsed", n, len(tasks)))
@@ -2043,4 +2043,15 @@ func staleCompleted(completed map[string]bool, unavailable []string, changed map
 		}
 	}
 	return out
+}
+
+// extractGuarded reads one file's symbols. A panic on what is in it is an
+// error for that file, not the end of the process.
+func (i *Indexer) extractGuarded(path, root string) (symbols []core.SymbolRecord, err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			symbols, err = nil, fmt.Errorf("internal error: %v", p)
+		}
+	}()
+	return i.parser.ExtractFile(path, root)
 }

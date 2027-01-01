@@ -38,9 +38,6 @@ jobs:
         with:
           name: grove-linux-${{ matrix.goarch }}
           path: dist/
-      - uses: softprops/action-gh-release@v2
-        with:
-          files: dist/*
 
   build-linux-musl:
     # Fully static linux/amd64 binary (musl): runs on any glibc version and
@@ -69,9 +66,6 @@ jobs:
         with:
           name: grove-linux-amd64-musl
           path: dist/
-      - uses: softprops/action-gh-release@v2
-        with:
-          files: dist/*
 
   build-darwin:
     name: Build darwin/${{ matrix.goarch }}
@@ -100,9 +94,6 @@ jobs:
         with:
           name: grove-darwin-${{ matrix.goarch }}
           path: dist/
-      - uses: softprops/action-gh-release@v2
-        with:
-          files: dist/*
 
   build-windows:
     name: Build windows/amd64
@@ -125,13 +116,12 @@ jobs:
         with:
           name: grove-windows-amd64
           path: dist/
-      - uses: softprops/action-gh-release@v2
-        with:
-          files: dist/*
 
   release-meta:
     name: Checksums + install scripts
-    needs: [build-linux, build-darwin, build-windows]
+    # Everything is published here and at once: no binary is there before its
+    # checksum, and none at all when one of the builds fails.
+    needs: [build-linux, build-linux-musl, build-darwin, build-windows]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5

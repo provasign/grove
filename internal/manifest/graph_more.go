@@ -204,6 +204,9 @@ func (g *graphScan) cargoGraph(dir, scope string) {
 		for _, d := range c.deps {
 			// "name", "name version" or "name version (source)".
 			parts := strings.Fields(d)
+			if len(parts) == 0 {
+				continue
+			}
 			cands := byName[parts[0]]
 			if len(parts) >= 2 {
 				var m []crate

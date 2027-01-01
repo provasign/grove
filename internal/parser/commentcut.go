@@ -33,7 +33,7 @@ type brokenParse struct {
 func parseBrokenCFamily(ctx context.Context, eng *astkit.Engine, key astkit.LanguageKey, language string, src, text, live []byte, branches bool) *brokenParse {
 	cuts := cFamilyCommentCuts(language, live)
 	cutSrc, cutLive := cuts.apply(src), cuts.apply(live)
-	tree, err := eng.Parse(ctx, key, cutSrc)
+	tree, err := parseTree(ctx, eng, key, cutSrc)
 	if err != nil || tree == nil {
 		return nil
 	}
@@ -45,7 +45,7 @@ func parseBrokenCFamily(ctx context.Context, eng *astkit.Engine, key astkit.Lang
 	if alt == nil {
 		return best
 	}
-	altTree, err := eng.Parse(ctx, key, alt)
+	altTree, err := parseTree(ctx, eng, key, alt)
 	if err != nil || altTree == nil {
 		return best
 	}

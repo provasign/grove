@@ -631,6 +631,7 @@ func resolvedCargo(root, dir, scope string) []Resolved {
 		for _, d := range p.arrays["dependencies"] {
 			parts := strings.Fields(d)
 			switch {
+			case len(parts) == 0:
 			case len(parts) >= 2:
 				direct[parts[0]+" "+parts[1]] = true
 			case len(versions[parts[0]]) == 1:

@@ -27,6 +27,7 @@ import (
 	"github.com/provasign/grove/internal/manifest"
 	"github.com/provasign/grove/internal/regular"
 	"runtime"
+	"runtime/debug"
 	"sort"
 	"sync"
 )
@@ -812,8 +813,16 @@ func goSemanticEdges(ctx context.Context, root string, files []string, symbols [
 					continue
 				}
 				u := units[di]
-				e, d, pkg, typeErr, err := goSemanticPackageEdges(root, u.pkgPath, u.dir, u.files, symbolIdx, pkgDirsByImport, projectImporter)
-				outcomes[di] = dirOutcome{edges: e, decls: d, pkg: pkg, typeErr: typeErr, err: err}
+				func() {
+					// See guarded; a worker has to recover for itself.
+					defer func() {
+						if p := recover(); p != nil {
+							outcomes[di] = dirOutcome{err: fmt.Errorf("internal error: %v%s", p, panicSite(debug.Stack()))}
+						}
+					}()
+					e, d, pkg, typeErr, err := goSemanticPackageEdges(root, u.pkgPath, u.dir, u.files, symbolIdx, pkgDirsByImport, projectImporter)
+					outcomes[di] = dirOutcome{edges: e, decls: d, pkg: pkg, typeErr: typeErr, err: err}
+				}()
 			}
 		}()
 	}

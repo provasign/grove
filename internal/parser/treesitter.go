@@ -37,7 +37,7 @@ func parseTimeout(n int) time.Duration {
 func parseWithin(eng *astkit.Engine, key astkit.LanguageKey, src []byte) (*sitter.Tree, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), parseTimeout(len(src)))
 	defer cancel()
-	return eng.Parse(ctx, key, src)
+	return parseTree(ctx, eng, key, src)
 }
 
 var (
@@ -109,7 +109,7 @@ func (e *Engine) ParseTree(language string, src []byte) error {
 	eng, _ := bridge()
 	ctx, cancel := context.WithTimeout(context.Background(), parseTimeout(len(src)))
 	defer cancel()
-	tree, err := eng.Parse(ctx, key, src)
+	tree, err := parseTree(ctx, eng, key, src)
 	if err != nil {
 		return err
 	}
@@ -185,7 +185,7 @@ func extractASTSymbols(language, filePath, blobSHA string, src []byte, fileImpor
 			src = blanked
 		}
 	}
-	tree, err := eng.Parse(ctx, key, src)
+	tree, err := parseTree(ctx, eng, key, src)
 	if err != nil {
 		return nil, false, false, nil
 	}
@@ -223,7 +223,7 @@ func extractASTSymbols(language, filePath, blobSHA string, src []byte, fileImpor
 			// is kept, line numbers untouched); keep it only when it
 			// parses cleaner.
 			if alt := blankPreprocessorBranches(src); alt != nil {
-				if altTree, err := eng.Parse(ctx, key, alt); err == nil && altTree != nil {
+				if altTree, err := parseTree(ctx, eng, key, alt); err == nil && altTree != nil {
 					if altErrs := countErrorNodes(altTree.RootNode()); altErrs < countErrorNodes(tree.RootNode()) {
 						tree.Close()
 						tree, src = altTree, alt
@@ -515,7 +515,7 @@ func extractImportsFromAST(language string, src []byte) ([]string, bool) {
 	eng, reg := bridge()
 	ctx, cancel := context.WithTimeout(context.Background(), parseTimeout(len(src)))
 	defer cancel()
-	tree, err := eng.Parse(ctx, key, src)
+	tree, err := parseTree(ctx, eng, key, src)
 	if err != nil || (tree == nil && !reg.TextCapable(key)) {
 		return nil, false
 	}
@@ -1115,17 +1115,13 @@ func nextCodeLine(lines []string, i int) string {
 	return ""
 }
 
-func countErrorNodes(n *sitter.Node) int {
-	if n == nil {
-		return 0
-	}
+func countErrorNodes(root *sitter.Node) int {
 	c := 0
-	if n.Type() == "ERROR" || n.IsMissing() {
-		c++
-	}
-	for i := 0; i < int(n.ChildCount()); i++ {
-		c += countErrorNodes(n.Child(i))
-	}
+	eachNode(root, func(n *sitter.Node) { // before the depth of the tree is checked
+		if n.Type() == "ERROR" || n.IsMissing() {
+			c++
+		}
+	})
 	return c
 }
 

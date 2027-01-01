@@ -1,5 +1,27 @@
 # Changelog
 
+## v0.75.5 - 2027-01-01
+
+Security and crashes. **If you index repositories you do not trust, please update.** An index is not rebuilt.
+
+- **Untrusted mode runs nothing that `.git/config` names.** git runs the program in `core.fsmonitor` on a mere `git ls-files`, which Grove used, and on the `git status` that `go list` makes for a main package. An unpacked archive or a shared checkout brings its `.git/config` along.
+- **Untrusted mode holds for every spelling of the repository's path.** It was recorded for the path as given. Opened by a relative path or through a symbolic link, the repository was analyzed as a trusted one.
+- **Untrusted mode starts no C compiler.** `go list -export` compiled the repository's cgo packages.
+- **`go env` is asked outside the repository**, with the installed toolchain and without the user's environment. Inside it, a `toolchain` line in `go.mod` made the go command download another one.
+- **Nothing is read or written through a link in `.grove`, or through `.grove` as a link.** git stores symbolic links, so a clone could bring one. Grove changed the permissions of the folder it led to, removed `home` and `go-build` in it, and wrote its files there. A repository like that is not opened, and the message says which link to remove. Whoever keeps `.grove` on another disk through a link has to change that.
+- **An index that the repository has committed is not used in untrusted mode.** Its author decided what it said.
+- **A link to a file that is left out is left out.** `settings.py -> .env` had the values of `.env` in the index. The same for ignored files and for `.git`.
+- **References and uses of fields are searched in the files the index reads.** The scans a query makes also read ignored files and links that led out of the repository, and hung on a named pipe.
+- **The commit an index notes is a commit.** `.git`, as a file, could lead to any file of the user's, whose text was then stored in its place.
+- **A `//line` comment in Go no longer decides which file is opened.** Calls in generated code now have the line they are on, not the one in the grammar. An index that has such code gets them when the file changes, or with `--force`.
+- **Tokens in lockfile keys are taken out.** `lib@git+https://user:TOKEN@host/...` in a pnpm or Bun lockfile was split at the last `@`, and the token ended up in the package's name. Also taken out: `jwt`, `sas` and `authorization` parameters, `_authToken`, tokens after `#` and `;`, and those in the notes on unlocked build files.
+- **A NuGet package name cannot leave the packages folder.**
+- **A crafted or unfinished file no longer ends the process**: strings nested 1,000 deep in Kotlin, an empty name in backticks (`x.` and two backticks, as an editor has it while you type), a blank dependency in `Cargo.lock`, a broken .NET assembly, two class files that name each other as the outer class, and deeply nested code in a references query. A panic in one analyzer is now that analyzer's failure, which the index reports, and the others run.
+- **A `.gitignore` rule with many `**/` is matched at once.** One with fourteen took a minute for a single file.
+- **The installers refuse a download they cannot verify.** On Windows a wrong checksum was printed as "no checksums" and the file installed. Both installers went on without a checksum file.
+- **A release appears with its checksums, and only when every build succeeded.**
+- **`THREAT_MODEL.md` says what indexing runs.** It claimed that ordinary indexing runs no code of the repository. In the default, trusted mode it does, as a build would.
+
 ## v0.75.4 - 2027-01-01
 
 - **A type in a Java or Kotlin signature is the one its file names** (`internal/graph/javamentions.go`). Each name in a signature was linked to every class of that name in the files that are imported: `Request` to dozens of them, also where the file imports one from a library and where it is a type parameter (`<Request extends ActionRequest>`). In v0.75.3 parents and constructors were put right; this is the same for `uses-type`, so change impact on a class no longer lists the users of another one. Of a class that two modules declare the nearest is meant.

@@ -281,3 +281,26 @@ func TestNameEnd(t *testing.T) {
 		}
 	}
 }
+
+// A Cargo.lock dependency entry that is blank panics.
+func TestCargoLockBlankDependency(t *testing.T) {
+	root := t.TempDir()
+	write(t, filepath.Join(root, "Cargo.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\n")
+	write(t, filepath.Join(root, "Cargo.lock"), "version = 3\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\n \" \",\n]\n")
+	func() {
+		defer func() {
+			if p := recover(); p != nil {
+				t.Errorf("ScanResolved panicked: %v", p)
+			}
+		}()
+		ScanResolved(root)
+	}()
+	func() {
+		defer func() {
+			if p := recover(); p != nil {
+				t.Errorf("ScanGraphRepository panicked: %v", p)
+			}
+		}()
+		ScanGraphRepository(root)
+	}()
+}

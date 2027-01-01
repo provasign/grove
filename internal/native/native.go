@@ -408,7 +408,7 @@ func AnalyzeChangedFiles(ctx context.Context, root string, symbols []core.Symbol
 		if cfg.OnPass != nil {
 			cfg.OnPass(analyzer.Name(), len(reqFiles), full)
 		}
-		result := analyzer.Analyze(runCtx, req)
+		result := guarded(runCtx, analyzer, req)
 		timedOut := errors.Is(runCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil
 		cancel()
 		mode := "incremental"
