@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"testing"
@@ -65,7 +66,8 @@ func TestLinkedFolderIsLeftAlone(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(victim, "grove.db")); err == nil {
 		t.Errorf("the index database was written there")
 	}
-	if info.Mode().Perm() != 0o755 {
+	// Windows has no such permissions: every folder reads as 0777.
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o755 {
 		t.Errorf("its mode was changed from 0755 to %v", info.Mode().Perm())
 	}
 }
