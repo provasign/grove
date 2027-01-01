@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.75.3 - 2026-12-31
 
 - **A Java or Kotlin class has the parent its file names, not every class of that name** (`internal/graph/javanames.go`). `class KqlBaseParser extends Parser`, with `Parser` imported from a library, was linked to each class called `Parser` in the repository, beside the right answer where the compiler had one. The name is now followed as the language does: the classes around it and what they inherit, the imports, the package, the imports on demand. A name that leads nowhere is a library's. The same holds for the constructors that `new X()` and `super(...)` call in Java. Kotlin keeps the outer name of a parent (`Dns.Callback` is not the `Callback` of the package); where its folders do not show the package and the file does not say either, all classes of the name stay possible.
 - **The subclasses a sealed Java type permits are not its parents.** In `sealed interface IntBlock extends Block permits IntArrayBlock` the link went the wrong way round, and the one to `Block` was missing. A bound in type arguments (`implements Iterable<? extends Entry>`) is not a parent either.
