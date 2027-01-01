@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.75.6 - 2027-01-01
+
+Change impact on a class that two modules each have a copy of. An index is not rebuilt.
+
+- **A copy can be picked by its file.** A scope matched every path that contains it, so `guava/X.java` also meant `android/guava/X.java` and the first copy could not be chosen. A scope that is a file's own path now means that file.
+
 ## v0.75.5 - 2027-01-01
 
 Security and crashes. **If you index repositories you do not trust, please update.** An index is not rebuilt.

@@ -1936,7 +1936,17 @@ func filterByParamTypes(cands []core.SymbolRecord, params []string) []core.Symbo
 // declared in separate files: a containment edge to the member in a matching
 // file is evidence for its owner; matching the type name alone is not.
 func (g *CodeGraph) seedInFileLocked(id, methodName, file string) bool {
-	if file == "" || strings.Contains(g.symbols[id].FilePath, file) {
+	if file == "" || g.symbols[id].FilePath == file {
+		return true
+	}
+	if strings.Contains(g.symbols[id].FilePath, file) {
+		// A scope that is the file of a namesake means that file only:
+		// guava/X.java is also the end of android/guava/X.java.
+		for _, other := range g.idsNamed(g.symbols[id].Name) {
+			if g.symbols[other].FilePath == file {
+				return false
+			}
+		}
 		return true
 	}
 	// Go methods and C/C++ out-of-line definitions live outside the type's
