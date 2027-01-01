@@ -70,6 +70,9 @@ func (e *Engine) ExtractContent(relPath string, content []byte) ([]core.SymbolRe
 
 	src := string(content)
 	imports := extractImports(language, src)
+	if pkg := javaPackageElsewhere(language, relPath, src); pkg != "" {
+		imports = append(imports, core.JavaPackage(pkg))
+	}
 	symbols := extractSymbols(language, relPath, blobSHA, src, imports)
 	if language == "cobol" && len(symbols) == 0 {
 		// A COBOL file that yields no symbols must still be resolvable as a
@@ -247,6 +250,27 @@ func FileBlobSHA(path string) (string, error) {
 		return "", err
 	}
 	return sha1Hex(content), nil
+}
+
+var javaPackageDecl = regexp.MustCompile(`(?m)^\s*package\s+([\pL_$][\pL\pN_$.]*)\s*;`)
+
+// javaPackageElsewhere is the package a Java file declares where its
+// directory does not end with it, "" where it does.
+func javaPackageElsewhere(language, relPath, src string) string {
+	if language != "java" {
+		return ""
+	}
+	elsewhere := func(text string) string {
+		m := javaPackageDecl.FindStringSubmatch(text)
+		if m == nil || strings.HasSuffix("/"+filepath.ToSlash(filepath.Dir(relPath)), "/"+strings.ReplaceAll(m[1], ".", "/")) {
+			return ""
+		}
+		return m[1]
+	}
+	if elsewhere(src) == "" {
+		return ""
+	}
+	return elsewhere(textmask.Mask(language, src)) // not what a comment says
 }
 
 // extractImports returns the list of import paths declared in the file.

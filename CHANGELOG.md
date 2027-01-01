@@ -5,6 +5,7 @@
 - **A type in a Java or Kotlin signature is the one its file names** (`internal/graph/javamentions.go`). Each name in a signature was linked to every class of that name in the files that are imported: `Request` to dozens of them, also where the file imports one from a library and where it is a type parameter (`<Request extends ActionRequest>`). In v0.75.3 parents and constructors were put right; this is the same for `uses-type`, so change impact on a class no longer lists the users of another one. Of a class that two modules declare the nearest is meant.
 - **What javac found for a name rules out other guesses for it**, as for Go, for uses and for parents: a class whose parent two modules declare keeps the one that is meant.
 - **A Java name inherited through `Outer.Base` is found**, whatever other classes are called `Base`.
+- **A Java file whose folder is not that of its package goes by what it declares** (`internal/core/javapackage.go`). Elasticsearch generates five classes of `org.elasticsearch.compute` into `org/elasticsearch/xpack/compute`. Without the compiler, v0.75.3 no longer found their parent, and calls to such a class through an import were missing before that.
 - **A Kotlin import renamed with `as` is known by that name only**, for parents, uses and library references. An import goes before a class of the same name in the file.
 - **ExtractorVersion and ResolverVersion bumped**: an existing index rebuilds once.
 

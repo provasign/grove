@@ -64,7 +64,7 @@ func (m *javaMentions) typesNamed(symbol *core.SymbolRecord, written string, fil
 	}
 	types = javaNamed(m.idx, symbol.FilePath, scope, written, types)
 	if symbol.Language == "java" {
-		types = javaNearestCopies(symbol.FilePath, types)
+		types = javaNearestCopies(m.idx, symbol.FilePath, types)
 	}
 	m.named[key] = types
 	return types

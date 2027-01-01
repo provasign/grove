@@ -136,6 +136,9 @@ type edgeIndex struct {
 	goImportAliases  map[string]map[string]string
 	// ktImportAliases: Kotlin file -> name after `as` -> what it imports.
 	ktImportAliases map[string]map[string]string
+	// javaPackageDir: Java file that lies elsewhere than its package says ->
+	// the directory it would be in (see javaDir).
+	javaPackageDir map[string]string
 
 	// pySubclasses is the inverse of pyBaseClasses over every indexed
 	// Python class (base name → direct subclass names), built lazily for
@@ -163,6 +166,7 @@ func newEdgeIndex(symbols []core.SymbolRecord) *edgeIndex {
 		jsReExports:        make(map[string]map[string]struct{}),
 		goImportAliases:    make(map[string]map[string]string),
 		ktImportAliases:    make(map[string]map[string]string),
+		javaPackageDir:     make(map[string]string),
 	}
 	seenPyBinding := map[string]bool{}
 	for i := range symbols {
@@ -236,6 +240,10 @@ func newEdgeIndex(symbols []core.SymbolRecord) *edgeIndex {
 				idx.ktImportAliases[s.FilePath][local] = target
 				continue
 			}
+			if pkg, declared := core.ParseJavaPackage(imp); declared {
+				idx.javaPackageDir[s.FilePath] = javaUsualRoot + strings.ReplaceAll(pkg, ".", "/")
+				continue
+			}
 			if strings.Contains(imp, "#") {
 				continue // Python from-import member: validated below
 			}
@@ -263,17 +271,25 @@ func newEdgeIndex(symbols []core.SymbolRecord) *edgeIndex {
 	for _, f := range sortedFileKeys(idx.byFile) {
 		d := dirOf(f)
 		idx.dirToFiles[d] = append(idx.dirToFiles[d], f)
+		named := f // the path an import leads to
+		if usual, ok := idx.javaPackageDir[f]; ok {
+			d, named = usual, usual+"/"+baseOf(f)
+		}
 		if dLower := strings.ToLower(d); dLower != "" && dLower != "." {
 			idx.dirFilesLower[dLower] = append(idx.dirFilesLower[dLower], f)
 			idx.dirFilesByBase[baseOf(dLower)] = append(idx.dirFilesByBase[baseOf(dLower)], f)
 		}
-		idx.importPathToFiles[strings.ToLower(trimExt(f))] = append(idx.importPathToFiles[strings.ToLower(trimExt(f))], f)
+		idx.importPathToFiles[strings.ToLower(trimExt(named))] = append(idx.importPathToFiles[strings.ToLower(trimExt(named))], f)
 		idx.baseToFiles[strings.ToLower(baseNameNoExt(f))] = append(idx.baseToFiles[strings.ToLower(baseNameNoExt(f))], f)
 	}
 	for d, files := range idx.dirToFiles { // read as a set, so in any order
 		if pkg, ok := javaPackageSuffix(d); ok {
 			idx.javaPackageFiles[pkg] = append(idx.javaPackageFiles[pkg], files...)
 		}
+	}
+	for f, d := range idx.javaPackageDir {
+		pkg := strings.TrimPrefix(d, javaUsualRoot)
+		idx.javaPackageFiles[pkg] = append(idx.javaPackageFiles[pkg], f)
 	}
 	idx.pathSuffix = segmentSuffixIndex(idx.importPathToFiles)
 	idx.dirSuffix = segmentSuffixIndex(idx.dirFilesLower)
@@ -1290,7 +1306,7 @@ func (idx *edgeIndex) importedFiles(fromFile string) map[string]struct{} {
 		// (src/main/kotlin, src/test/kotlin) is the same shape, so
 		// javaPackageSuffix also matches a "kotlin" source-root segment.
 		if lang == "java" || lang == "kotlin" {
-			if pkg, ok := javaPackageSuffix(fromDir); ok {
+			if pkg, ok := javaPackageSuffix(idx.javaDir(fromFile)); ok {
 				// Looked up, not searched for: going through every directory
 				// for every file took 48 of the 79 seconds of a one-file
 				// update of Elasticsearch.
@@ -1486,7 +1502,7 @@ func (idx *edgeIndex) importedFiles(fromFile string) map[string]struct{} {
 		if lang == "java" && strings.HasSuffix(impNorm, ".*") {
 			pkgPath := strings.ReplaceAll(strings.TrimSuffix(impNorm, ".*"), ".", "/")
 			for _, f := range idx.dirFilesByBase[baseOf(pkgPath)] {
-				d := strings.ToLower(dirOf(f))
+				d := strings.ToLower(idx.javaDir(f))
 				if (d == pkgPath || strings.HasSuffix(d, "/"+pkgPath)) && f != fromFile {
 					out[f] = struct{}{}
 				}
@@ -1853,6 +1869,9 @@ func buildDefinesAndImports(symbols []core.SymbolRecord) []core.Edge {
 				continue
 			}
 			if _, _, alias := core.ParseKotlinImportAlias(imp); alias {
+				continue
+			}
+			if _, declared := core.ParseJavaPackage(imp); declared {
 				continue
 			}
 			if strings.Contains(imp, "#") {

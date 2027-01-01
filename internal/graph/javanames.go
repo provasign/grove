@@ -97,7 +97,7 @@ func javaWay(idx *edgeIndex, file, scope, name string, t *core.SymbolRecord) int
 	first, rest, dotted := strings.Cut(name, ".")
 	if dotted && !isUpperIdent(first) {
 		// Written out from its package.
-		return javaIsNamed(name, own, t)
+		return javaIsNamed(idx, name, own, t)
 	}
 	// head is the type that the first part of the name has to lead to.
 	head := own
@@ -132,12 +132,12 @@ func javaWay(idx *edgeIndex, file, scope, name string, t *core.SymbolRecord) int
 	for imp := range idx.fileImports[file] {
 		imp = strings.TrimPrefix(imp, "static ")
 		if from, ok := strings.CutSuffix(imp, ".*"); ok {
-			onDemand = onDemand || javaIsNamed(from+"."+first, head, t) != javaNotNamed
+			onDemand = onDemand || javaIsNamed(idx, from+"."+first, head, t) != javaNotNamed
 			continue
 		}
 		if strings.HasSuffix(imp, "."+first) && !kotlinRenamed(idx, file, imp) {
 			elsewhere = true
-			if way := javaIsNamed(imp, head, t); imported == javaNotNamed || way != javaNotNamed && way < imported {
+			if way := javaIsNamed(idx, imp, head, t); imported == javaNotNamed || way != javaNotNamed && way < imported {
 				imported = way
 			}
 		}
@@ -145,13 +145,13 @@ func javaWay(idx *edgeIndex, file, scope, name string, t *core.SymbolRecord) int
 	if elsewhere {
 		return imported // the import says which one
 	}
-	dir := dirOf(t.FilePath)
+	dir := idx.javaDir(t.FilePath)
 	switch {
-	case in == "" && javaOnePackage(dirOf(file), dir):
+	case in == "" && javaOnePackage(idx.javaDir(file), dir):
 		return javaSamePackage
 	case onDemand:
 		return javaOnDemand
-	case in == "" && (javaFlat(dir) || javaFlat(dirOf(file))):
+	case in == "" && (javaFlat(dir) || javaFlat(idx.javaDir(file))):
 		return javaLayoutFlat
 	}
 	return javaNotNamed
@@ -179,13 +179,13 @@ func javaScopeOf(qualified string) string {
 // javaIsNamed says whether full ("a.b.Outer.Inner") is the type own
 // ("Outer.Inner"): javaImported where its directory ends with that package,
 // javaLayoutFlat where the directory does not say.
-func javaIsNamed(full, own string, t *core.SymbolRecord) int {
+func javaIsNamed(idx *edgeIndex, full, own string, t *core.SymbolRecord) int {
 	pkg, ok := strings.CutSuffix(full, "."+own)
 	if !ok {
 		return javaNotNamed
 	}
 	pkg = strings.ReplaceAll(pkg, ".", "/")
-	dir := dirOf(t.FilePath)
+	dir := idx.javaDir(t.FilePath)
 	switch {
 	case javaDirIs(dir, pkg):
 		return javaImported
@@ -207,6 +207,20 @@ func kotlinSubfolder(dir string) string {
 		}
 	}
 	return dir
+}
+
+// javaUsualRoot is where the directory of a declared package starts.
+const javaUsualRoot = "src/main/java/"
+
+// javaDir is the directory that says which package a file is of: its own, or
+// where the file says another package, the one it would usually be in.
+// Elasticsearch generates classes of org.elasticsearch.compute into
+// org/elasticsearch/xpack/compute, and they lost their parents in it.
+func (idx *edgeIndex) javaDir(file string) string {
+	if dir, ok := idx.javaPackageDir[file]; ok {
+		return dir
+	}
+	return dirOf(file)
 }
 
 func javaDirIs(dir, pkg string) bool { return dir == pkg || strings.HasSuffix(dir, "/"+pkg) }
@@ -309,7 +323,7 @@ func javaParentsOfNamed(idx *edgeIndex, file, name string) []string {
 // javaNearestCopies leaves out a class that is declared once more, nearer to
 // the file: modules that hold the same sources (guava and android/guava). Two
 // that are equally near stay.
-func javaNearestCopies(file string, types []*core.SymbolRecord) []*core.SymbolRecord {
+func javaNearestCopies(idx *edgeIndex, file string, types []*core.SymbolRecord) []*core.SymbolRecord {
 	if len(types) < 2 {
 		return types
 	}
@@ -317,7 +331,7 @@ func javaNearestCopies(file string, types []*core.SymbolRecord) []*core.SymbolRe
 	for _, t := range types {
 		nearest := true
 		for _, o := range types {
-			if javaTypeName(o) == javaTypeName(t) && javaOnePackage(dirOf(o.FilePath), dirOf(t.FilePath)) &&
+			if javaTypeName(o) == javaTypeName(t) && javaOnePackage(idx.javaDir(o.FilePath), idx.javaDir(t.FilePath)) &&
 				sharedDirs(file, o.FilePath) > sharedDirs(file, t.FilePath) {
 				nearest = false
 				break

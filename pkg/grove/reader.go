@@ -467,6 +467,9 @@ func (r *Reader) FileImports(ctx context.Context) (map[string][]string, error) {
 		seen := map[string]bool{}
 		var kept []string
 		for _, imp := range list {
+			if _, own := core.ParseJavaPackage(imp); own {
+				continue // the package of the file itself
+			}
 			if strings.HasPrefix(imp, "@") && strings.Contains(imp, ":") && strings.Contains(imp, "=") {
 				// "@go-alias:g=github.com/x/y", "@js-package:Name=pkg"
 				_, path, _ := strings.Cut(imp, "=")
