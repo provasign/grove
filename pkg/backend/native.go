@@ -20,8 +20,11 @@ type NativePass struct {
 	// Incomplete names the analyzers that have files here and did not
 	// finish, for want of a tool, of time or of project configuration.
 	Incomplete []string
-	edges      []Edge
-	root       string
+	// Reasons says why, by analyzer. Like Diagnostics it can quote paths
+	// and compiler messages.
+	Reasons map[string]string
+	edges   []Edge
+	root    string
 }
 
 // Analyzers names every compiler pass the SQLite indexer runs.
@@ -128,6 +131,10 @@ func analyze(ctx context.Context, root string, symbols []Symbol, files, withheld
 	for _, name := range passes {
 		if !slices.Contains(res.Completed, name) && !slices.Contains(res.NoFiles, name) {
 			out.Incomplete = append(out.Incomplete, name)
+			if out.Reasons == nil {
+				out.Reasons = map[string]string{}
+			}
+			out.Reasons[name] = res.Incomplete[name].Reason
 		}
 	}
 	for _, d := range res.Symbols {

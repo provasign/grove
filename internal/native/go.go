@@ -2207,11 +2207,8 @@ func goImportScope(caller core.SymbolRecord, idx *goNativeIndex, pkgDirsByImport
 		if _, path, ok := core.ParseGoImportAlias(imp); ok {
 			imp = path
 		}
-		for dir, files := range idx.filesByDir {
-			if !modules.matches(packageDir(caller.FilePath), dir, imp, pkgDirsByImport) {
-				continue
-			}
-			for _, file := range files {
+		for _, dir := range modules.importedDirs(packageDir(caller.FilePath), imp, pkgDirsByImport) {
+			for _, file := range idx.filesByDir[dir] {
 				scope[file] = true
 			}
 		}

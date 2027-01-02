@@ -161,6 +161,16 @@ func (m *goModuleDirs) dirOf(fromDir, imp string) string {
 	return ""
 }
 
+// importedDirs lists the directories that matches accepts for an import.
+func (m *goModuleDirs) importedDirs(fromDir, imp string, listed map[string][]string) []string {
+	if m != nil {
+		if own := m.dirOf(fromDir, imp); own != "" {
+			return []string{own}
+		}
+	}
+	return listed[imp]
+}
+
 // matches reports whether dir is the package imp names in a file of fromDir:
 // the one of that file's own module when several modules have the name.
 func (m *goModuleDirs) matches(fromDir, dir, imp string, listed map[string][]string) bool {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/provasign/grove/internal/core"
@@ -124,5 +125,32 @@ func TestGoEditReachesNestedModuleImporters(t *testing.T) {
 	}
 	if !got["lib"] || !got["apps/one"] || got["apart"] {
 		t.Fatalf("rechecked %v, want lib and apps/one only", res.Partial["go"])
+	}
+}
+
+// The type-use pass asks for the directories of an import once per function,
+// so it must not try every directory. The answers have to stay the same.
+func TestGoImportedDirsAgreeWithMatches(t *testing.T) {
+	root, files := writeGoTree(t, map[string]string{
+		"go.mod": "module example.test/app\n", "a.go": "package app\n", "lib/l.go": "package lib\n",
+		"copy/go.mod": "module example.test/app\n", "copy/a.go": "package app\n", "copy/lib/l.go": "package lib\n",
+		"other/go.mod": "module example.test/other\n", "other/o.go": "package other\n",
+	})
+	dirs := []string{".", "lib", "copy", "copy/lib", "other", "gen", "gen2"}
+	listed := map[string][]string{"example.test/app/lib": {"lib"}, "example.test/gen": {"gen", "gen2"}}
+	for _, m := range []*goModuleDirs{nil, newGoModuleDirs(root, files)} {
+		for _, from := range dirs {
+			for _, imp := range []string{"example.test/app", "example.test/app/lib", "example.test/other", "example.test/gen", "fmt"} {
+				var want []string
+				for _, dir := range dirs {
+					if m.matches(from, dir, imp, listed) {
+						want = append(want, dir)
+					}
+				}
+				if got := m.importedDirs(from, imp, listed); !slices.Equal(got, want) {
+					t.Errorf("modules %v, %s from %s: got %v, want %v", m != nil, imp, from, got, want)
+				}
+			}
+		}
 	}
 }

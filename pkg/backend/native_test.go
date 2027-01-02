@@ -116,3 +116,22 @@ func TestAnalyzeCheckoutWithholds(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// A caller has to be able to tell its user why an analyzer fell short.
+func TestUnfinishedAnalyzerHasReason(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "m.c"), []byte("int f(void) { return 1; }\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	err := IndexBatch(t.Context(), Batch{Count: 1, Root: root, Path: func(int) string { return filepath.Join(root, "m.c") },
+		Prepare: func(rows []Extraction) (*Resolution, error) {
+			pass, err := AnalyzeCheckout(t.Context(), root, rows[0].Symbols, []string{"m.c"}, Analyzers())
+			if err != nil || len(pass.Incomplete) != 1 || pass.Incomplete[0] != "c-cpp" || pass.Reasons["c-cpp"] == "" {
+				t.Errorf("%v %v %q", err, pass.Incomplete, pass.Reasons)
+			}
+			return &Resolution{Symbols: rows[0].Symbols, Files: 1, Store: func(*CodeGraph, *DeltaMeta) error { return nil }}, nil
+		}})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
