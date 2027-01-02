@@ -10,13 +10,10 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/provasign/grove/internal/core"
@@ -690,679 +687,636 @@ func (i *Indexer) indexWithOptions(ctx context.Context, root string, opts Option
 	}
 	prog.phase("parsing", fmt.Sprintf("0/%d changed files parsed", len(tasks)))
 
-	// Phase 2 (parallel): parse changed files. Tree-sitter parsing is the
-	// dominant cold-index cost and astkit engines are safe for concurrent
-	// use (a fresh parser per Parse call). Outcomes land by index so the
-	// serial write phase below stays in walk order — deterministic errors
-	// and store contents regardless of worker scheduling.
-	type parseOutcome struct {
-		symbols []core.SymbolRecord
-		err     error
+	var final *graph.CodeGraph
+	batch := Batch{
+		Parser: i.parser, Root: root, Count: len(tasks),
+		Path: func(n int) string { return tasks[n].absPath },
+		Progress: func(n int) {
+			prog.progressAsync(fmt.Sprintf("%d/%d changed files parsed", n, len(tasks)))
+		},
 	}
-	outcomes := make([]parseOutcome, len(tasks))
-	var parsed atomic.Int64
-	if len(tasks) > 0 {
-		workers := runtime.GOMAXPROCS(0)
-		if workers > len(tasks) {
-			workers = len(tasks)
+	batch.Prepare = func(outcomes []Extraction) (*Resolution, error) {
+		tick("parse-changed")
+		if opts.PrevEdges == nil && opts.PrevBaseline != nil && len(tasks) > 0 && !forceExtract && incrementalEnabled() {
+			if ps, pe, err := opts.PrevBaseline(ctx); err == nil && len(pe) > 0 {
+				opts.PrevSymbols, opts.PrevEdges = ps, pe
+			}
+			tick("load-baseline")
 		}
-		taskCh := make(chan int)
-		var wg sync.WaitGroup
-		for w := 0; w < workers; w++ {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				for idx := range taskCh {
-					// Honor cancellation so a timed-out index stops parsing
-					// instead of running the full task list past deadline.
-					if err := ctx.Err(); err != nil {
-						outcomes[idx] = parseOutcome{err: err}
-						continue
-					}
-					symbols, parseErr := i.extractGuarded(tasks[idx].absPath, root)
-					outcomes[idx] = parseOutcome{symbols: symbols, err: parseErr}
-					if n := parsed.Add(1); n&255 == 0 {
-						prog.progressAsync(fmt.Sprintf("%d/%d changed files parsed", n, len(tasks)))
+		prog.flush(ctx)
+		prog.phase("persisting", fmt.Sprintf("0/%d changed files written", len(tasks)))
+
+		// Phase 3 (serial): persist. SQLite has one writer; ordered writes keep
+		// the run reproducible.
+		//
+		// What replacing the files deletes is read first, all of it: the store
+		// then gets one note of everything this run is about to change
+		// (beginWrites), and an edge between two changed files does not depend
+		// on which of them is written first.
+		changedLanguages := map[string]bool{}
+		fileSetChanged := false // this run adds or removes files
+		// unchangedNative: the stored compiler edges leaving files a forced run
+		// re-extracts with their content unchanged. Replacing the file deletes
+		// them; they are still true, and are carried when the file's analyzer
+		// does not run (a compiler missing on this machine).
+		var unchangedNative []core.Edge
+		contentChanged := map[string]bool{} // languages with a file whose content changed
+		// The same goes for the symbols a compiler declared in those files.
+		var unchangedDeclared []core.SymbolRecord
+		if forceExtract && len(fileMeta) > 0 {
+			if unchangedDeclared, err = i.store.CompilerDeclaredSymbols(ctx); err != nil {
+				return nil, err
+			}
+			same := map[string]bool{}
+			for _, task := range tasks {
+				same[task.relPath] = fileMeta[task.relPath].BlobSHA == task.blobSHA
+			}
+			unchangedDeclared = slices.DeleteFunc(unchangedDeclared, func(s core.SymbolRecord) bool { return !same[s.FilePath] })
+		}
+		run := changes{All: rebuildAll || forceExtract || len(fileMeta) == 0}
+		var taking changes // the same changes with everything known of them
+		for idx, task := range tasks {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			meta, stored := fileMeta[task.relPath]
+			if outcomes[idx].Err != nil {
+				result.Errors = append(result.Errors, outcomes[idx].Err.Error())
+				// The file reached parsing only because its content changed, so
+				// any stored symbols describe bytes that no longer exist. Drop it
+				// from currentFiles so the prune pass removes them — queries must
+				// not keep serving the last successfully parsed version.
+				if stored {
+					// The prune pass marks changedLanguages for every pruned file.
+					delete(currentFiles, task.relPath)
+				}
+				continue
+			}
+			taking.Files = append(taking.Files, task.relPath)
+			if !stored {
+				fileSetChanged = true // a new file
+				contentChanged[parser.DetectLanguageFile(task.absPath)] = true
+				continue
+			}
+			keys, err := i.store.SymbolKeysForFile(ctx, task.relPath)
+			if err != nil {
+				return nil, err
+			}
+			for _, k := range keys {
+				taking.Symbols = append(taking.Symbols, symbolKey{k.ID, k.FilePath, string(k.Kind), k.QualifiedName, k.Signature})
+			}
+			in, err := i.store.NativeEdgesInto(ctx, task.relPath)
+			if err != nil {
+				return nil, err
+			}
+			taking.Incoming = append(taking.Incoming, in...)
+			if meta.BlobSHA != task.blobSHA {
+				contentChanged[parser.DetectLanguageFile(task.absPath)] = true
+				continue
+			}
+			out, err := i.store.NativeEdgesFrom(ctx, task.relPath)
+			if err != nil {
+				return nil, err
+			}
+			unchangedNative = append(unchangedNative, out...)
+		}
+		// Shield stored files under unreadable subtrees from pruning: their
+		// absence from currentFiles reflects a read failure, not deletion.
+		if len(walkFailed) > 0 {
+			for relPath := range fileMeta {
+				for _, failed := range walkFailed {
+					if relPath == failed || strings.HasPrefix(relPath, failed+"/") {
+						currentFiles[relPath] = true
+						break
 					}
 				}
-			}()
-		}
-		for idx := range tasks {
-			taskCh <- idx
-		}
-		close(taskCh)
-		wg.Wait()
-	}
-	tick("parse-changed")
-	if opts.PrevEdges == nil && opts.PrevBaseline != nil && len(tasks) > 0 && !forceExtract && incrementalEnabled() {
-		if ps, pe, err := opts.PrevBaseline(ctx); err == nil && len(pe) > 0 {
-			opts.PrevSymbols, opts.PrevEdges = ps, pe
-		}
-		tick("load-baseline")
-	}
-	prog.flush(ctx)
-	prog.phase("persisting", fmt.Sprintf("0/%d changed files written", len(tasks)))
-
-	// Phase 3 (serial): persist. SQLite has one writer; ordered writes keep
-	// the run reproducible.
-	//
-	// What replacing the files deletes is read first, all of it: the store
-	// then gets one note of everything this run is about to change
-	// (beginWrites), and an edge between two changed files does not depend
-	// on which of them is written first.
-	changedLanguages := map[string]bool{}
-	fileSetChanged := false // this run adds or removes files
-	// unchangedNative: the stored compiler edges leaving files a forced run
-	// re-extracts with their content unchanged. Replacing the file deletes
-	// them; they are still true, and are carried when the file's analyzer
-	// does not run (a compiler missing on this machine).
-	var unchangedNative []core.Edge
-	contentChanged := map[string]bool{} // languages with a file whose content changed
-	// The same goes for the symbols a compiler declared in those files.
-	var unchangedDeclared []core.SymbolRecord
-	if forceExtract && len(fileMeta) > 0 {
-		if unchangedDeclared, err = i.store.CompilerDeclaredSymbols(ctx); err != nil {
-			return nil, result, err
-		}
-		same := map[string]bool{}
-		for _, task := range tasks {
-			same[task.relPath] = fileMeta[task.relPath].BlobSHA == task.blobSHA
-		}
-		unchangedDeclared = slices.DeleteFunc(unchangedDeclared, func(s core.SymbolRecord) bool { return !same[s.FilePath] })
-	}
-	run := changes{All: rebuildAll || forceExtract || len(fileMeta) == 0}
-	var taking changes // the same changes with everything known of them
-	for idx, task := range tasks {
-		if err := ctx.Err(); err != nil {
-			return nil, result, err
-		}
-		meta, stored := fileMeta[task.relPath]
-		if outcomes[idx].err != nil {
-			result.Errors = append(result.Errors, outcomes[idx].err.Error())
-			// The file reached parsing only because its content changed, so
-			// any stored symbols describe bytes that no longer exist. Drop it
-			// from currentFiles so the prune pass removes them — queries must
-			// not keep serving the last successfully parsed version.
-			if stored {
-				// The prune pass marks changedLanguages for every pruned file.
-				delete(currentFiles, task.relPath)
 			}
-			continue
 		}
-		taking.Files = append(taking.Files, task.relPath)
-		if !stored {
-			fileSetChanged = true // a new file
-			contentChanged[parser.DetectLanguageFile(task.absPath)] = true
-			continue
-		}
-		keys, err := i.store.SymbolKeysForFile(ctx, task.relPath)
+		prunedFiles, err := i.store.FilesNotIn(ctx, currentFiles)
 		if err != nil {
-			return nil, result, err
+			return nil, err
 		}
-		for _, k := range keys {
-			taking.Symbols = append(taking.Symbols, symbolKey{k.ID, k.FilePath, string(k.Kind), k.QualifiedName, k.Signature})
+		for _, pruned := range prunedFiles {
+			changedLanguages[parser.DetectLanguage(pruned)] = true
+			contentChanged[parser.DetectLanguage(pruned)] = true
 		}
-		in, err := i.store.NativeEdgesInto(ctx, task.relPath)
+		fileSetChanged = fileSetChanged || len(prunedFiles) > 0
+		taking.Files = append(taking.Files, prunedFiles...)
+		taking.FileSet = fileSetChanged
+		languageOf := func(rel string) string {
+			if currentFiles[rel] {
+				return parser.DetectLanguageFile(filepath.Join(root, filepath.FromSlash(rel)))
+			}
+			return parser.DetectLanguage(rel)
+		}
+		if unfinished != nil {
+			// The earlier run's changes are this run's too, from the state
+			// before them.
+			for _, f := range unfinished.Files {
+				changedLanguages[languageOf(f)] = true
+				contentChanged[languageOf(f)] = true
+			}
+			if unfinished.All {
+				// The note names no file: whatever is stored may be among them.
+				for f := range fileMeta {
+					contentChanged[languageOf(f)] = true
+				}
+			}
+			merged := *unfinished
+			merged.add(taking)
+			taking = merged
+			fileSetChanged = taking.FileSet
+		} else {
+			var merged changes
+			merged.add(taking)
+			taking = merged
+		}
+		replacedSymbols := taking.symbols() // the changed files' symbols before the change
+		incomingNative := taking.Incoming   // stored compiler edges into them, deleted on replace
+		writing := len(taking.Files) > 0 || unfinished != nil
+		if writing {
+			if !run.All {
+				run = taking
+			}
+			if err := i.beginWrites(ctx, run); err != nil {
+				return nil, err
+			}
+		}
+		for idx, task := range tasks {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if outcomes[idx].Err != nil {
+				continue
+			}
+			language := parser.DetectLanguageFile(task.absPath)
+			if err := i.store.UpsertFile(ctx, task.relPath, task.blobSHA, language, task.size, task.mtime, outcomes[idx].Symbols); err != nil {
+				return nil, err
+			}
+			changedLanguages[language] = true
+			result.FilesUpdated++
+			if result.FilesUpdated&255 == 0 {
+				prog.progress(fmt.Sprintf("%d/%d changed files written", result.FilesUpdated, len(tasks)))
+			}
+		}
+		filesPruned, err := i.store.DeleteFilesNotIn(ctx, currentFiles)
 		if err != nil {
-			return nil, result, err
+			return nil, err
 		}
-		taking.Incoming = append(taking.Incoming, in...)
-		if meta.BlobSHA != task.blobSHA {
-			contentChanged[parser.DetectLanguageFile(task.absPath)] = true
-			continue
+		result.FilesPruned = filesPruned
+
+		// Extraction for this walk ran under the current semantics; stamp it so
+		// the next run only re-extracts on a real upgrade.
+		if storedExtractor != parser.ExtractorVersion {
+			if err := i.store.SetMeta(ctx, "extractor-version", parser.ExtractorVersion); err != nil {
+				return nil, err
+			}
 		}
-		out, err := i.store.NativeEdgesFrom(ctx, task.relPath)
-		if err != nil {
-			return nil, result, err
+
+		tick("persist-changed")
+
+		// No file changed: the persisted edges are still exactly what a rebuild
+		// would produce, so reuse them instead of re-running native analyzers
+		// and edge construction (which previously made a no-change reindex take
+		// seconds instead of milliseconds). Force opts back into the full path.
+		// The check runs BEFORE AllSymbols so a no-op never pays the full symbol
+		// load; counts come from COUNT(*) queries instead of loaded slices.
+		recoverMissingEdges := false
+		completed := i.loadNativeComplete(ctx)
+		retryState := i.loadNativeRetry(ctx)
+		owed := i.loadNativeOwed(ctx)
+		// The analyzers whose facts are in the index.
+		was := maps.Clone(completed)
+		for name := range invalidated {
+			was[name] = true
 		}
-		unchangedNative = append(unchangedNative, out...)
-	}
-	// Shield stored files under unreadable subtrees from pruning: their
-	// absence from currentFiles reflects a read failure, not deletion.
-	if len(walkFailed) > 0 {
-		for relPath := range fileMeta {
-			for _, failed := range walkFailed {
-				if relPath == failed || strings.HasPrefix(relPath, failed+"/") {
-					currentFiles[relPath] = true
+		noChange := !forceExtract && !writing && !rebuildAll && len(invalidated) == 0
+		var retryNow map[string]bool
+		if noChange {
+			var pending []string
+			retryNow, pending, err = i.noopRetries(ctx, root, completed, owed, retryState)
+			if err != nil {
+				return nil, err
+			}
+			if len(retryNow) == 0 {
+				msg := "skipped: no file changes since last index"
+				if len(pending) > 0 {
+					msg += "; " + strings.Join(pending, "; ")
+				} else {
+					msg += " (run index --force to re-run analyzers)"
+				}
+				result.Native = append(result.Native, msg)
+			}
+		}
+		if len(retryNow) == 0 && noChange {
+			status, err := i.store.Status(ctx)
+			if err != nil {
+				return nil, err
+			}
+			// Same guard as the previous len(edges) > 0 || len(symbols) == 0:
+			// a legacy store with symbols but no edges falls through to a full
+			// rebuild.
+			if status.EdgeCount > 0 || status.SymbolCount == 0 {
+				result.SymbolCount = status.SymbolCount
+				result.EdgeCount = status.EdgeCount
+				if opts.SkipNoopGraph {
+					return nil, nil
+				}
+				symbols, err := i.store.AllSymbols(ctx)
+				if err != nil {
+					return nil, err
+				}
+				edges, err := i.store.AllEdges(ctx)
+				if err != nil {
+					return nil, err
+				}
+				codeGraph := graph.New()
+				codeGraph.ReplaceWithStoredEdges(symbols, edges, result.FilesSeen)
+				codeGraph.SetGeneration(i.generation)
+				final = codeGraph
+				return nil, nil
+			}
+			recoverMissingEdges = true
+			result.Native = append(result.Native, "recovery: persisted symbols have no edges; rebuilding all analyzers")
+		}
+
+		if !writing {
+			// Nothing to replace, but edges to write: a retried or invalidated
+			// analyzer, or a store that lost them.
+			if err := i.beginWrites(ctx, changes{All: recoverMissingEdges || rebuildAll}); err != nil {
+				return nil, err
+			}
+		}
+		// learned is what this run finds out about the analyzers. It holds only
+		// once the edges are stored, and is written with the note that they are.
+		learned := map[string]string{}
+
+		var symbols []core.SymbolRecord
+		// Files whose stored symbols and edges this run replaced or removed.
+		var reloadedFiles map[string]bool
+		if !forceExtract && !recoverMissingEdges && unfinished == nil && result.FilesUpdated < result.FilesSeen {
+			reload := make([]string, 0, len(tasks)+len(prunedFiles))
+			for _, task := range tasks {
+				reload = append(reload, task.relPath)
+			}
+			reload = append(reload, prunedFiles...)
+			reloadedFiles = make(map[string]bool, len(reload))
+			for _, f := range reload {
+				reloadedFiles[f] = true
+			}
+			symbols, err = i.residentSymbols(ctx, opts.PrevSymbols, fileMeta, reload)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if symbols == nil {
+			symbols, err = i.store.AllSymbols(ctx)
+			if err != nil {
+				return nil, err
+			}
+		}
+		tick("load-all-symbols")
+
+		// Scope native analysis to the languages that changed. A cold index
+		// (store was empty before this run) or Force analyzes everything.
+		scope := changedLanguages
+		if forceExtract || result.FilesUpdated == result.FilesSeen || recoverMissingEdges || rebuildAll {
+			scope = nil
+		}
+		var changedRel []string
+		if scope != nil {
+			changedRel = taking.Files
+		}
+		allFiles := make([]string, 0, len(currentFiles))
+		for file := range currentFiles {
+			allFiles = append(allFiles, file)
+		}
+		sort.Strings(allFiles)
+		prog.phase("native", "")
+		nativeCfg := i.nativeConfig
+		nativeCfg.FileSetChanged = fileSetChanged
+		nativeCfg.Resident = opts.Resident
+		nativeCfg.PrevChanged = replacedSymbols
+		nativeCfg.CallerFiles = nil
+		{
+			seen := map[string]bool{}
+			for _, e := range incomingNative {
+				if f, _, ok := strings.Cut(e.From, "::"); ok && !seen[f] {
+					seen[f] = true
+					nativeCfg.CallerFiles = append(nativeCfg.CallerFiles, f)
+				}
+			}
+			sort.Strings(nativeCfg.CallerFiles)
+		}
+		// An analyzer without a completed pass gets a full pass when its
+		// languages changed, when its retry is due, or when the no-change
+		// check above chose to retry it. Otherwise it is skipped like a
+		// completed one, its stored edges carried, until the retry is due —
+		// a failing 30-minute compiler pass is not re-launched by every edit
+		// in another language.
+		// Which compiler pass is running: the longest phase of a first index.
+		nativeCfg.OnPass = func(name string, files int, full bool) {
+			mode := "incremental"
+			if full {
+				mode = "full"
+			}
+			prog.progress(fmt.Sprintf("%s: %s pass over %d file(s)", name, mode, files))
+		}
+		//
+		// An analyzer that owes earlier changes gets those with this run's.
+		nativeCfg.RunToCompletion = map[string]bool{}
+		nativeCfg.Owed = map[string]native.Owed{}
+		for _, a := range native.PriorityAnalyzers() {
+			name := a.Name()
+			if completed[name] && owed[name] == nil {
+				continue
+			}
+			touched := false
+			for _, lang := range a.Languages() {
+				touched = touched || changedLanguages[lang]
+			}
+			due := retryNow[name] || touched || (retryNow == nil && i.retryDue(retryState, name))
+			if !completed[name] {
+				if due {
+					nativeCfg.RunToCompletion[name] = true
+				}
+				continue
+			}
+			callers, err := i.nativeCallersOf(ctx, owed[name].Files)
+			if err != nil {
+				return nil, err
+			}
+			nativeCfg.Owed[name] = native.Owed{ChangedFiles: owed[name].Files, PrevChanged: owed[name].symbols(), CallerFiles: callers,
+				FileSetChanged: owed[name].FileSet, Due: due, Timeouts: max(retryState[name].Timeouts, owed[name].Timeouts), Scheduled: retryNow[name]}
+			if !due && scope != nil {
+				result.Native = append(result.Native, fmt.Sprintf("%s: %d changed file(s) still wait for its pass (last attempt: %s)", name, len(owed[name].Files), retryState[name].Reason))
+			}
+		}
+		for _, name := range sortedKeys(retryNow) {
+			what := "its incomplete full pass"
+			if completed[name] {
+				what = "the changes its last pass did not get through"
+			}
+			result.Native = append(result.Native, fmt.Sprintf("%s: retrying %s (last attempt: %s)", name, what, retryState[name].Reason))
+		}
+		nativeResult := native.AnalyzeChangedFiles(ctx, root, symbols, nativeCfg, scope, changedRel, allFiles)
+		// Compiler edges into files an analyzer still owes, from before the
+		// first of their changes: a declaration renamed and then named back has
+		// its callers again, and the pass that covers it sees no change.
+		var owedIncoming []core.Edge
+		for _, name := range sortedKeys(owed) {
+			in := append([]core.Edge(nil), owed[name].Incoming...)
+			remapEdgeEndpoints(in, symbolRemap(owed[name].symbols(), symbols))
+			owedIncoming = append(owedIncoming, in...)
+		}
+		for _, name := range nativeResult.Completed {
+			completed[name] = true
+			delete(owed, name)
+		}
+		for _, name := range append(append([]string(nil), nativeResult.CaughtUp...), nativeResult.NoFiles...) {
+			delete(owed, name)
+			delete(retryState, name)
+		}
+		for _, a := range native.PriorityAnalyzers() {
+			why, incomplete := nativeResult.Incomplete[a.Name()]
+			if !incomplete || !completed[a.Name()] || why.Unavailable {
+				continue
+			}
+			// It had completed a pass before, and this one failed: what it was
+			// asked about is still to be done. Recorded as complete, a failed
+			// pass left the changed files without compiler edges until --force.
+			more := taking.in(a.Languages(), languageOf)
+			if owed[a.Name()] == nil {
+				owed[a.Name()] = &changes{}
+			}
+			owed[a.Name()].add(more)
+			if why.TimedOut {
+				owed[a.Name()].Timeouts++
+			}
+			raw, err := json.Marshal(owed[a.Name()])
+			if why.Full || scope == nil || err != nil || len(raw) > maxOwedBytes {
+				delete(completed, a.Name())
+				delete(owed, a.Name())
+			}
+		}
+		// An analyzer that did not run while files in its languages changed:
+		// its stored facts no longer cover them, so its pass is not complete.
+		for _, name := range staleCompleted(completed, nativeResult.Unavailable, contentChanged) {
+			delete(completed, name)
+			delete(owed, name)
+		}
+		i.recordNativeAttempts(retryState, nativeResult)
+		for _, name := range nativeResult.Disabled {
+			// Its edges are gone with this run's edge build. Turned on again it
+			// is due at once; while it is off nothing asks for it.
+			if completed[name] || owed[name] != nil {
+				delete(completed, name)
+				delete(owed, name)
+				retryState[name] = nativeRetry{Reason: "it was turned off"}
+			}
+		}
+		for name := range completed {
+			if owed[name] == nil {
+				delete(retryState, name) // nothing left to try again
+			}
+		}
+		if raw, err := json.Marshal(sortedKeys(completed)); err == nil {
+			learned[core.MetaNativeComplete] = string(raw)
+		}
+		var earlier []core.PendingAnalysis
+		if raw, ok, err := i.store.GetMeta(ctx, core.MetaNativePending); err == nil && ok {
+			_ = json.Unmarshal([]byte(raw), &earlier)
+		}
+		if raw, err := json.Marshal(pendingAnalysis(completed, was, owed, nativeResult, earlier)); err == nil {
+			learned[core.MetaNativePending] = string(raw)
+		}
+		if raw, err := json.Marshal(owed); err == nil {
+			learned[metaNativeOwed] = string(raw)
+		}
+		result.Native = append(result.Native, firstIndexWording(storedExtractor == "", nativeResult.Diagnostics)...)
+		if raw, err := json.Marshal(retryState); err == nil {
+			learned[metaNativeRetry] = string(raw)
+		}
+		if nativeCfg.Enabled && (scope == nil || scope["kotlin"]) {
+			// A Kotlin build with no Java source runs no Java pass, which is
+			// what records the JVM classpath: record it here, so a Kotlin
+			// reference's version comes from the build, not only a manifest.
+			hasKotlin, hasJava := false, false
+			for k := range symbols {
+				hasKotlin = hasKotlin || symbols[k].Language == "kotlin"
+				hasJava = hasJava || symbols[k].Language == "java"
+			}
+			if hasKotlin && !hasJava {
+				native.RecordJVMClasspath(ctx, root, nativeCfg.LinkedRoots)
+			}
+		}
+		if nativeCfg.Enabled && (scope == nil || scope["java"]) {
+			for k := range symbols {
+				if symbols[k].Language == "java" {
+					// With no JDK and no build tool the Java pass does not
+					// run: say why there is no classpath.
+					native.RecordNoJDK(root)
 					break
 				}
 			}
 		}
-	}
-	prunedFiles, err := i.store.FilesNotIn(ctx, currentFiles)
-	if err != nil {
-		return nil, result, err
-	}
-	for _, pruned := range prunedFiles {
-		changedLanguages[parser.DetectLanguage(pruned)] = true
-		contentChanged[parser.DetectLanguage(pruned)] = true
-	}
-	fileSetChanged = fileSetChanged || len(prunedFiles) > 0
-	taking.Files = append(taking.Files, prunedFiles...)
-	taking.FileSet = fileSetChanged
-	languageOf := func(rel string) string {
-		if currentFiles[rel] {
-			return parser.DetectLanguageFile(filepath.Join(root, filepath.FromSlash(rel)))
-		}
-		return parser.DetectLanguage(rel)
-	}
-	if unfinished != nil {
-		// The earlier run's changes are this run's too, from the state
-		// before them.
-		for _, f := range unfinished.Files {
-			changedLanguages[languageOf(f)] = true
-			contentChanged[languageOf(f)] = true
-		}
-		if unfinished.All {
-			// The note names no file: whatever is stored may be among them.
-			for f := range fileMeta {
-				contentChanged[languageOf(f)] = true
+		// The versions this index is built against: answers keep them until
+		// the next index, and show a lockfile changed since beside them.
+		manifest.WriteResolvedAtIndex(root)
+		nativeResult.Symbols = append(nativeResult.Symbols, declaredElsewhere(unchangedDeclared, symbols, nativeResult)...)
+		if len(nativeResult.Symbols) > 0 {
+			// Compiler-declared symbols (native.Result.Symbols) join the parsed
+			// ones in the store and in this run's symbol set, in store order, so
+			// edge construction, the baseline and later queries all see them.
+			if err := i.store.InsertSymbols(ctx, nativeResult.Symbols); err != nil {
+				return nil, err
 			}
+			symbols = append(symbols, nativeResult.Symbols...)
+			sort.Slice(symbols, func(a, b int) bool { return store.SymbolStoreLess(&symbols[a], &symbols[b]) })
 		}
-		merged := *unfinished
-		merged.add(taking)
-		taking = merged
-		fileSetChanged = taking.FileSet
-	} else {
-		var merged changes
-		merged.add(taking)
-		taking = merged
-	}
-	replacedSymbols := taking.symbols() // the changed files' symbols before the change
-	incomingNative := taking.Incoming   // stored compiler edges into them, deleted on replace
-	writing := len(taking.Files) > 0 || unfinished != nil
-	if writing {
-		if !run.All {
-			run = taking
+		// The analyzers ran: their verdict is what this database's native
+		// edges reflect from now on (a no-change re-index returns above and
+		// leaves the stored verdict alone). An analyzer skipped with its edges
+		// carried forward keeps its stored verdict, see carryForwardVerdict.
+		verdict, lastGood := carryForwardVerdict(ctx, i.store, nativeResult.Diagnostics)
+		if raw, err := json.Marshal(verdict); err == nil {
+			learned[core.MetaIndexNative] = string(raw)
 		}
-		if err := i.beginWrites(ctx, run); err != nil {
-			return nil, result, err
+		if lastGood != "" {
+			learned[core.MetaNativeLastGood] = lastGood
 		}
-	}
-	for idx, task := range tasks {
-		if err := ctx.Err(); err != nil {
-			return nil, result, err
-		}
-		if outcomes[idx].err != nil {
-			continue
-		}
-		language := parser.DetectLanguageFile(task.absPath)
-		if err := i.store.UpsertFile(ctx, task.relPath, task.blobSHA, language, task.size, task.mtime, outcomes[idx].symbols); err != nil {
-			return nil, result, err
-		}
-		changedLanguages[language] = true
-		result.FilesUpdated++
-		if result.FilesUpdated&255 == 0 {
-			prog.progress(fmt.Sprintf("%d/%d changed files written", result.FilesUpdated, len(tasks)))
-		}
-	}
-	filesPruned, err := i.store.DeleteFilesNotIn(ctx, currentFiles)
-	if err != nil {
-		return nil, result, err
-	}
-	result.FilesPruned = filesPruned
+		tick("native-analyzers")
 
-	// Extraction for this walk ran under the current semantics; stamp it so
-	// the next run only re-extracts on a real upgrade.
-	if storedExtractor != parser.ExtractorVersion {
-		if err := i.store.SetMeta(ctx, "extractor-version", parser.ExtractorVersion); err != nil {
-			return nil, result, err
-		}
-	}
-
-	tick("persist-changed")
-
-	// No file changed: the persisted edges are still exactly what a rebuild
-	// would produce, so reuse them instead of re-running native analyzers
-	// and edge construction (which previously made a no-change reindex take
-	// seconds instead of milliseconds). Force opts back into the full path.
-	// The check runs BEFORE AllSymbols so a no-op never pays the full symbol
-	// load; counts come from COUNT(*) queries instead of loaded slices.
-	recoverMissingEdges := false
-	completed := i.loadNativeComplete(ctx)
-	retryState := i.loadNativeRetry(ctx)
-	owed := i.loadNativeOwed(ctx)
-	// The analyzers whose facts are in the index.
-	was := maps.Clone(completed)
-	for name := range invalidated {
-		was[name] = true
-	}
-	noChange := !forceExtract && !writing && !rebuildAll && len(invalidated) == 0
-	var retryNow map[string]bool
-	if noChange {
-		var pending []string
-		retryNow, pending, err = i.noopRetries(ctx, root, completed, owed, retryState)
-		if err != nil {
-			return nil, result, err
-		}
-		if len(retryNow) == 0 {
-			msg := "skipped: no file changes since last index"
-			if len(pending) > 0 {
-				msg += "; " + strings.Join(pending, "; ")
-			} else {
-				msg += " (run index --force to re-run analyzers)"
-			}
-			result.Native = append(result.Native, msg)
-		}
-	}
-	if len(retryNow) == 0 && noChange {
-		status, err := i.store.Status(ctx)
-		if err != nil {
-			return nil, result, err
-		}
-		// Same guard as the previous len(edges) > 0 || len(symbols) == 0:
-		// a legacy store with symbols but no edges falls through to a full
-		// rebuild.
-		if status.EdgeCount > 0 || status.SymbolCount == 0 {
-			result.SymbolCount = status.SymbolCount
-			result.EdgeCount = status.EdgeCount
-			if opts.SkipNoopGraph {
-				return nil, result, nil
-			}
-			symbols, err := i.store.AllSymbols(ctx)
-			if err != nil {
-				return nil, result, err
-			}
-			edges, err := i.store.AllEdges(ctx)
-			if err != nil {
-				return nil, result, err
-			}
-			codeGraph := graph.New()
-			codeGraph.ReplaceWithStoredEdges(symbols, edges, result.FilesSeen)
-			codeGraph.SetGeneration(i.generation)
-			return codeGraph, result, nil
-		}
-		recoverMissingEdges = true
-		result.Native = append(result.Native, "recovery: persisted symbols have no edges; rebuilding all analyzers")
-	}
-
-	if !writing {
-		// Nothing to replace, but edges to write: a retried or invalidated
-		// analyzer, or a store that lost them.
-		if err := i.beginWrites(ctx, changes{All: recoverMissingEdges || rebuildAll}); err != nil {
-			return nil, result, err
-		}
-	}
-	// learned is what this run finds out about the analyzers. It holds only
-	// once the edges are stored, and is written with the note that they are.
-	learned := map[string]string{}
-
-	var symbols []core.SymbolRecord
-	// Files whose stored symbols and edges this run replaced or removed.
-	var reloadedFiles map[string]bool
-	if !forceExtract && !recoverMissingEdges && unfinished == nil && result.FilesUpdated < result.FilesSeen {
-		reload := make([]string, 0, len(tasks)+len(prunedFiles))
-		for _, task := range tasks {
-			reload = append(reload, task.relPath)
-		}
-		reload = append(reload, prunedFiles...)
-		reloadedFiles = make(map[string]bool, len(reload))
-		for _, f := range reload {
-			reloadedFiles[f] = true
-		}
-		symbols, err = i.residentSymbols(ctx, opts.PrevSymbols, fileMeta, reload)
-		if err != nil {
-			return nil, result, err
-		}
-	}
-	if symbols == nil {
-		symbols, err = i.store.AllSymbols(ctx)
-		if err != nil {
-			return nil, result, err
-		}
-	}
-	tick("load-all-symbols")
-
-	// Scope native analysis to the languages that changed. A cold index
-	// (store was empty before this run) or Force analyzes everything.
-	scope := changedLanguages
-	if forceExtract || result.FilesUpdated == result.FilesSeen || recoverMissingEdges || rebuildAll {
-		scope = nil
-	}
-	var changedRel []string
-	if scope != nil {
-		changedRel = taking.Files
-	}
-	allFiles := make([]string, 0, len(currentFiles))
-	for file := range currentFiles {
-		allFiles = append(allFiles, file)
-	}
-	sort.Strings(allFiles)
-	prog.phase("native", "")
-	nativeCfg := i.nativeConfig
-	nativeCfg.FileSetChanged = fileSetChanged
-	nativeCfg.Resident = opts.Resident
-	nativeCfg.PrevChanged = replacedSymbols
-	nativeCfg.CallerFiles = nil
-	{
-		seen := map[string]bool{}
-		for _, e := range incomingNative {
-			if f, _, ok := strings.Cut(e.From, "::"); ok && !seen[f] {
-				seen[f] = true
-				nativeCfg.CallerFiles = append(nativeCfg.CallerFiles, f)
-			}
-		}
-		sort.Strings(nativeCfg.CallerFiles)
-	}
-	// An analyzer without a completed pass gets a full pass when its
-	// languages changed, when its retry is due, or when the no-change
-	// check above chose to retry it. Otherwise it is skipped like a
-	// completed one, its stored edges carried, until the retry is due —
-	// a failing 30-minute compiler pass is not re-launched by every edit
-	// in another language.
-	// Which compiler pass is running: the longest phase of a first index.
-	nativeCfg.OnPass = func(name string, files int, full bool) {
-		mode := "incremental"
-		if full {
-			mode = "full"
-		}
-		prog.progress(fmt.Sprintf("%s: %s pass over %d file(s)", name, mode, files))
-	}
-	//
-	// An analyzer that owes earlier changes gets those with this run's.
-	nativeCfg.RunToCompletion = map[string]bool{}
-	nativeCfg.Owed = map[string]native.Owed{}
-	for _, a := range native.PriorityAnalyzers() {
-		name := a.Name()
-		if completed[name] && owed[name] == nil {
-			continue
-		}
-		touched := false
-		for _, lang := range a.Languages() {
-			touched = touched || changedLanguages[lang]
-		}
-		due := retryNow[name] || touched || (retryNow == nil && i.retryDue(retryState, name))
-		if !completed[name] {
-			if due {
-				nativeCfg.RunToCompletion[name] = true
-			}
-			continue
-		}
-		callers, err := i.nativeCallersOf(ctx, owed[name].Files)
-		if err != nil {
-			return nil, result, err
-		}
-		nativeCfg.Owed[name] = native.Owed{ChangedFiles: owed[name].Files, PrevChanged: owed[name].symbols(), CallerFiles: callers,
-			FileSetChanged: owed[name].FileSet, Due: due, Timeouts: max(retryState[name].Timeouts, owed[name].Timeouts), Scheduled: retryNow[name]}
-		if !due && scope != nil {
-			result.Native = append(result.Native, fmt.Sprintf("%s: %d changed file(s) still wait for its pass (last attempt: %s)", name, len(owed[name].Files), retryState[name].Reason))
-		}
-	}
-	for _, name := range sortedKeys(retryNow) {
-		what := "its incomplete full pass"
-		if completed[name] {
-			what = "the changes its last pass did not get through"
-		}
-		result.Native = append(result.Native, fmt.Sprintf("%s: retrying %s (last attempt: %s)", name, what, retryState[name].Reason))
-	}
-	nativeResult := native.AnalyzeChangedFiles(ctx, root, symbols, nativeCfg, scope, changedRel, allFiles)
-	// Compiler edges into files an analyzer still owes, from before the
-	// first of their changes: a declaration renamed and then named back has
-	// its callers again, and the pass that covers it sees no change.
-	var owedIncoming []core.Edge
-	for _, name := range sortedKeys(owed) {
-		in := append([]core.Edge(nil), owed[name].Incoming...)
-		remapEdgeEndpoints(in, symbolRemap(owed[name].symbols(), symbols))
-		owedIncoming = append(owedIncoming, in...)
-	}
-	for _, name := range nativeResult.Completed {
-		completed[name] = true
-		delete(owed, name)
-	}
-	for _, name := range append(append([]string(nil), nativeResult.CaughtUp...), nativeResult.NoFiles...) {
-		delete(owed, name)
-		delete(retryState, name)
-	}
-	for _, a := range native.PriorityAnalyzers() {
-		why, incomplete := nativeResult.Incomplete[a.Name()]
-		if !incomplete || !completed[a.Name()] || why.Unavailable {
-			continue
-		}
-		// It had completed a pass before, and this one failed: what it was
-		// asked about is still to be done. Recorded as complete, a failed
-		// pass left the changed files without compiler edges until --force.
-		more := taking.in(a.Languages(), languageOf)
-		if owed[a.Name()] == nil {
-			owed[a.Name()] = &changes{}
-		}
-		owed[a.Name()].add(more)
-		if why.TimedOut {
-			owed[a.Name()].Timeouts++
-		}
-		raw, err := json.Marshal(owed[a.Name()])
-		if why.Full || scope == nil || err != nil || len(raw) > maxOwedBytes {
-			delete(completed, a.Name())
-			delete(owed, a.Name())
-		}
-	}
-	// An analyzer that did not run while files in its languages changed:
-	// its stored facts no longer cover them, so its pass is not complete.
-	for _, name := range staleCompleted(completed, nativeResult.Unavailable, contentChanged) {
-		delete(completed, name)
-		delete(owed, name)
-	}
-	i.recordNativeAttempts(retryState, nativeResult)
-	for _, name := range nativeResult.Disabled {
-		// Its edges are gone with this run's edge build. Turned on again it
-		// is due at once; while it is off nothing asks for it.
-		if completed[name] || owed[name] != nil {
-			delete(completed, name)
-			delete(owed, name)
-			retryState[name] = nativeRetry{Reason: "it was turned off"}
-		}
-	}
-	for name := range completed {
-		if owed[name] == nil {
-			delete(retryState, name) // nothing left to try again
-		}
-	}
-	if raw, err := json.Marshal(sortedKeys(completed)); err == nil {
-		learned[core.MetaNativeComplete] = string(raw)
-	}
-	var earlier []core.PendingAnalysis
-	if raw, ok, err := i.store.GetMeta(ctx, core.MetaNativePending); err == nil && ok {
-		_ = json.Unmarshal([]byte(raw), &earlier)
-	}
-	if raw, err := json.Marshal(pendingAnalysis(completed, was, owed, nativeResult, earlier)); err == nil {
-		learned[core.MetaNativePending] = string(raw)
-	}
-	if raw, err := json.Marshal(owed); err == nil {
-		learned[metaNativeOwed] = string(raw)
-	}
-	result.Native = append(result.Native, firstIndexWording(storedExtractor == "", nativeResult.Diagnostics)...)
-	if raw, err := json.Marshal(retryState); err == nil {
-		learned[metaNativeRetry] = string(raw)
-	}
-	if nativeCfg.Enabled && (scope == nil || scope["kotlin"]) {
-		// A Kotlin build with no Java source runs no Java pass, which is
-		// what records the JVM classpath: record it here, so a Kotlin
-		// reference's version comes from the build, not only a manifest.
-		hasKotlin, hasJava := false, false
-		for k := range symbols {
-			hasKotlin = hasKotlin || symbols[k].Language == "kotlin"
-			hasJava = hasJava || symbols[k].Language == "java"
-		}
-		if hasKotlin && !hasJava {
-			native.RecordJVMClasspath(ctx, root, nativeCfg.LinkedRoots)
-		}
-	}
-	if nativeCfg.Enabled && (scope == nil || scope["java"]) {
-		for k := range symbols {
-			if symbols[k].Language == "java" {
-				// With no JDK and no build tool the Java pass does not
-				// run: say why there is no classpath.
-				native.RecordNoJDK(root)
-				break
-			}
-		}
-	}
-	// The versions this index is built against: answers keep them until
-	// the next index, and show a lockfile changed since beside them.
-	manifest.WriteResolvedAtIndex(root)
-	nativeResult.Symbols = append(nativeResult.Symbols, declaredElsewhere(unchangedDeclared, symbols, nativeResult)...)
-	if len(nativeResult.Symbols) > 0 {
-		// Compiler-declared symbols (native.Result.Symbols) join the parsed
-		// ones in the store and in this run's symbol set, in store order, so
-		// edge construction, the baseline and later queries all see them.
-		if err := i.store.InsertSymbols(ctx, nativeResult.Symbols); err != nil {
-			return nil, result, err
-		}
-		symbols = append(symbols, nativeResult.Symbols...)
-		sort.Slice(symbols, func(a, b int) bool { return store.SymbolStoreLess(&symbols[a], &symbols[b]) })
-	}
-	// The analyzers ran: their verdict is what this database's native
-	// edges reflect from now on (a no-change re-index returns above and
-	// leaves the stored verdict alone). An analyzer skipped with its edges
-	// carried forward keeps its stored verdict, see carryForwardVerdict.
-	verdict, lastGood := carryForwardVerdict(ctx, i.store, nativeResult.Diagnostics)
-	if raw, err := json.Marshal(verdict); err == nil {
-		learned[core.MetaIndexNative] = string(raw)
-	}
-	if lastGood != "" {
-		learned[core.MetaNativeLastGood] = lastGood
-	}
-	tick("native-analyzers")
-
-	// Carry forward stored native edges for the skipped analyzers' languages:
-	// their facts didn't change, and rebuilding edges from scratch below
-	// would otherwise drop them.
-	if len(nativeResult.SkippedLanguages) > 0 || len(nativeResult.Partial) > 0 {
-		// Both carry paths keep only Source==native edges, so load exactly
-		// those rows. Loading the full table here used to hold millions of
-		// discarded rows live through the allocation-heavy edge build below,
-		// and the GC pressure alone made delta edge construction ~5x slower
-		// than cold on monorepos.
-		stored := i.residentNativeEdges(ctx, opts.PrevEdges, reloadedFiles, prunedFiles)
-		if stored == nil {
-			stored, err = i.store.EdgesBySource(ctx, string(core.EvidenceSourceNative))
-			if err != nil {
-				return nil, result, err
-			}
-		}
-		tick("  carry/load-native")
-		// An edit changes every symbol ID in the edited file (IDs embed the
-		// blob SHA), and replacing the file deleted the stored compiler edges
-		// pointing into it from unchanged files. Restore those and follow
-		// each declaration that still exists to its new ID.
-		stored = append(stored, incomingNative...)
-		stored = append(stored, unchangedNative...)
-		remapEdgeEndpoints(stored, symbolRemap(replacedSymbols, symbols))
-		stored = append(stored, owedIncoming...)
-		if len(nativeResult.SkippedLanguages) > 0 {
-			nativeResult.Edges = append(nativeResult.Edges,
-				carriedNativeEdges(stored, symbols, currentFiles, fileMeta, nativeResult.SkippedLanguages)...)
-		}
-		// Partially-analyzed languages: carry the stored native edges whose
-		// source file lives outside the analyzed package dirs — those
-		// packages' facts did not change and were not recomputed.
-		if len(nativeResult.Partial) > 0 {
-			nativeResult.Edges = append(nativeResult.Edges,
-				carriedPartialEdges(stored, symbols, currentFiles, fileMeta, nativeResult.Partial)...)
-		}
-	}
-
-	codeGraph := graph.New()
-	var deltaMeta *graph.DeltaMeta
-	nativeResult.Edges = graph.CurrentNativeEdges(symbols, native.MergeClaims(nativeResult.Edges))
-	prog.phase("resolving", fmt.Sprintf("0/%d symbols resolved", len(symbols)))
-	report := func(step string, done, total int) {
-		prog.progress(fmt.Sprintf("%d/%d symbols resolved (%s)", done, total, step))
-	}
-	// Which copy of a class the links made by name mean. The links carried
-	// over from the last run were put on the copies of that run: with others,
-	// all of them are made again.
-	copies := native.NewJavaCopies(root, symbols)
-	var meant graph.MeantFile
-	if copies != nil {
-		meant = copies.Meant
-	}
-	copiesNow := copies.Fingerprint()
-	copiesThen, _, err := i.store.GetMeta(ctx, metaJavaCopies)
-	if err != nil {
-		return nil, result, err
-	}
-	learned[metaJavaCopies] = copiesNow
-	tick("java-copies")
-	if incrementalEnabled() && opts.PrevEdges != nil && scope != nil && copiesNow == copiesThen {
-		// Incremental edge construction: recompute only affected owners'
-		// call/test edges (graph.BuildEdgesDelta). Natively re-analyzed
-		// package dirs are passed separately — the delta path drops previous
-		// native-source edges they own (fresh native results replace them)
-		// instead of re-resolving every symbol in those packages.
-		changedSet := make(map[string]bool, len(changedRel))
-		for _, f := range changedRel {
-			changedSet[f] = true
-		}
-		analyzedDirs := map[string]bool{}
-		for _, dirs := range nativeResult.Partial {
-			for _, d := range dirs {
-				analyzedDirs[d] = true
-			}
-		}
-		// An analyzer that ran over everything (a retried full pass, a
-		// deleted TypeScript file) replaces every edge it had, wherever its
-		// files are.
-		whole := map[string]bool{}
-		for _, l := range nativeResult.Whole {
-			whole[l] = wholeCalls[l]
-		}
-		for idx := range symbols {
-			if whole[symbols[idx].Language] {
-				analyzedDirs[fileDir(symbols[idx].FilePath)] = true
-			}
-		}
-		base, meta := graph.BuildEdgesDeltaMetaWith(opts.PrevEdges, opts.PrevSymbols, symbols, changedSet, analyzedDirs,
-			lostCompilerCoverage(opts.PrevEdges, nativeResult.Edges))
-		if meta != nil {
-			// A used-as edge comes and goes with a package that is not the
-			// one it starts in (native.MergeClaims).
-			for _, list := range [][]core.Edge{opts.PrevEdges, nativeResult.Edges} {
-				for _, e := range list {
-					if e.Reason == core.ReasonUsedAs {
-						meta.AffectedOwners[e.From] = true
-					}
+		// Carry forward stored native edges for the skipped analyzers' languages:
+		// their facts didn't change, and rebuilding edges from scratch below
+		// would otherwise drop them.
+		if len(nativeResult.SkippedLanguages) > 0 || len(nativeResult.Partial) > 0 {
+			// Both carry paths keep only Source==native edges, so load exactly
+			// those rows. Loading the full table here used to hold millions of
+			// discarded rows live through the allocation-heavy edge build below,
+			// and the GC pressure alone made delta edge construction ~5x slower
+			// than cold on monorepos.
+			stored := i.residentNativeEdges(ctx, opts.PrevEdges, reloadedFiles, prunedFiles)
+			if stored == nil {
+				stored, err = i.store.EdgesBySource(ctx, string(core.EvidenceSourceNative))
+				if err != nil {
+					return nil, err
 				}
 			}
+			tick("  carry/load-native")
+			// An edit changes every symbol ID in the edited file (IDs embed the
+			// blob SHA), and replacing the file deleted the stored compiler edges
+			// pointing into it from unchanged files. Restore those and follow
+			// each declaration that still exists to its new ID.
+			stored = append(stored, incomingNative...)
+			stored = append(stored, unchangedNative...)
+			remapEdgeEndpoints(stored, symbolRemap(replacedSymbols, symbols))
+			stored = append(stored, owedIncoming...)
+			if len(nativeResult.SkippedLanguages) > 0 {
+				nativeResult.Edges = append(nativeResult.Edges,
+					carriedNativeEdges(stored, symbols, currentFiles, fileMeta, nativeResult.SkippedLanguages)...)
+			}
+			// Partially-analyzed languages: carry the stored native edges whose
+			// source file lives outside the analyzed package dirs — those
+			// packages' facts did not change and were not recomputed.
+			if len(nativeResult.Partial) > 0 {
+				nativeResult.Edges = append(nativeResult.Edges,
+					carriedPartialEdges(stored, symbols, currentFiles, fileMeta, nativeResult.Partial)...)
+			}
 		}
-		codeGraph.ReplaceWithBaseEdges(symbols, graph.SettleCopies(base, symbols, meant), nativeResult.Edges, result.FilesSeen)
-		result.Native = append(result.Native, "edge construction: incremental (GROVE_INCREMENTAL=1)")
-		deltaMeta = meta
-	} else {
-		base := graph.BuildEdgesWithProgress(symbols, report)
-		codeGraph.ReplaceWithBaseEdges(symbols, graph.SettleCopies(base, symbols, meant), nativeResult.Edges, result.FilesSeen)
-	}
-	tick("edge-construction")
-	minConf, err := i.minConfidence(ctx, opts)
-	if err != nil {
-		return nil, result, err
-	}
-	if minConf > 0 {
-		dropped := codeGraph.DropBelowConfidence(minConf)
-		result.Native = append(result.Native, fmt.Sprintf("edge floor: dropped %d edges below confidence %.2f", dropped, minConf))
-	}
-	edges := codeGraph.EdgesSnapshot()
-	prog.phase("writing-edges", fmt.Sprintf("%d edges", len(edges)))
-	if deltaMeta != nil {
-		// Splice write: apply the known write-set instead of diffing the
-		// whole table, then verify with a COUNT(*) invariant. Any mismatch
-		// self-heals through the full diff path in the same run.
-		if err := i.spliceEdgeWrite(ctx, symbols, edges, deltaMeta, &result, opts.DeferSpliceCheck); err != nil {
-			return nil, result, err
-		}
-	} else if err := i.store.ReplaceEdges(ctx, edges); err != nil {
-		return nil, result, err
-	}
-	tick("edge-store-write")
-	learned["resolver-version"] = graph.ResolverVersion
-	if err := i.endWrites(ctx, learned); err != nil {
-		return nil, result, err
-	}
-	codeGraph.SetGeneration(i.generation)
-	i.guardSpliceCheck(root)
 
-	result.SymbolCount = len(symbols)
-	result.EdgeCount = len(edges)
-	return codeGraph, result, nil
+		nativeResult.Edges = graph.CurrentNativeEdges(symbols, native.MergeClaims(nativeResult.Edges))
+		prog.phase("resolving", fmt.Sprintf("0/%d symbols resolved", len(symbols)))
+		report := func(step string, done, total int) {
+			prog.progress(fmt.Sprintf("%d/%d symbols resolved (%s)", done, total, step))
+		}
+		// Which copy of a class the links made by name mean. The links carried
+		// over from the last run were put on the copies of that run: with others,
+		// all of them are made again.
+		copies := native.NewJavaCopies(root, symbols)
+		var meant graph.MeantFile
+		if copies != nil {
+			meant = copies.Meant
+		}
+		copiesNow := copies.Fingerprint()
+		copiesThen, _, err := i.store.GetMeta(ctx, metaJavaCopies)
+		if err != nil {
+			return nil, err
+		}
+		learned[metaJavaCopies] = copiesNow
+		tick("java-copies")
+		plan := &Resolution{Symbols: symbols, Native: nativeResult.Edges, Files: result.FilesSeen, Meant: meant, Report: report}
+		if incrementalEnabled() && opts.PrevEdges != nil && scope != nil && copiesNow == copiesThen {
+			// Incremental edge construction: recompute only affected owners'
+			// call/test edges (graph.BuildEdgesDelta). Natively re-analyzed
+			// package dirs are passed separately — the delta path drops previous
+			// native-source edges they own (fresh native results replace them)
+			// instead of re-resolving every symbol in those packages.
+			changedSet := make(map[string]bool, len(changedRel))
+			for _, f := range changedRel {
+				changedSet[f] = true
+			}
+			analyzedDirs := map[string]bool{}
+			for _, dirs := range nativeResult.Partial {
+				for _, d := range dirs {
+					analyzedDirs[d] = true
+				}
+			}
+			// An analyzer that ran over everything (a retried full pass, a
+			// deleted TypeScript file) replaces every edge it had, wherever its
+			// files are.
+			whole := map[string]bool{}
+			for _, l := range nativeResult.Whole {
+				whole[l] = wholeCalls[l]
+			}
+			for idx := range symbols {
+				if whole[symbols[idx].Language] {
+					analyzedDirs[fileDir(symbols[idx].FilePath)] = true
+				}
+			}
+			plan.Delta = &Baseline{Symbols: opts.PrevSymbols, Edges: opts.PrevEdges, Changed: changedSet,
+				AnalyzedDirs: analyzedDirs, ReResolve: lostCompilerCoverage(opts.PrevEdges, nativeResult.Edges)}
+			result.Native = append(result.Native, "edge construction: incremental (GROVE_INCREMENTAL=1)")
+		}
+		plan.Store = func(codeGraph *graph.CodeGraph, deltaMeta *graph.DeltaMeta) error {
+			tick("edge-construction")
+			minConf, err := i.minConfidence(ctx, opts)
+			if err != nil {
+				return err
+			}
+			if minConf > 0 {
+				dropped := codeGraph.DropBelowConfidence(minConf)
+				result.Native = append(result.Native, fmt.Sprintf("edge floor: dropped %d edges below confidence %.2f", dropped, minConf))
+			}
+			edges := codeGraph.EdgesSnapshot()
+			prog.phase("writing-edges", fmt.Sprintf("%d edges", len(edges)))
+			if deltaMeta != nil {
+				// Splice write: apply the known write-set instead of diffing the
+				// whole table, then verify with a COUNT(*) invariant. Any mismatch
+				// self-heals through the full diff path in the same run.
+				if err := i.spliceEdgeWrite(ctx, symbols, edges, deltaMeta, &result, opts.DeferSpliceCheck); err != nil {
+					return err
+				}
+			} else if err := i.store.ReplaceEdges(ctx, edges); err != nil {
+				return err
+			}
+			tick("edge-store-write")
+			learned["resolver-version"] = graph.ResolverVersion
+			if err := i.endWrites(ctx, learned); err != nil {
+				return err
+			}
+			codeGraph.SetGeneration(i.generation)
+			i.guardSpliceCheck(root)
+
+			result.SymbolCount = len(symbols)
+			result.EdgeCount = len(edges)
+			final = codeGraph
+			return nil
+		}
+		return plan, nil
+	}
+	err = IndexBatch(ctx, batch)
+	return final, result, err
 }
 
 // declaredElsewhere returns the stored compiler-declared symbols that this
@@ -2127,15 +2081,4 @@ func staleCompleted(completed map[string]bool, unavailable []string, changed map
 		}
 	}
 	return out
-}
-
-// extractGuarded reads one file's symbols. A panic on what is in it is an
-// error for that file, not the end of the process.
-func (i *Indexer) extractGuarded(path, root string) (symbols []core.SymbolRecord, err error) {
-	defer func() {
-		if p := recover(); p != nil {
-			symbols, err = nil, fmt.Errorf("internal error: %v", p)
-		}
-	}()
-	return i.parser.ExtractFile(path, root)
 }
