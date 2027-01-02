@@ -17,22 +17,86 @@ import (
 type NativePass struct {
 	Declared               []Symbol
 	Completed, Diagnostics []string
-	edges                  []Edge
-	root                   string
+	// Incomplete names the analyzers that have files here and did not
+	// finish, for want of a tool, of time or of project configuration.
+	Incomplete []string
+	edges      []Edge
+	root       string
 }
+
+// Analyzers names every compiler pass the SQLite indexer runs.
+func Analyzers() []string {
+	var names []string
+	for _, a := range native.PriorityAnalyzers() {
+		names = append(names, a.Name())
+	}
+	return names
+}
+
+// CompilerInputs names the analyzers whose results depend on a build file.
+func CompilerInputs(path string) []string { return native.CompilerInputAnalyzers(path) }
 
 // AnalyzeScreened runs the same compiler passes as the SQLite indexer.
 // root must be an exclusive, disposable, already-screened materialization.
 // files names every admitted input relative to root, including files
 // without symbols. No repository-provided tools or build hooks are trusted.
-// Callers must discard results if any requested pass fails to complete.
+// Passes that did not finish are in Incomplete.
 func AnalyzeScreened(ctx context.Context, root string, symbols []Symbol, files, passes []string) (NativePass, error) {
+	native.SetUntrusted(root, true)
+	defer native.SetUntrusted(root, false)
+	return analyze(ctx, root, symbols, files, nil, passes)
+}
+
+// AnalyzeCheckout runs the passes in the checkout itself, with its own build
+// tools, exactly as the SQLite indexer does for a trusted repository. The
+// tools see every file on disk. Nothing they say about a file outside files
+// leaves this function: neither its declarations nor its path.
+// The caller decides on trust. An operator's GROVE_UNTRUSTED still applies.
+func AnalyzeCheckout(ctx context.Context, root string, symbols []Symbol, files, passes []string) (NativePass, error) {
+	// A compiler types a package from all of its files. Name the withheld
+	// ones too, or the calls that depend on them are lost in the others.
+	admitted := make(map[string]bool, len(files))
+	for _, f := range files {
+		admitted[f] = true
+	}
+	var withheld []string
+	filter := NewFilter(root)
+	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || path == root {
+			return err
+		}
+		if d.IsDir() {
+			if !filter.Enter(path) {
+				return filepath.SkipDir
+			}
+			return ctx.Err()
+		}
+		if !d.Type().IsRegular() || !Supported(path) || filter.FileIgnored(path) {
+			return nil
+		}
+		if info, err := d.Info(); err != nil || info.Size() > MaxFile {
+			return nil
+		}
+		rel, err := filepath.Rel(root, path)
+		if rel = filepath.ToSlash(rel); err == nil && !admitted[rel] {
+			withheld = append(withheld, rel)
+		}
+		return err
+	})
+	if err != nil {
+		return NativePass{}, err
+	}
+	return analyze(ctx, root, symbols, files, withheld, passes)
+}
+
+// analyze reports on files only. The passes may also read withheld.
+func analyze(ctx context.Context, root string, symbols []Symbol, files, withheld, passes []string) (NativePass, error) {
 	var out NativePass
 	if err := ctx.Err(); err != nil {
 		return out, err
 	}
 	if !filepath.IsAbs(root) || len(passes) == 0 {
-		return out, fmt.Errorf("expected a private absolute root and at least one analyzer")
+		return out, fmt.Errorf("expected an absolute root and at least one analyzer")
 	}
 	paths := make(map[string]bool, len(files))
 	for _, f := range files {
@@ -47,35 +111,45 @@ func AnalyzeScreened(ctx context.Context, root string, symbols []Symbol, files, 
 		}
 	}
 	cfg := native.DefaultConfig()
-	cfg.Enabled = true
 	cfg.Languages = map[string]bool{}
 	for _, name := range passes {
-		if cfg.Languages[name] || !slices.ContainsFunc(native.PriorityAnalyzers(), func(a native.Analyzer) bool { return a.Name() == name }) {
+		if cfg.Languages[name] || !slices.Contains(Analyzers(), name) {
 			return out, fmt.Errorf("unknown or repeated Grove analyzer %q", name)
 		}
 		cfg.Languages[name] = true
 	}
 	cfg.RunToCompletion = cfg.Languages
-	native.SetUntrusted(root, true)
-	defer native.SetUntrusted(root, false)
-	res := native.AnalyzeChangedFiles(ctx, root, symbols, cfg, nil, nil, files)
+	res := native.AnalyzeChangedFiles(ctx, root, symbols, cfg, nil, nil, slices.Concat(files, withheld))
 	out.Diagnostics = res.Diagnostics
 	out.Completed = res.Completed
 	if err := ctx.Err(); err != nil {
 		return out, err
 	}
 	for _, name := range passes {
-		if !slices.Contains(res.Completed, name) {
-			return out, fmt.Errorf("Grove analyzer %s did not complete", name)
+		if !slices.Contains(res.Completed, name) && !slices.Contains(res.NoFiles, name) {
+			out.Incomplete = append(out.Incomplete, name)
 		}
 	}
 	for _, d := range res.Symbols {
-		if !paths[d.FilePath] {
-			return out, fmt.Errorf("compiler declaration outside screened inventory")
+		if paths[d.FilePath] {
+			out.Declared = append(out.Declared, d)
 		}
 	}
-	out.Declared = res.Symbols
-	out.edges = res.Edges
+	admitted := func(id string) bool {
+		if _, outside := strings.CutPrefix(id, "import:"); outside {
+			return true
+		}
+		if file, ok := strings.CutPrefix(id, "file:"); ok {
+			return paths[file]
+		}
+		file, _, ok := strings.Cut(id, "::")
+		return ok && paths[file]
+	}
+	for _, e := range res.Edges {
+		if admitted(e.From) && admitted(e.To) {
+			out.edges = append(out.edges, e)
+		}
+	}
 	out.root = root
 	return out, nil
 }

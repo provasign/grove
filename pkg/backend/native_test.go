@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -52,7 +53,7 @@ func TestAnalyzeScreenedGo(t *testing.T) {
 
 func TestAnalyzeScreenedInvalidInputs(t *testing.T) {
 	root := t.TempDir()
-	for _, names := range [][]string{nil, {"go", "go"}, {"unknown"}, {"go"}} {
+	for _, names := range [][]string{nil, {"go", "go"}, {"unknown"}} {
 		if _, err := AnalyzeScreened(t.Context(), root, nil, []string{"go.mod"}, names); err == nil {
 			t.Fatal(names)
 		}
@@ -63,6 +64,55 @@ func TestAnalyzeScreenedInvalidInputs(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	if _, err := AnalyzeScreened(ctx, root, nil, nil, []string{"go"}); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+}
+
+// The tools read a whole checkout. Withheld files help them type the rest
+// and leave no trace in the result.
+func TestAnalyzeCheckoutWithholds(t *testing.T) {
+	t.Setenv("GOWORK", "off")
+	root := t.TempDir()
+	for name, data := range map[string]string{
+		"go.mod":         "module demo.test/m\n\ngo 1.23\n",
+		"m.go":           "package m\n\nimport \"demo.test/m/held\"\n\ntype T struct{}\n\nfunc (T) Hit() {}\n\ntype U struct{}\n\nfunc (U) Hit() {}\n\nfunc F() { held.Pick(T{}).Hit() }\n\nfunc G() { zqHelper().Hit() }\n",
+		"hidden.go":      "package m\n\nfunc zqHelper() T { return T{} }\n",
+		"held/hidden.go": "package held\n\nfunc Pick[V any](v V) V { type inner struct{}; return v }\n",
+	} {
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(root, name)), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, name), []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	err := IndexBatch(t.Context(), Batch{Count: 1, Root: root, Path: func(int) string { return filepath.Join(root, "m.go") },
+		Prepare: func(rows []Extraction) (*Resolution, error) {
+			symbols := rows[0].Symbols
+			pass, err := AnalyzeCheckout(t.Context(), root, symbols, []string{"go.mod", "m.go"}, Analyzers())
+			if err != nil || len(pass.Incomplete) > 0 {
+				t.Fatalf("%v %v", err, pass)
+			}
+			plan := &Resolution{Symbols: append(symbols, pass.Declared...), Files: 1}
+			pass.Apply(plan)
+			plan.Store = func(g *CodeGraph, _ *DeltaMeta) error {
+				typed := map[string]bool{}
+				for _, e := range g.EdgesSnapshot() {
+					if strings.Contains(e.From+e.To, "hidden") || strings.Contains(e.To, "Pick") || strings.Contains(e.To, "zqHelper") {
+						t.Errorf("withheld file in the result: %+v", e)
+					}
+					if e.Type == "calls" && e.Source == "native" && strings.Contains(e.To, "T.Hit") {
+						typed[e.From] = true
+					}
+				}
+				if len(typed) != 2 {
+					t.Errorf("the withheld dependency did not type its caller: %v", pass.Diagnostics)
+				}
+				return nil
+			}
+			return plan, nil
+		}})
+	if err != nil {
 		t.Fatal(err)
 	}
 }
