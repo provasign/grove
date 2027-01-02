@@ -277,18 +277,20 @@ func TestEquivalenceHarnessCatchesUnsoundBuilder(t *testing.T) {
 // and the incremental path must actually execute (a builder that always
 // falls back to full rebuild would pass equivalence vacuously).
 func TestBuildEdgesDeltaEquivalence(t *testing.T) {
-	deltaStats.incremental, deltaStats.fallback = 0, 0
+	startIncremental, startFallback := deltaStats.incremental.Load(), deltaStats.fallback.Load()
 	delta := func(prevEdges []core.Edge, prevSymbols, symbols []core.SymbolRecord, changedFiles map[string]bool) []core.Edge {
 		return BuildEdgesDelta(prevEdges, prevSymbols, symbols, changedFiles, nil)
 	}
 	runEquivalence(t, delta, []int64{1, 2, 3, 4, 5, 6, 7, 8}, 30)
-	t.Logf("delta paths: incremental=%d fallback=%d", deltaStats.incremental, deltaStats.fallback)
-	if deltaStats.incremental == 0 {
+	incremental := deltaStats.incremental.Load() - startIncremental
+	fallback := deltaStats.fallback.Load() - startFallback
+	t.Logf("delta paths: incremental=%d fallback=%d", incremental, fallback)
+	if incremental == 0 {
 		t.Fatal("BuildEdgesDelta never took the incremental path — equivalence gate is vacuous")
 	}
-	if deltaStats.incremental < deltaStats.fallback {
+	if incremental < fallback {
 		t.Fatalf("incremental path is the minority (%d vs %d fallbacks) — affected-set rules too loose for the synthetic corpus",
-			deltaStats.incremental, deltaStats.fallback)
+			incremental, fallback)
 	}
 }
 

@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/provasign/grove/internal/core"
 )
@@ -38,11 +39,10 @@ import (
 // both simpler and usually faster.
 const maxAffectedFraction = 0.3
 
-// deltaStats counts path decisions for observability and tests; incremented
-// only under the caller's single-threaded index path.
+// Independent index jobs can record path decisions concurrently.
 var deltaStats struct {
-	incremental int
-	fallback    int
+	incremental atomic.Uint64
+	fallback    atomic.Uint64
 }
 
 // BuildEdgesDelta computes the new edge set from the previous edge set (a
@@ -91,7 +91,7 @@ func BuildEdgesDeltaMetaWith(prevEdges []core.Edge, prevSymbols, symbols []core.
 		// Mainframe estates force a full rebuild: the include closure makes
 		// per-file invalidation wrong until plan phase 0.4 lands, and these
 		// corpora are few-files so the full build is cheap.
-		deltaStats.fallback++
+		deltaStats.fallback.Add(1)
 		return BuildEdges(symbols), nil
 	}
 
@@ -147,14 +147,14 @@ func BuildEdgesDeltaMetaWith(prevEdges []core.Edge, prevSymbols, symbols []core.
 		}
 	}
 	if !ok || len(affected) > int(maxAffectedFraction*float64(len(symbols))) {
-		deltaStats.fallback++
+		deltaStats.fallback.Add(1)
 		if os.Getenv("GROVE_TIMING") != "" {
 			fmt.Fprintf(os.Stderr, "[timing] delta-fallback: affected=%d/%d changedFiles=%d nameDelta=%d ok=%v\n",
 				len(affected), len(symbols), len(changedFiles), len(nameDelta), ok)
 		}
 		return BuildEdges(symbols), nil
 	}
-	deltaStats.incremental++
+	deltaStats.incremental.Add(1)
 	if os.Getenv("GROVE_TIMING") != "" {
 		fmt.Fprintf(os.Stderr, "[timing] delta-scope: affected=%d/%d changedFiles=%d nameDelta=%d\n",
 			len(affected), len(symbols), len(changedFiles), len(nameDelta))

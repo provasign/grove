@@ -119,9 +119,9 @@ func TestDecoratorEdges_DeltaMatchesFullRebuild(t *testing.T) {
 	next[0].BlobSHA, next[0].ID = "2", "deco.py::setupmethod@10b"
 	changed := map[string]bool{"deco.py": true}
 
-	before := deltaStats.fallback
+	before := deltaStats.fallback.Load()
 	got := BuildEdgesDelta(prevEdges, prev, next, changed, nil)
-	if deltaStats.fallback != before {
+	if deltaStats.fallback.Load() != before {
 		t.Fatal("delta fell back to a full rebuild; the test asserts nothing")
 	}
 	want := BuildEdges(next)
