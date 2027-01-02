@@ -58,6 +58,11 @@ type Config struct {
 	// its name, the number of files it reads and whether the pass is a
 	// full one. Analyzers run one after another.
 	OnPass func(name string, files int, full bool)
+	// CompilerFacts reports whether the index holds links a compiler made
+	// for the language. Without any, what a source pass finds beside a
+	// compiler that did not run replaces what it found last time. Nil: they
+	// are taken to be there, and kept.
+	CompilerFacts func(language string) bool
 	// Resident: the caller is a long-lived engine (MCP, watch) that will
 	// index again, so analyzers may keep a worker process and its caches
 	// between runs. One-shot CLI runs leave it false.
@@ -184,6 +189,8 @@ type Request struct {
 	PrevChanged []core.SymbolRecord
 	// CallerFiles: see Config.CallerFiles.
 	CallerFiles []string
+	// CompilerFacts: see Config.CompilerFacts.
+	CompilerFacts func(language string) bool
 }
 
 type Result struct {
@@ -398,7 +405,7 @@ func AnalyzeChangedFiles(ctx context.Context, root string, symbols []core.Symbol
 			timeout = owed.budget(timeout)
 		}
 		runCtx, cancel := context.WithTimeout(ctx, timeout)
-		req := Request{Root: root, Symbols: symbols, Files: reqFiles, ChangedFiles: changedFiles, FileSetChanged: cfg.FileSetChanged, LinkedRoots: cfg.LinkedRoots, Resident: cfg.Resident, PrevChanged: cfg.PrevChanged, CallerFiles: cfg.CallerFiles}
+		req := Request{Root: root, Symbols: symbols, Files: reqFiles, ChangedFiles: changedFiles, FileSetChanged: cfg.FileSetChanged, LinkedRoots: cfg.LinkedRoots, Resident: cfg.Resident, PrevChanged: cfg.PrevChanged, CallerFiles: cfg.CallerFiles, CompilerFacts: cfg.CompilerFacts}
 		if full {
 			req.ChangedFiles = nil // a full pass analyzes every package
 		} else if owes {

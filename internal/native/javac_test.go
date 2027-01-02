@@ -48,6 +48,21 @@ func TestProbeJDKRequiresJava11(t *testing.T) {
 	}
 }
 
+// The version comes from the JDK's own file, so a javac that cannot start in
+// time does not turn Java off.
+func TestProbeJDKReadsItsReleaseFile(t *testing.T) {
+	for version, want := range map[string]bool{"17.0.2": true, "1.8.0_392": false} {
+		home, exe := t.TempDir(), ""
+		if runtime.GOOS == "windows" {
+			exe = ".exe"
+		}
+		source(t, home, map[string]string{"bin/java" + exe: "", "bin/javac" + exe: "", "release": "IMPLEMENTOR=\"x\"\nJAVA_VERSION=\"" + version + "\"\n"})
+		if got := probeJDK(home) != nil; got != want {
+			t.Errorf("%s: found %v", version, got)
+		}
+	}
+}
+
 // Source roots that redefine the same classes (guava's guava/ and
 // android/guava/) land in separate batches; package-info.java files shared by
 // every root do not count as conflicts.

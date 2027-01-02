@@ -84,7 +84,9 @@ func (javaAnalyzer) Analyze(ctx context.Context, req Request) Result {
 		// A full run: what the text pass found, beside the compiler's edges
 		// of an earlier run, and another full run when one is due.
 		res.Unfinished, res.NoTool = failure, failure == noJDKReason
-		res.Partial = map[string][]string{"java": {}}
+		if req.CompilerFacts == nil || req.CompilerFacts("java") {
+			res.Partial = map[string][]string{"java": {}}
+		}
 	}
 	return res
 }

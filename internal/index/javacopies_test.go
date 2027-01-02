@@ -205,6 +205,14 @@ func TestJavaCopiesUpdateMatchesFull(t *testing.T) {
 	javaCopiesUpdate(t)
 }
 
+// Without a JDK only the source pass makes links. An update kept those of the
+// run before beside the new ones: a class had its old parent as well.
+func TestJavaCopiesUpdateWithoutJDKMatchesFull(t *testing.T) {
+	t.Setenv("GROVE_NATIVE_TIMEOUT", "5m")
+	defer native.HideJDK()()
+	javaCopiesUpdate(t)
+}
+
 func TestJavaCopiesUpdateByNameMatchesFull(t *testing.T) {
 	t.Setenv("GROVE_NATIVE", "0")
 	javaCopiesUpdate(t)

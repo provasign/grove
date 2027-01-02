@@ -1059,6 +1059,24 @@ func (i *Indexer) indexWithOptions(ctx context.Context, root string, opts Option
 			}
 			result.Native = append(result.Native, fmt.Sprintf("%s: retrying %s (last attempt: %s)", name, what, retryState[name].Reason))
 		}
+		// Only Java asks: its source pass makes links of types and supertypes,
+		// calls are the compiler's.
+		nativeCfg.CompilerFacts = func(language string) bool {
+			edges := i.residentNativeEdges(ctx, opts.PrevEdges, reloadedFiles, prunedFiles)
+			if edges == nil {
+				var err error
+				if edges, err = i.store.EdgesBySource(ctx, string(core.EvidenceSourceNative)); err != nil {
+					return true
+				}
+			}
+			return slices.ContainsFunc(slices.Concat(edges, incomingNative, unchangedNative), func(e core.Edge) bool {
+				if e.Type != core.EdgeCalls && !core.IsMarkerEdge(e.Type) {
+					return false
+				}
+				file, _, _ := strings.Cut(e.From, "::")
+				return parser.DetectLanguage(file) == language
+			})
+		}
 		nativeResult := native.AnalyzeChangedFiles(ctx, root, symbols, nativeCfg, scope, changedRel, allFiles)
 		// Compiler edges into files an analyzer still owes, from before the
 		// first of their changes: a declaration renamed and then named back has

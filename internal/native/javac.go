@@ -106,6 +106,8 @@ func allJDKs() []*jdk {
 	return jdkAll
 }
 
+var jdkRelease = regexp.MustCompile(`(?m)^JAVA_VERSION="(\d[^"]*)"`)
+
 func probeJDK(home string) *jdk {
 	exe := func(n string) string {
 		if runtime.GOOS == "windows" {
@@ -116,6 +118,19 @@ func probeJDK(home string) *jdk {
 	java, javac := exe("java"), exe("javac")
 	if _, err := os.Stat(java); err != nil {
 		return nil
+	}
+	// A JDK says its version in a file. Starting javac for it took longer
+	// than the limit on a busy machine, and the answer, no Java, holds for as
+	// long as the process lives.
+	if _, err := os.Stat(javac); err == nil {
+		if b, err := regular.Read(filepath.Join(home, "release")); err == nil {
+			if m := jdkRelease.FindSubmatch(b); m != nil {
+				if bytes.HasPrefix(m[1], []byte("1.")) {
+					return nil
+				}
+				return &jdk{home: home, java: java}
+			}
+		}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), jdkProbeTimeout)
 	defer cancel()
