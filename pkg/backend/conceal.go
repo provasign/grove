@@ -64,11 +64,16 @@ func (p *NativePass) conceal(ctx context.Context, root string, files, hidden []s
 		}
 		return standIn[w]
 	}
+	for i := range p.edges {
+		if e := &p.edges[i]; e.Type == core.EdgeCapabilityArg {
+			e.Lines = knownArguments(e.Lines, public)
+		}
+	}
 	p.edges = slices.DeleteFunc(p.edges, func(e Edge) bool {
 		switch e.Type {
 		// These hold values, which a stand-in would turn into a wrong answer.
 		case core.EdgeCapabilityArg:
-			return !argumentsIn(e.Lines, public)
+			return e.Lines == ""
 		case core.EdgeInheritedMapping:
 			return mentions(e.Lines, secret) || declaredIn(e.Lines, hidden)
 		}
@@ -78,12 +83,19 @@ func (p *NativePass) conceal(ctx context.Context, root string, files, hidden []s
 		// The lines of any other edge are bare positions.
 		if e := &p.edges[i]; core.IsMarkerEdge(e.Type) {
 			e.Lines = outsidePositions(e.Lines, func(s string) string {
+				args := ""
+				if e.Type == core.EdgeCapabilityArg {
+					// Checked above, and encoded: %01s is no word.
+					if n := strings.IndexByte(s, '='); n >= 0 {
+						s, args = s[:n], s[n:]
+					}
+				}
 				return word.ReplaceAllStringFunc(s, func(w string) string {
 					if strings.Trim(w, "0123456789") == "" {
 						return w // where an unnamed function stands: <anonymous@98:41>
 					}
 					return rename(w)
-				})
+				}) + args
 			})
 		}
 	}
@@ -104,23 +116,33 @@ func (p *NativePass) conceal(ctx context.Context, root string, files, hidden []s
 	return nil
 }
 
-// argumentsIn: every word of the recorded argument values is public. A
-// compiler folds constants ("hun" + "ter"), so a value made from hidden ones
-// need not be a word of any file.
-func argumentsIn(lines string, public map[string]bool) bool {
-	for _, record := range position.Split(lines, -1) {
-		_, args, _ := strings.Cut(record, "=")
-		for arg := range strings.SplitSeq(args, "&") {
-			value, err := url.QueryUnescape(arg)
-			if err != nil {
-				return false
-			}
-			value = origin.ReplaceAllString(value, " ")
-			all := true
-			eachWord(value, func(w string) { all = all && public[w] })
-			if !all {
-				return false
-			}
+// knownArguments keeps the calls of a record whose argument values are public,
+// every word of them. A compiler folds constants ("hun" + "ter"), so a value
+// made from hidden ones need not be a word of any file.
+func knownArguments(lines string, public map[string]bool) string {
+	var kept []string
+	at := 0
+	for _, p := range position.FindAllStringIndex(lines, -1) {
+		if argumentsIn(lines[at:p[0]], public) {
+			kept = append(kept, strings.TrimSuffix(lines[at:p[1]], ","))
+		}
+		at = p[1]
+	}
+	return strings.Join(kept, ",")
+}
+
+// argumentsIn: every word of one call's argument values is public.
+func argumentsIn(call string, public map[string]bool) bool {
+	_, args, _ := strings.Cut(call, "=")
+	for arg := range strings.SplitSeq(args, "&") {
+		value, err := url.QueryUnescape(arg)
+		if err != nil {
+			return false
+		}
+		all := true
+		eachWord(origin.ReplaceAllString(value, " "), func(w string) { all = all && public[w] })
+		if !all {
+			return false
 		}
 	}
 	return true

@@ -76,7 +76,7 @@ func TestAnalyzeCheckoutConcealsNames(t *testing.T) {
 
 func TestConcealKeepsPositions(t *testing.T) {
 	root := t.TempDir()
-	for name, data := range map[string]string{"a.go": "Run Hit public", "b.go": "17 23 Secret Hidden Run"} {
+	for name, data := range map[string]string{"a.go": "Run Hit public", "b.go": "17 23 01s 9 Secret Hidden Run"} {
 		if err := os.WriteFile(filepath.Join(root, name), []byte(data), 0600); err != nil {
 			t.Fatal(err)
 		}
@@ -88,6 +88,7 @@ func TestConcealKeepsPositions(t *testing.T) {
 		{Type: core.EdgeCapabilityArg, Lines: "go:crypto/rsa#F=&Hit@17:23"},
 		{Type: core.EdgeCapabilityArg, Lines: "go:crypto/rsa#F=&Hit,go:crypto/rsa#F=un%2Bknown@17:23"},
 		{Type: core.EdgeCapabilityArg, Lines: "go:crypto/rsa#F=%01n%3A32@17:23"},
+		{Type: core.EdgeCapabilityArg, Lines: "go:crypto/rsa#F=%01s%3A9%3A9&Hit@1:2,go:crypto/rsa#F=unknown@1:3,go:crypto/rsa#Secret.F=%01p%3A0@1:4"},
 		{Type: core.EdgeInheritedMapping, Lines: `[{"owner":"x.Api","annotations":["Get(\"/public\")"]}]`},
 		{Type: core.EdgeInheritedMapping, Lines: `[{"owner":"x.b","annotations":["Get(\"/public\")"]}]`},
 	}, Declared: []Symbol{{Name: "ok", Signature: "ok() Run"}, {Name: "no", QualifiedName: "<anonymous@17:23>.no", Signature: "no() Secret"}}}
@@ -98,7 +99,7 @@ func TestConcealKeepsPositions(t *testing.T) {
 	for _, e := range p.edges {
 		got = append(got, e.Lines)
 	}
-	want := []string{"x:_withheld1.Run@17:23,x:_withheld2.Run@1:23", "x:<anonymous@17:23>._withheld2.Run", "17:23", "go:crypto/rsa#F=&Hit@17:23", `[{"owner":"x.Api","annotations":["Get(\"/public\")"]}]`}
+	want := []string{"x:_withheld1.Run@17:23,x:_withheld2.Run@1:23", "x:<anonymous@17:23>._withheld2.Run", "17:23", "go:crypto/rsa#F=&Hit@17:23", "go:crypto/rsa#F=%01s%3A9%3A9&Hit@1:2,go:crypto/rsa#_withheld1.F=%01p%3A0@1:4", `[{"owner":"x.Api","annotations":["Get(\"/public\")"]}]`}
 	if strings.Join(got, "\n") != strings.Join(want, "\n") || len(p.Declared) != 2 || p.Declared[0].Signature != "ok() Run" || p.Declared[1].Signature != "no() _withheld1" || p.Declared[1].QualifiedName != "<anonymous@17:23>.no" {
 		t.Errorf("got\n%s\nwant\n%s\n%v", strings.Join(got, "\n"), strings.Join(want, "\n"), p.Declared)
 	}
