@@ -69,9 +69,12 @@ func javaLinks(t *testing.T, root string, prev *graph.CodeGraph) (map[string]boo
 	if prev != nil {
 		opts.PrevSymbols, opts.PrevEdges = prev.Snapshot()
 	}
-	g, _, err := New(parser.NewEngine(), st).IndexWithOptions(t.Context(), root, opts)
+	g, res, err := New(parser.NewEngine(), st).IndexWithOptions(t.Context(), root, opts)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if notes := strings.Join(res.Native, "\n"); strings.Contains(notes, "timed out") {
+		t.Fatalf("the Java pass did not finish, so the links say nothing:\n%s", notes)
 	}
 	edges, err := st.AllEdges(t.Context())
 	if err != nil {
@@ -195,14 +198,19 @@ next:
 
 // An updated index is the full one after each kind of change that moves a
 // link from one copy to another.
-func TestJavaCopiesUpdateMatchesFull(t *testing.T) { javaCopiesUpdate(t, true) }
+func TestJavaCopiesUpdateMatchesFull(t *testing.T) {
+	// One project at a time, and time enough: a pass that is cut off keeps the
+	// links from before the change (and says so), which is not what this is on.
+	t.Setenv("GROVE_NATIVE_TIMEOUT", "5m")
+	javaCopiesUpdate(t)
+}
 
 func TestJavaCopiesUpdateByNameMatchesFull(t *testing.T) {
 	t.Setenv("GROVE_NATIVE", "0")
-	javaCopiesUpdate(t, false)
+	javaCopiesUpdate(t)
 }
 
-func javaCopiesUpdate(t *testing.T, parallel bool) {
+func javaCopiesUpdate(t *testing.T) {
 	fixture := javaCopiesFixture()
 	for name, edit := range map[string]func(write func(rel, body string)){
 		"a body": func(write func(rel, body string)) {
@@ -221,9 +229,6 @@ func javaCopiesUpdate(t *testing.T, parallel bool) {
 	} {
 		{
 			t.Run(name, func(t *testing.T) {
-				if parallel {
-					t.Parallel()
-				}
 				root, write := javaCopiesTree(t)
 				_, before := javaLinks(t, root, nil)
 				edit(write)
