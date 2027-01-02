@@ -116,6 +116,47 @@ public class Svc extends Base {
 
 // The TypeScript checker attributes property reads, writes, and
 // object-literal keys to the declaring member.
+// Code in a field or an initializer of an anonymous class is run by what
+// makes the class: a method, or the constructors of the class around it.
+func TestJavacCallsInAnonymousClassFields(t *testing.T) {
+	t.Parallel()
+	got, diags, _ := compilerFixture(t, map[string]string{
+		"src/main/java/a/Src.java": "package a;\npublic class Src { public int inField() { return 1; } public int inBlock() { return 2; } public int inOuter() { return 3; } }\n",
+		"src/main/java/b/User.java": `package b;
+import a.Src;
+public class User {
+  Object held = new Object() { int n = new Src().inOuter(); };
+  public User() { }
+  public Object kept() { return new Base(4) { }; }
+  static class Base { Base(int n) { } }
+  public Object method(Src s) {
+    return new Object() {
+      final int n = s.inField();
+      int m;
+      { m = s.inBlock(); }
+    };
+  }
+}
+`,
+	})
+	skipUnless(t, diags, "javac attributed")
+	wantEdges(t, got, diags, "method→inField calls", "method→inBlock calls", "User→inOuter calls", "kept→Base calls")
+	for _, d := range diags {
+		if strings.Contains(d, "no indexed declaration") {
+			t.Error(d)
+		}
+	}
+	parents := 0
+	for k := range got {
+		if strings.HasPrefix(k, "<anonymous@") && strings.HasSuffix(k, "→Base extends") {
+			parents++
+		}
+	}
+	if parents != 1 {
+		t.Errorf("the anonymous Base has %d compiler parents, want 1: %v", parents, got)
+	}
+}
+
 func TestTSNativeMemberReferences(t *testing.T) {
 	ts := os.Getenv("GROVE_TEST_TYPESCRIPT") // a node_modules/typescript package dir
 	if ts == "" {

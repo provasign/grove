@@ -842,6 +842,16 @@ func (e *Engine) ChangeImpact(ctx context.Context, query string) (ChangeImpactRe
 	return e.ChangeImpactScoped(ctx, query, "")
 }
 
+// ResolvedCallLines lists, by file, the lines on which a compiler resolved a
+// call of name, to whatever declaration (see CodeGraph.ResolvedCallLines).
+func (e *Engine) ResolvedCallLines(name string) (map[string]map[int]bool, error) {
+	g, err := e.currentGraph()
+	if err != nil {
+		return nil, err
+	}
+	return g.ResolvedCallLines(name), nil
+}
+
 // ChangeImpactScoped is ChangeImpact with an optional declaring-file filter
 // for same-named types in distinct packages (see CodeGraph.ChangeImpactScoped).
 func (e *Engine) ChangeImpactScoped(ctx context.Context, query, file string) (ChangeImpactResult, error) {

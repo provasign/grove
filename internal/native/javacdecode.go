@@ -40,6 +40,8 @@ func (p *javacPayload) readFrom(r io.Reader, names javacNames) (err error) {
 			err = readEntries(dec, &p.Members, names.ref)
 		case "decls":
 			err = readEntries(dec, &p.Decls, names.decl)
+		case "parents":
+			err = readEntries(dec, &p.Parents, names.ref)
 		case "exts":
 			err = readEntries(dec, &p.Exts, names.ref)
 		case "inherited":

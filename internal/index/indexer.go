@@ -637,6 +637,20 @@ func (i *Indexer) indexWithOptions(ctx context.Context, root string, opts Option
 		}
 		invalidated["java"] = []string{"the last pass ran in untrusted mode, without the build's classpath"}
 	}
+	changedPaths := make([]string, 0, len(tasks))
+	for _, t := range tasks {
+		changedPaths = append(changedPaths, t.relPath)
+	}
+	oddPackages, moved, err := i.javaPackagesMoved(ctx, root, changedPaths, fileMeta, currentFiles)
+	if err != nil {
+		return nil, result, err
+	}
+	if moved != "" && invalidated["java"] == nil {
+		if invalidated == nil {
+			invalidated = map[string][]string{}
+		}
+		invalidated["java"] = []string{"the package of " + moved}
+	}
 	if len(invalidated) > 0 {
 		names := make([]string, 0, len(invalidated))
 		for name := range invalidated {
@@ -666,6 +680,11 @@ func (i *Indexer) indexWithOptions(ctx context.Context, root string, opts Option
 	// forgot them.
 	if inputState != "" {
 		if err := i.store.SetMeta(ctx, metaNativeInputs, inputState); err != nil {
+			return nil, result, err
+		}
+	}
+	if oddPackages != "" {
+		if err := i.store.SetMeta(ctx, metaJavaPackages, oddPackages); err != nil {
 			return nil, result, err
 		}
 	}
@@ -1249,7 +1268,22 @@ func (i *Indexer) indexWithOptions(ctx context.Context, root string, opts Option
 	report := func(step string, done, total int) {
 		prog.progress(fmt.Sprintf("%d/%d symbols resolved (%s)", done, total, step))
 	}
-	if incrementalEnabled() && opts.PrevEdges != nil && scope != nil {
+	// Which copy of a class the links made by name mean. The links carried
+	// over from the last run were put on the copies of that run: with others,
+	// all of them are made again.
+	copies := native.NewJavaCopies(root, symbols)
+	var meant graph.MeantFile
+	if copies != nil {
+		meant = copies.Meant
+	}
+	copiesNow := copies.Fingerprint()
+	copiesThen, _, err := i.store.GetMeta(ctx, metaJavaCopies)
+	if err != nil {
+		return nil, result, err
+	}
+	learned[metaJavaCopies] = copiesNow
+	tick("java-copies")
+	if incrementalEnabled() && opts.PrevEdges != nil && scope != nil && copiesNow == copiesThen {
 		// Incremental edge construction: recompute only affected owners'
 		// call/test edges (graph.BuildEdgesDelta). Natively re-analyzed
 		// package dirs are passed separately — the delta path drops previous
@@ -1290,11 +1324,12 @@ func (i *Indexer) indexWithOptions(ctx context.Context, root string, opts Option
 				}
 			}
 		}
-		codeGraph.ReplaceWithBaseEdges(symbols, base, nativeResult.Edges, result.FilesSeen)
+		codeGraph.ReplaceWithBaseEdges(symbols, graph.SettleCopies(base, symbols, meant), nativeResult.Edges, result.FilesSeen)
 		result.Native = append(result.Native, "edge construction: incremental (GROVE_INCREMENTAL=1)")
 		deltaMeta = meta
 	} else {
-		codeGraph.ReplaceWithEdgesProgress(symbols, nativeResult.Edges, result.FilesSeen, report)
+		base := graph.BuildEdgesWithProgress(symbols, report)
+		codeGraph.ReplaceWithBaseEdges(symbols, graph.SettleCopies(base, symbols, meant), nativeResult.Edges, result.FilesSeen)
 	}
 	tick("edge-construction")
 	minConf, err := i.minConfidence(ctx, opts)
@@ -1874,6 +1909,55 @@ type compilerInputState struct {
 
 // metaNativeInputs: JSON object relPath -> compilerInputState.
 const metaNativeInputs = "native-inputs"
+
+// metaJavaCopies is native.JavaCopies.Fingerprint of the last run.
+const metaJavaCopies = "java-copies"
+
+// metaJavaPackages holds the packages of the Java files that are not in the
+// directory their package names.
+const metaJavaPackages = "java-odd-packages"
+
+// javaPackagesMoved finds a Java file, indexed before, whose package is
+// another one now. No symbol tells: names are stored without the package, and
+// the code that used the class kept its compiler links to it. state is what
+// to store, "" when that is stored already.
+func (i *Indexer) javaPackagesMoved(ctx context.Context, root string, changed []string, before map[string]store.FileMeta, current map[string]bool) (state, moved string, err error) {
+	raw, known, err := i.store.GetMeta(ctx, metaJavaPackages)
+	if err != nil {
+		return "", "", err
+	}
+	odd := map[string]string{}
+	if known && json.Unmarshal([]byte(raw), &odd) != nil {
+		odd, known = map[string]string{}, false
+	}
+	for f := range odd {
+		if !current[f] {
+			delete(odd, f)
+		}
+	}
+	for _, f := range changed {
+		if !strings.HasSuffix(f, ".java") {
+			continue
+		}
+		was, wasOdd := odd[f]
+		pkg, isOdd := native.JavaOddPackage(root, f)
+		if _, had := before[f]; had && known && moved == "" && (isOdd != wasOdd || pkg != was && isOdd) {
+			moved = f
+		}
+		delete(odd, f)
+		if isOdd {
+			odd[f] = pkg
+		}
+	}
+	now, err := json.Marshal(odd)
+	if err != nil {
+		return "", "", err
+	}
+	if known && string(now) == raw {
+		return "", moved, nil
+	}
+	return string(now), moved, nil
+}
 
 // syncCompilerInputs compares the walked compiler inputs with the stored
 // fingerprints and returns, per analyzer, the inputs that were added,

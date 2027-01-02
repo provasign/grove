@@ -1878,6 +1878,7 @@ func javacResolveScoped(ctx context.Context, req Request) (edges []core.Edge, di
 	foreign := func(c javacRef) bool { return copies.foreign(c.From, c.To) }
 	payload.Calls = slices.DeleteFunc(payload.Calls, foreign)
 	payload.Members = slices.DeleteFunc(payload.Members, foreign)
+	payload.Parents = slices.DeleteFunc(payload.Parents, foreign)
 	// The compiler's declarations are the universe. Whatever the parser did
 	// not index (gson TypeAdapters: 25 adapters in static field initializers,
 	// 2026-10-12) is added as a compiler-declared symbol, so edges land on
@@ -1942,6 +1943,17 @@ func javacResolveScoped(ctx context.Context, req Request) (edges []core.Edge, di
 			}
 		}
 	}
+	for _, c := range payload.Parents {
+		from, okFrom := symbols.at(c.From, c.FromName, c.FromLine)
+		to, okTo := symbols.at(c.To, c.ToName, c.ToLine)
+		if okFrom && okTo && from.ID != to.ID {
+			// "extends" for an interface too, as the parser has it.
+			edges = append(edges, symbolEdge(from, to, core.EdgeExtends, 0.99))
+		}
+	}
+	// A call the compiler resolved and no declaration in the index takes: it
+	// is in no answer, so it has to be seen here.
+	unplaced := 0
 	for _, c := range payload.Calls {
 		from, okFrom := symbols.at(c.From, c.FromName, c.FromLine)
 		if c.Ext != "" {
@@ -1965,6 +1977,9 @@ func javacResolveScoped(ctx context.Context, req Request) (edges []core.Edge, di
 			continue
 		}
 		if !okFrom || !okTo {
+			if c.ToName != "" { // "": the constructor of an anonymous class
+				unplaced++
+			}
 			continue
 		}
 		if c.Lambda && c.LambdaAt != "" {
@@ -2045,7 +2060,13 @@ func javacResolveScoped(ctx context.Context, req Request) (edges []core.Edge, di
 	for _, m := range payload.Members {
 		from, okFrom := symbols.at(m.From, m.FromName, m.FromLine)
 		to, okTo := symbols.at(m.To, m.ToName, m.ToLine)
-		if !okFrom || !okTo || from.ID == to.ID {
+		if !okFrom || !okTo {
+			if m.ToName != "" { // "": a library's field
+				unplaced++
+			}
+			continue
+		}
+		if from.ID == to.ID {
 			continue
 		}
 		t := core.EdgeReads
@@ -2063,6 +2084,9 @@ func javacResolveScoped(ctx context.Context, req Request) (edges []core.Edge, di
 		itoa(len(payload.Calls)) + " call and " + itoa(len(payload.Members)) + " field reference candidate(s)"}
 	if cpNote != "" {
 		diags = append(diags, cpNote)
+	}
+	if unplaced > 0 {
+		diags = append(diags, itoa(unplaced)+" use(s) that javac resolved are at no indexed declaration and in no answer")
 	}
 	if n := len(payload.Crashed); n > 0 {
 		diags = append(diags, "javac failed on "+itoa(n)+" file(s) that do not compile ("+clip(strings.Join(payload.Crashed, ", "), 300)+"); their calls may be missing, the other files' are resolved")
@@ -2320,6 +2344,8 @@ type javacPayload struct {
 	Calls   []javacRef     `json:"calls"`
 	Members []javacRef     `json:"members"`
 	Decls   []compilerDecl `json:"decls"`
+	// Parents: the project types that anonymous classes extend or implement.
+	Parents []javacRef `json:"parents"`
 	// Exts: uses of types declared outside the project.
 	Exts []javacRef `json:"exts"`
 	// Inherited: mapping annotations taken from outside supertypes.
@@ -2540,7 +2566,7 @@ func javaBatches(root string, files []string) ([]javaBatch, *javaCopies) {
 		}
 		batches = append(batches, b)
 	}
-	return batches, &javaCopies{rootOf: rootOf, holders: holders, modules: modules, asked: map[[2]string]string{}}
+	return batches, &javaCopies{rootOf: rootOf, holders: holders, modules: modules, asked: map[[2]string]javaMeant{}}
 }
 
 // javaSourceRoot is the repo-relative source root of one file, derived from

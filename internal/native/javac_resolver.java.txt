@@ -19,6 +19,7 @@
 import com.sun.source.tree.*;
 import com.sun.source.util.*;
 import javax.lang.model.element.*;
+import javax.lang.model.type.*;
 import javax.tools.*;
 import java.io.*;
 import java.nio.charset.StandardCharsets;
@@ -29,6 +30,7 @@ public class GroveJavacResolver {
     static final StringBuilder calls = new StringBuilder();
     static final StringBuilder members = new StringBuilder();
     static final StringBuilder decls = new StringBuilder();
+    static final StringBuilder parents = new StringBuilder();
     // Uses of types declared outside the project (a dependency's class named
     // in a signature, a field, an extends clause, a body).
     static final StringBuilder exts = new StringBuilder();
@@ -85,7 +87,7 @@ public class GroveJavacResolver {
             while ((line = in.readLine()) != null) {
                 List<CharSequence> result;
                 try {
-                    calls.setLength(0); members.setLength(0); decls.setLength(0); exts.setLength(0); inherited.setLength(0); crashed.clear(); seen.clear(); nCalls = 0; nMembers = 0;
+                    calls.setLength(0); members.setLength(0); decls.setLength(0); parents.setLength(0); exts.setLength(0); inherited.setLength(0); crashed.clear(); seen.clear(); nCalls = 0; nMembers = 0;
                     result = run(line.split("\t", -1));
                 } catch (Throwable e) {
                     result = List.of("{\"error\":" + q(String.valueOf(e)) + "}");
@@ -209,7 +211,7 @@ public class GroveJavacResolver {
         int errors = 0;
         for (Diagnostic<?> d : diags.getDiagnostics()) if (d.getKind() == Diagnostic.Kind.ERROR) errors++;
         return List.of("{\"files\":" + unitCount + ",\"errors\":" + errors +
-            ",\"calls\":[", calls, "],\"members\":[", members, "],\"decls\":[", decls, "],\"exts\":[", exts, "],\"inherited\":[", inherited,
+            ",\"calls\":[", calls, "],\"members\":[", members, "],\"decls\":[", decls, "],\"parents\":[", parents, "],\"exts\":[", exts, "],\"inherited\":[", inherited,
             "],\"crashed\":[" + quoted(crashed) + "]}");
     }
 
@@ -418,9 +420,26 @@ public class GroveJavacResolver {
             }
             String qualified = parent.isEmpty() ? name : parent + "." + name;
             decl(kind, name, qualified, parent, start, end, base);
+            if (base != null) anonymousParent(name, start);
             inherited(t);
             owners.addLast(qualified);
             try { return super.visitClass(t, v); } finally { owners.removeLast(); }
+        }
+        // What an anonymous class extends or implements. A named class says it
+        // in its declaration, which grove reads; "new Entry() {" names a type
+        // that only its scope tells from the others of that name.
+        void anonymousParent(String name, long start) {
+            Element e = trees.getElement(getCurrentPath());
+            if (!(e instanceof TypeElement)) return;
+            List<TypeMirror> of = new ArrayList<>(((TypeElement) e).getInterfaces());
+            of.add(((TypeElement) e).getSuperclass());
+            for (TypeMirror m : of) {
+                String[] to = m instanceof DeclaredType ? declared(((DeclaredType) m).asElement()) : null;
+                if (to == null) continue;
+                if (parents.length() > 0) parents.append(',');
+                parents.append("{\"from\":").append(q(file)).append(",\"fromName\":").append(q(name)).append(",\"fromLine\":").append(start)
+                    .append(",\"to\":").append(q(to[0])).append(",\"toName\":").append(q(to[1])).append(",\"toLine\":").append(to[2]).append('}');
+            }
         }
         @Override public Void visitMethod(MethodTree t, Void v) {
             if (!owners.isEmpty()) {
@@ -462,16 +481,29 @@ public class GroveJavacResolver {
         String[] enclosing() {
             for (TreePath p = getCurrentPath(); p != null; p = p.getParentPath()) {
                 Tree t = p.getLeaf();
-                if (t instanceof MethodTree) {
+                if (t instanceof MethodTree && !unnamed(t, p)) {
                     MethodTree m = (MethodTree) t;
                     String name = m.getName().contentEquals("<init>") ? enclosingClassName(p) : m.getName().toString();
                     return new String[]{name, Long.toString(declLine(m, cu))};
                 }
-                if (t instanceof ClassTree) {
+                if (t instanceof ClassTree && !unnamed(t, p)) {
                     return new String[]{((ClassTree) t).getSimpleName().toString(), Long.toString(line(t, cu))};
                 }
             }
             return null;
+        }
+        // An anonymous class, or the constructor javac gives it: what is
+        // outside its methods runs where it is made, in the code around it,
+        // and its constructor calls that of the class it extends. Asked for by
+        // its name, which is empty, such a caller was not found and the call
+        // was lost (guava FilteredEntryMultimap: a field that holds
+        // unfiltered.asMap(); every new TypeToken<T>() {}).
+        static boolean unnamed(Tree t, TreePath p) {
+            if (t instanceof MethodTree) {
+                if (!((MethodTree) t).getName().contentEquals("<init>") || p.getParentPath() == null) return false;
+                t = p.getParentPath().getLeaf();
+            }
+            return t instanceof ClassTree && ((ClassTree) t).getSimpleName().length() == 0;
         }
         // The callers a call is attributed to. Code in an instance field
         // initializer or instance initializer block runs inside every
@@ -484,8 +516,8 @@ public class GroveJavacResolver {
             TreePath member = null;
             for (TreePath p = getCurrentPath(); p != null; p = p.getParentPath()) {
                 Tree t = p.getLeaf();
-                if (t instanceof MethodTree) break;
-                if (t instanceof ClassTree) {
+                if (t instanceof MethodTree && !unnamed(t, p)) break;
+                if (t instanceof ClassTree && !unnamed(t, p)) {
                     if (member != null && isInstanceInit(member.getLeaf())) {
                         List<String[]> ctors = new ArrayList<>();
                         ClassTree c = (ClassTree) t;

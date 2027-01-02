@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.75.7 - 2027-01-01
+
+Java answers: no class of another module's copy, no call left out without a word. **Java indexes are rebuilt once.**
+
+- **A link made by name goes to the copy of a class that the code is compiled with.** Where two modules declare the same class, links that no compiler made went to both: tests, anonymous classes and overrides of `guava/` were linked to `android/guava/` as well. The build files that tell the compiler pass which copy is meant now tell it for these links too (Maven and Gradle). Where no build file says it and both are equally near, both stay.
+- **Calls in the fields and initializers of an anonymous class are found.** They were dropped: the class has no name, so they had no caller. The caller is the code that makes the class. The same for the superclass constructor that `new Base(1) { }` calls.
+- **The compiler says what an anonymous class extends.** It was matched by name.
+- **A use that the compiler resolved and the index has no place for is reported** by `index`, with the number.
+- **A Java file whose package changes in place updates the code that used it.** Updated indexes kept the old links.
+- **A directory for benchmarks or examples is compiled with what its module's tests use**, as far as the choice between copies goes.
+- New: `Engine.ResolvedCallLines`, the lines on which a compiler resolved a call of a name.
+
 ## v0.75.6 - 2027-01-01
 
 Change impact on a class that two modules each have a copy of. An index is not rebuilt.

@@ -308,11 +308,21 @@ func (m *javaModules) testRoot(mod *javaModule, root string) bool {
 // itself, its module's others and those of the modules it depends on, the
 // nearest first.
 func (m *javaModules) sees(root string) []string {
-	if s, ok := m.seen[root]; ok {
+	mod := m.of(root)
+	return m.seesAs(root, mod != nil && m.testRoot(mod, root))
+}
+
+// seesAs is sees for a directory that is, or is not, its module's tests.
+func (m *javaModules) seesAs(root string, test bool) []string {
+	key := root
+	if test {
+		key += "\x00test"
+	}
+	if s, ok := m.seen[key]; ok {
 		return s
 	}
 	out := []string{root}
-	defer func() { m.seen[root] = out }()
+	defer func() { m.seen[key] = out }()
 	mod := m.of(root)
 	if mod == nil {
 		return out
@@ -324,7 +334,6 @@ func (m *javaModules) sees(root string) []string {
 			}
 		}
 	}
-	test := m.testRoot(mod, root)
 	if test {
 		add(mod, true)
 	}
@@ -360,9 +369,24 @@ func (m *javaModules) sees(root string) []string {
 // roots that declare it: the first one it is compiled with by the build
 // files, else the nearest. "" when two are equally near: nothing says which.
 func (m *javaModules) choose(from string, holders []string) string {
+	r, _ := m.chooseSaid(from, holders)
+	return r
+}
+
+// chooseSaid is choose, and whether the build files say so.
+func (m *javaModules) chooseSaid(from string, holders []string) (string, bool) {
 	for _, r := range m.sees(from) {
 		if slices.Contains(holders, r) {
-			return r
+			return r, true
+		}
+	}
+	// A directory of its own for benchmarks or examples is compiled with what
+	// the module's tests are.
+	if mod := m.of(from); mod != nil && !m.testRoot(mod, from) {
+		for _, r := range m.seesAs(from, true) {
+			if slices.Contains(holders, r) {
+				return r, true
+			}
 		}
 	}
 	best := ""
@@ -379,9 +403,9 @@ func (m *javaModules) choose(from string, holders []string) string {
 		}
 	}
 	if tie {
-		return ""
+		return "", false
 	}
-	return best
+	return best, false
 }
 
 // javaCopies knows the classes several source roots declare.
@@ -389,7 +413,7 @@ type javaCopies struct {
 	rootOf  map[string]string // file -> source root
 	holders map[string][]string
 	modules *javaModules // nil: every class is declared once
-	asked   map[[2]string]string
+	asked   map[[2]string]javaMeant
 }
 
 func javaClassFile(file, root string) string {
@@ -403,25 +427,69 @@ func javaClassFile(file, root string) string {
 // not mean, or that nothing says it means. Such a link is no better than a
 // guess by name.
 func (c *javaCopies) foreign(from, to string) bool {
-	if c.modules == nil || from == to || to == "" {
+	if from == to || to == "" {
 		return false
+	}
+	meant, _ := c.meant(from, to)
+	return meant != to
+}
+
+// meant is the file code in from means by the class of file to: to itself or
+// another copy of it. said: a build file says so, it is not only the nearest.
+// "" when nothing tells the copies apart.
+func (c *javaCopies) meant(from, to string) (file string, said bool) {
+	if c.modules == nil || from == to {
+		return to, true
 	}
 	at, ok := c.rootOf[to]
 	of, known := c.rootOf[from]
 	if !ok || !known || at == of {
-		return false
+		return to, true
 	}
-	rel := javaClassFile(to, at)
-	if len(c.holders[rel]) < 2 {
-		return false
+	rel := javaClassFile(filepath.ToSlash(to), at)
+	in := c.holders[rel]
+	if len(in) < 2 {
+		return to, true
 	}
-	key := [2]string{of, rel}
-	meant, done := c.asked[key]
+	a := c.ask(of, rel)
+	if !a.said {
+		// A call goes down to the classes that override what it names: the
+		// module of those knows this one, not the other way round.
+		own := javaClassFile(filepath.ToSlash(from), of)
+		if len(c.holders[own]) > 1 {
+			var up []string
+			for _, h := range in {
+				if b := c.ask(h, own); b.said && b.root == of {
+					up = append(up, h)
+				}
+			}
+			if len(up) > 1 {
+				up = []string{c.modules.choose(of, up)}
+			}
+			if len(up) == 1 && up[0] != "" {
+				a = javaMeant{up[0], true}
+			}
+		}
+	}
+	if a.root == "" {
+		return "", false
+	}
+	return path.Join(a.root, rel), a.said
+}
+
+type javaMeant struct {
+	root string
+	said bool
+}
+
+func (c *javaCopies) ask(from, rel string) javaMeant {
+	key := [2]string{from, rel}
+	a, done := c.asked[key]
 	if !done {
-		meant = c.modules.choose(of, c.holders[rel])
-		c.asked[key] = meant
+		a.root, a.said = c.modules.chooseSaid(from, c.holders[rel])
+		c.asked[key] = a
 	}
-	return meant != at
+	return a
 }
 
 // outside lists the source roots, absolute, that a batch's roots are compiled
