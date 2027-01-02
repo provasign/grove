@@ -255,9 +255,9 @@ func TestDeclaredTwiceInOneFile(t *testing.T) {
 	}
 }
 
-// Offline, two of three modules resolve, online all do. The local
-// repository alone cannot better its answer, and a worse answer does not
-// replace a better one.
+// Offline, two of three modules resolve, online all do. The first pass asks
+// online as well (a CI job has no second), and a worse answer does not replace
+// a better one.
 func TestPartialClasspathIsAskedForOnline(t *testing.T) {
 	root, bin := t.TempDir(), t.TempDir()
 	source(t, bin, map[string]string{"a.jar": "x", "b.jar": "x", "c.jar": "x"})
@@ -303,6 +303,7 @@ func TestPartialClasspathIsAskedForOnline(t *testing.T) {
 		{"fewer than before", func() { source(t, bin, map[string]string{"worse": ""}) }, true, "a.jar b.jar partial"},
 		{"incremental after it", func() { _ = os.Remove(worse) }, false, "a.jar b.jar partial"},
 		{"registry back", func() { _ = os.Remove(down) }, true, "a.jar b.jar c.jar"},
+		{"a new checkout", func() { _ = os.RemoveAll(filepath.Join(root, ".grove")) }, true, "a.jar b.jar c.jar"},
 	} {
 		if step.before != nil {
 			step.before()
@@ -310,6 +311,79 @@ func TestPartialClasspathIsAskedForOnline(t *testing.T) {
 		if got := ask(step.again); got != step.want {
 			t.Errorf("%s: %s, want %s", step.what, got, step.want)
 		}
+	}
+}
+
+// The script Grove gives Gradle reports what it cannot resolve and goes on, so
+// Gradle exits 0 with an empty cache too. Each run here writes the answer
+// named for it; the project's own wrapper is what runs, on Windows as well.
+func TestGradleDownloadsWhatItsCacheLacks(t *testing.T) {
+	jars := t.TempDir()
+	source(t, jars, map[string]string{"a.jar": "x", "b.jar": "x"})
+	ok := func(root, dir, jar string) string {
+		return "#grove-context\t" + filepath.Join(root, dir) + "\tcompileClasspath\n" + filepath.Join(jars, jar) + "\n"
+	}
+	failed := func(root, dir, why string) string {
+		return "#grove-failed\t" + filepath.Join(root, dir) + "\tcompileClasspath\t" + why + "\n"
+	}
+	for _, c := range []struct {
+		name, want    string
+		local, online func(root string) string // nil: Gradle fails
+	}{
+		{"empty cache", "a.jar b.jar",
+			func(r string) string { return failed(r, "a", "offline") + failed(r, "b", "offline") },
+			func(r string) string { return ok(r, "a", "a.jar") + ok(r, "b", "b.jar") }},
+		{"half of it cached", "a.jar b.jar",
+			func(r string) string { return ok(r, "a", "a.jar") + failed(r, "b", "offline") },
+			func(r string) string { return ok(r, "a", "a.jar") + ok(r, "b", "b.jar") }},
+		{"all cached", "a.jar b.jar",
+			func(r string) string { return ok(r, "a", "a.jar") + ok(r, "b", "b.jar") }, nil},
+		{"no network", "a.jar failed:offline",
+			func(r string) string { return ok(r, "a", "a.jar") + failed(r, "b", "offline") }, nil},
+		{"less online", "a.jar failed:offline",
+			func(r string) string { return ok(r, "a", "a.jar") + failed(r, "b", "offline") },
+			func(r string) string { return failed(r, "a", "down") + failed(r, "b", "down") }},
+		{"the registry says why", "failed:401",
+			func(r string) string { return failed(r, "a", "offline") },
+			func(r string) string { return failed(r, "a", "401") }},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			root, tmp := t.TempDir(), t.TempDir()
+			out := filepath.Join(tmp, "gradle-cp.txt")
+			for name, answer := range map[string]func(string) string{"local": c.local, "online": c.online} {
+				if answer != nil {
+					source(t, tmp, map[string]string{name: answer(root)})
+				}
+			}
+			local, online := filepath.Join(tmp, "local"), filepath.Join(tmp, "online")
+			wrapper, body := "gradlew", "#!/bin/sh\ncase \"$*\" in *"+gradleNoReport+"*) ;; *) exit 1;; esac\ncase \"$*\" in *--offline*) cat '"+local+"' > '"+out+"~';; *) cat '"+online+"' > '"+out+"~';; esac\n"
+			if runtime.GOOS == "windows" {
+				wrapper = "gradlew.bat"
+				body = "@echo off\r\necho %* | find \"--offline\" >nul\r\nif errorlevel 1 goto online\r\n" +
+					"copy /y \"" + local + "\" \"" + out + "~\" >nul\r\nexit /b 0\r\n:online\r\n" +
+					"copy /y \"" + online + "\" \"" + out + "~\" >nul\r\nexit /b %errorlevel%\r\n"
+			}
+			if err := os.WriteFile(filepath.Join(root, wrapper), []byte(body), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			a, why, answered := gradleClasspathWith(context.Background(), &jdk{home: tmp, java: filepath.Join(tmp, "java")}, gradleWrapper(root), root, filepath.Join(tmp, "s.gradle"), out)
+			if !answered {
+				t.Fatalf("no answer: %s", why)
+			}
+			var got []string
+			for _, e := range filepath.SplitList(a.cp) {
+				got = append(got, filepath.Base(e))
+			}
+			for _, x := range a.contexts {
+				if x.Failed != "" {
+					got = append(got, "failed:"+x.Failed)
+					break
+				}
+			}
+			if g := strings.Join(got, " "); g != c.want {
+				t.Errorf("%s, want %s", g, c.want)
+			}
+		})
 	}
 }
 

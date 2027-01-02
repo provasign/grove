@@ -267,7 +267,8 @@ func buildClasspathAt(ctx context.Context, j *jdk, root, tmp string) (string, st
 		if cp := normalizeClasspath(raw); cp != "" {
 			if runErr != nil && (anyFailedContext(contexts) || !collected) {
 				const note = "Maven classpath resolved for some modules only; types from the rest are unresolved"
-				if offline && askOnline(ctx) {
+				if offline {
+					// The local repository lacks some: ask once online too.
 					partial = func() (string, string, []JavaClasspathContext) { return cp, note, contexts }
 					continue
 				}
@@ -965,8 +966,8 @@ func addGradleEdge(out *[]JavaClasspathContext, idx map[string]int, root, rest s
 // gradleClasspath asks Gradle (the project's wrapper when present) for every
 // project's resolved classpath, offline first, then online.
 func gradleClasspath(ctx context.Context, j *jdk, root, tmp string) (string, string, []JavaClasspathContext) {
-	runner := filepath.Join(root, "gradlew")
-	if st, err := os.Stat(runner); err != nil || st.Mode()&0o111 == 0 {
+	runner := gradleWrapper(root)
+	if runner == "" {
 		if !commandExists("gradle") {
 			return "", "no Gradle wrapper or gradle executable, so the Gradle classpath is unavailable; external types unresolved", nil
 		}
@@ -983,10 +984,9 @@ func gradleClasspath(ctx context.Context, j *jdk, root, tmp string) (string, str
 	}
 	why := ""
 	for _, jj := range jdks {
-		cp, note, ok := gradleClasspathWith(ctx, jj, runner, root, script, out)
+		a, note, ok := gradleClasspathWith(ctx, jj, runner, root, script, out)
 		if ok {
-			b, _ := readGradleOut(out)
-			return cp, note, parseGradleClasspath(string(b), root)
+			return a.cp, a.note, a.contexts
 		}
 		if note != "" {
 			why = note
@@ -1034,11 +1034,12 @@ func readGradleOut(out string) ([]byte, error) {
 	return b, nil
 }
 
-func gradleClasspathWith(ctx context.Context, j *jdk, runner, root, script, out string) (string, string, bool) {
+func gradleClasspathWith(ctx context.Context, j *jdk, runner, root, script, out string) (gradleAnswer, string, bool) {
 	why := ""
+	var local *gradleAnswer // an incomplete answer of the offline run
 	for _, offline := range []bool{true, false} {
 		removeGradleOut(out)
-		args := []string{"-q", "--continue", "--no-configuration-cache", "-I", script, "-Dgrove.cp.out=" + out, "groveClasspath"}
+		args := []string{"-q", "--continue", "--no-configuration-cache", gradleNoReport, "-I", script, "-Dgrove.cp.out=" + out, "groveClasspath"}
 		if cache := gradleProjectCacheDir(filepath.Dir(script)); cache != "" {
 			args = append([]string{"--project-cache-dir", cache}, args...)
 		}
@@ -1059,24 +1060,61 @@ func gradleClasspathWith(ctx context.Context, j *jdk, runner, root, script, out 
 			if runErr == nil && errors.Is(err, fs.ErrNotExist) {
 				// The task ran and wrote no entry (the init script creates
 				// the file on the first one): no dependencies.
-				return "", "", true
+				return gradleAnswer{}, "", true
 			}
 			continue
 		}
-		if cp := normalizeClasspath(string(b)); cp != "" {
-			if runErr != nil {
-				if offline && askOnline(ctx) {
-					continue // the online run has these too
-				}
-				return cp, "Gradle classpath resolved for some projects only; types from the rest are unresolved", true
-			}
-			return cp, "", true
+		raw := string(b)
+		entries := stripGradleMarkers(raw)
+		a := gradleAnswer{cp: normalizeClasspath(entries), contexts: parseGradleClasspath(raw, root)}
+		if a.cp == "" && (runErr != nil || strings.TrimSpace(entries) != "") {
+			continue
 		}
-		if runErr == nil && strings.TrimSpace(stripGradleMarkers(string(b))) == "" {
-			return "", "", true
+		if runErr != nil {
+			a.note = "Gradle classpath resolved for some projects only; types from the rest are unresolved"
 		}
+		// The script reports a configuration it cannot resolve and goes on,
+		// so Gradle exits 0 with nothing in its cache as well.
+		if runErr == nil && !strings.Contains("\n"+raw, "\n#grove-failed\t") {
+			return a, "", true
+		}
+		if offline {
+			local = &a
+			continue
+		}
+		if local != nil && local.cp != "" && !betterClasspath(a.cp, a.contexts, local.cp, local.contexts) {
+			a = *local
+		}
+		return a, "", true
 	}
-	return "", why, false
+	if local != nil {
+		return *local, "", true
+	}
+	return gradleAnswer{}, why, false
+}
+
+// gradleNoReport: Gradle 8.13 and later write build/reports/problems into the
+// checkout after any run with a warning. Older versions ignore the property.
+const gradleNoReport = "-Dorg.gradle.problems.report=false"
+
+// gradleAnswer is the classpath one run of Gradle gave.
+type gradleAnswer struct {
+	cp, note string
+	contexts []JavaClasspathContext
+}
+
+// gradleWrapper is the project's own Gradle start script, "" without one.
+// Windows runs gradlew.bat, and files there have no execute permission.
+func gradleWrapper(root string) string {
+	name := "gradlew"
+	if runtime.GOOS == "windows" {
+		name = "gradlew.bat"
+	}
+	p := filepath.Join(root, name)
+	if st, err := os.Stat(p); err != nil || st.IsDir() || runtime.GOOS != "windows" && st.Mode()&0o111 == 0 {
+		return ""
+	}
+	return p
 }
 
 // gradleProjectCacheDir is where this run's Gradle project cache goes.
@@ -1158,12 +1196,6 @@ type classpathMemo struct {
 
 type classpathMemoKey struct{}
 
-// askOnlineKey marks a run that repeats one with a partial answer: it asks
-// the build tool online also when the local repository resolves a part.
-type askOnlineKey struct{}
-
-func askOnline(ctx context.Context) bool { return ctx.Value(askOnlineKey{}) != nil }
-
 // betterClasspath reports whether a new answer of the build is at least as
 // good as the old one: no more modules failed, and with as many, no fewer
 // entries.
@@ -1239,10 +1271,6 @@ func javacClasspathCachedContexts(ctx context.Context, j *jdk, root, tmp string,
 		if !again || cached.Note == "" && !anyFailedContext(cached.Contexts) {
 			return cached.Classpath, cached.Note, cached.Contexts
 		}
-	}
-	if usable {
-		// What the local repository has did not do last time.
-		ctx = context.WithValue(ctx, askOnlineKey{}, true)
 	}
 	cp, note, contexts := javacClasspathContexts(ctx, j, root, tmp)
 	if usable && !betterClasspath(cp, contexts, cached.Classpath, cached.Contexts) {
