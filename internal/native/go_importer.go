@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strings"
 	"sync"
 )
 
@@ -133,7 +134,7 @@ func (p *goProjectImporter) Import(path string) (*types.Package, error) {
 	// source for the rest of this pass instead of crashing the index.
 	if p.exportUnreadable == "" {
 		p.exportUnreadable = err.Error()
-		if src := goSourceDeps(context.Background(), p.root); src != nil {
+		if src, _ := goSourceDeps(context.Background(), p.root); src != nil {
 			p.fallback = src
 		} else {
 			p.fallback = failingImporter{err}
@@ -325,7 +326,34 @@ func goListExportPaths(root, path string) map[string]string {
 type goDeps struct {
 	exports map[string]string
 	source  types.Importer
-	root    string // where test-only imports missing from exports are listed
+	root    string            // where test-only imports missing from exports are listed
+	dirs    map[string]string // import path -> directory of its source
+}
+
+// addProjectDirs adds the dependencies whose source is in this repository:
+// the other modules of a go.work, or of a replace directive. `go list ./...`
+// names the packages of the root module only, so calls from it into them
+// counted as calls into a library (kubernetes and its staging modules).
+func (d goDeps) addProjectDirs(root string, pkgDirsByImport map[string][]string) {
+	for imp, dir := range d.dirs {
+		if len(pkgDirsByImport[imp]) > 0 {
+			continue
+		}
+		if rel, ok := relFile(root, dir); ok && !goCopiedDir(rel) {
+			pkgDirsByImport[imp] = []string{rel}
+		}
+	}
+}
+
+// goCopiedDir: a library's source kept under the repository, by vendoring or
+// in a module cache, is not the repository's own.
+func goCopiedDir(rel string) bool {
+	for seg := range strings.SplitSeq(rel, "/") {
+		if seg == "vendor" || strings.Contains(seg, "@") || len(seg) > 1 && seg[0] == '.' {
+			return true
+		}
+	}
+	return false
 }
 
 // goDepPackage is one dependency's source, as `go list -deps -json` lists it.

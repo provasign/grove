@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/provasign/grove/internal/core"
 )
 
 // workspaceForTest writes a repository whose go.mod replaces its library by
@@ -100,5 +102,34 @@ func TestGoVendoredWorkspaceOutsideUntrusted(t *testing.T) {
 		if _, ok := goWorkspaceFor(root); ok {
 			t.Errorf("untrusted, %q: followed", strings.TrimSpace(extra))
 		}
+	}
+}
+
+// The root module's listing does not name the packages of the other modules
+// of its workspace. Calls into them are still calls within the repository.
+func TestGoCallsIntoWorkspaceModule(t *testing.T) {
+	root := workspaceForTest(t, "work", "vendor")
+	sym := func(file, name, parent string, kind core.SymbolKind, line, end int) core.SymbolRecord {
+		q := name
+		if parent != "" {
+			q = parent + "." + name
+		}
+		return core.SymbolRecord{ID: file + "::" + q + "@b", FilePath: file, BlobSHA: "b", Language: "go", Kind: kind,
+			Name: name, QualifiedName: q, ParentSymbol: parent, Span: core.LineRange{Start: line, End: end}}
+	}
+	symbols := []core.SymbolRecord{
+		sym("main.go", "main", "", core.KindFunction, 8, 8),
+		sym("lib/lib.go", "Do", "", core.KindFunction, 3, 3),
+	}
+	files := []string{"main.go", "lib/lib.go"}
+	res := goAnalyzer{}.Analyze(context.Background(), Request{Root: root, Files: files, Symbols: symbols})
+	called, external := false, false
+	for _, e := range res.Edges {
+		called = called || e.Type == core.EdgeCalls && e.From == "main.go::main@b" && e.To == "lib/lib.go::Do@b" && e.Lines == "8:29"
+		external = external || e.Type == core.EdgeExternalRef && strings.Contains(e.Lines, "example.com/lib#")
+	}
+	// Another repository that declares the module still finds the call.
+	if !called || !external {
+		t.Fatalf("called=%v external=%v: %+v\n%q", called, external, res.Edges, res.Diagnostics)
 	}
 }

@@ -12,6 +12,7 @@ import (
 	"go/token"
 	"go/types"
 	"io"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
@@ -299,7 +300,7 @@ func (goAnalyzer) Analyze(ctx context.Context, req Request) Result {
 	exportDiag := ""
 	if rooted {
 		var deps goDeps
-		deps, exportDiag = goExportData(ctx, req.Root, topoKey+modules.replacedSources(req.Symbols))
+		deps, exportDiag = goExportData(ctx, req.Root, "dirs\x00"+topoKey+modules.replacedSources(req.Symbols))
 		semanticEdges, decls, semanticDiagnostics, unchecked = goSemanticEdges(ctx, req.Root, semFiles, req.Symbols, pkgs, deps)
 	}
 	unfinished := ""
@@ -722,6 +723,11 @@ func goSemanticEdges(ctx context.Context, root string, files []string, symbols [
 		}
 	}
 
+	// A module of its own is still one that other repositories can declare
+	// or use: calls into it are recorded for them as before (listed).
+	listed := maps.Clone(pkgDirsByImport)
+	deps.addProjectDirs(root, pkgDirsByImport)
+
 	filesByDir := map[string][]string{}
 	for _, file := range files {
 		filesByDir[packageDir(file)] = append(filesByDir[packageDir(file)], file)
@@ -820,7 +826,7 @@ func goSemanticEdges(ctx context.Context, root string, files []string, symbols [
 							outcomes[di] = dirOutcome{err: fmt.Errorf("internal error: %v%s", p, panicSite(debug.Stack()))}
 						}
 					}()
-					e, d, pkg, typeErr, err := goSemanticPackageEdges(root, u.pkgPath, u.dir, u.files, symbolIdx, pkgDirsByImport, projectImporter)
+					e, d, pkg, typeErr, err := goSemanticPackageEdges(root, u.pkgPath, u.dir, u.files, symbolIdx, pkgDirsByImport, listed, projectImporter)
 					outcomes[di] = dirOutcome{edges: e, decls: d, pkg: pkg, typeErr: typeErr, err: err}
 				}()
 			}
@@ -980,7 +986,7 @@ func goHostBuildOrder(root string, files []string) ([]string, map[string]bool) {
 	return append(host, other...), offHost
 }
 
-func goSemanticPackageEdges(root, pkgPath, dir string, files []string, symbolIdx goSymbolIndex, pkgDirsByImport map[string][]string, projectImporter types.Importer) ([]core.Edge, []compilerDecl, *types.Package, string, error) {
+func goSemanticPackageEdges(root, pkgPath, dir string, files []string, symbolIdx goSymbolIndex, pkgDirsByImport, listed map[string][]string, projectImporter types.Importer) ([]core.Edge, []compilerDecl, *types.Package, string, error) {
 	fset := token.NewFileSet()
 	files, offHost := goHostBuildOrder(root, files)
 	parsed := make([]*ast.File, 0, len(files))
@@ -1058,7 +1064,7 @@ func goSemanticPackageEdges(root, pkgPath, dir string, files []string, symbolIdx
 		if _, ok := goCapabilityRefKey(fn); ok {
 			return true
 		}
-		key, ok := goExternalRefKey(dir, fn, pkgDirsByImport, pkg)
+		key, ok := goExternalRefKey(dir, fn, listed, pkg)
 		return ok && strings.HasPrefix(key, goCryptoModule)
 	}
 	// The package's functions, for a value one of them returns
@@ -1087,7 +1093,7 @@ func goSemanticPackageEdges(root, pkgPath, dir string, files []string, symbolIdx
 					obj := info.Uses[n]
 					l, c := lines(n.Pos())
 					if fnObj, ok := obj.(*types.Func); ok {
-						if key, ok := goExternalRefKey(dir, fnObj, pkgDirsByImport, pkg); ok {
+						if key, ok := goExternalRefKey(dir, fnObj, listed, pkg); ok {
 							extRefs.add(ownerID, key, l, c)
 							if args, ok := callArgs[n.Pos()]; ok && strings.HasPrefix(key, goCryptoModule) {
 								capArgs.add(ownerID, core.CapabilityArgKey(key, outside.args(args)), l, c)
@@ -1100,10 +1106,10 @@ func goSemanticPackageEdges(root, pkgPath, dir string, files []string, symbolIdx
 						}
 						return true
 					}
-					if key, ok := goExternalTypeKey(dir, obj, pkgDirsByImport, pkg); ok {
+					if key, ok := goExternalTypeKey(dir, obj, listed, pkg); ok {
 						extRefs.add(ownerID, key, l, c)
 					}
-					if key, ok := goExternalValueKey(dir, obj, pkgDirsByImport, pkg); ok {
+					if key, ok := goExternalValueKey(dir, obj, listed, pkg); ok {
 						extRefs.add(ownerID, key, l, c)
 					}
 					if key, ok := goCapabilityValueKey(obj); ok {
@@ -1111,7 +1117,7 @@ func goSemanticPackageEdges(root, pkgPath, dir string, files []string, symbolIdx
 					}
 				case *ast.SelectorExpr:
 					if sel := info.Selections[n]; sel != nil && sel.Kind() == types.FieldVal && len(sel.Index()) == 1 {
-						if key, ok := goExternalFieldKey(dir, sel.Obj(), sel.Recv(), pkgDirsByImport, pkg); ok {
+						if key, ok := goExternalFieldKey(dir, sel.Obj(), sel.Recv(), listed, pkg); ok {
 							l, c := lines(n.Sel.Pos())
 							extRefs.add(ownerID, key, l, c)
 						}
@@ -1287,7 +1293,7 @@ func goSemanticPackageEdges(root, pkgPath, dir string, files []string, symbolIdx
 					if key, ok := goExternalIfaceCallKey(n.Fun, info, pkgDirsByImport); ok {
 						ifaceCalls.add(caller.ID, key, line, col)
 					}
-					if key, ok := goExternalRefKey(dir, goCalledFunc(n.Fun, info), pkgDirsByImport, pkg); ok {
+					if key, ok := goExternalRefKey(dir, goCalledFunc(n.Fun, info), listed, pkg); ok {
 						extRefs.add(caller.ID, key, line, col)
 						if strings.HasPrefix(key, goCryptoModule) {
 							capArgs.add(caller.ID, core.CapabilityArgKey(key, argFlow.callArgs(n)), line, col)
@@ -1320,7 +1326,7 @@ func goSemanticPackageEdges(root, pkgPath, dir string, files []string, symbolIdx
 					case resolvedOK && callee.ID == caller.ID:
 						marks.add(caller.ID, callee.Name, line, col)
 					case !resolvedOK:
-						if fnObj := goCalledFunc(n.Fun, info); fnObj != nil && goExternalConcrete(dir, fnObj, symbolIdx, pkgDirsByImport, pkg) {
+						if fnObj := goCalledFunc(n.Fun, info); fnObj != nil && goSettledElsewhere(dir, fnObj, symbolIdx, pkgDirsByImport, pkg) {
 							marks.add(caller.ID, fnObj.Name(), line, col)
 						}
 					}
@@ -1350,7 +1356,7 @@ func goSemanticPackageEdges(root, pkgPath, dir string, files []string, symbolIdx
 						// lib.Config{Name: v}: a field of another module's
 						// struct, set by name.
 						if litType != nil {
-							if key, ok := goExternalFieldKey(dir, fieldObj, litType, pkgDirsByImport, pkg); ok {
+							if key, ok := goExternalFieldKey(dir, fieldObj, litType, listed, pkg); ok {
 								line, col := lines(keyIdent.Pos())
 								extRefs.add(caller.ID, key, line, col)
 							}
@@ -1402,7 +1408,7 @@ func goSemanticPackageEdges(root, pkgPath, dir string, files []string, symbolIdx
 							line, col := lines(n.Pos())
 							pe.add(core.Edge{From: caller.ID, To: target.ID, Type: core.EdgeReads,
 								Confidence: 0.99, Source: core.EvidenceSourceNative}, line, col)
-						} else if key, ok := goExternalRefKey(dir, fnObj, pkgDirsByImport, pkg); ok {
+						} else if key, ok := goExternalRefKey(dir, fnObj, listed, pkg); ok {
 							// Another module's function used as a value.
 							line, col := lines(n.Pos())
 							extRefs.add(caller.ID, key, line, col)
@@ -1412,11 +1418,11 @@ func goSemanticPackageEdges(root, pkgPath, dir string, files []string, symbolIdx
 						}
 						return true
 					}
-					if key, ok := goExternalTypeKey(dir, info.Uses[n], pkgDirsByImport, pkg); ok {
+					if key, ok := goExternalTypeKey(dir, info.Uses[n], listed, pkg); ok {
 						line, col := lines(n.Pos())
 						extRefs.add(caller.ID, key, line, col)
 					}
-					if key, ok := goExternalValueKey(dir, info.Uses[n], pkgDirsByImport, pkg); ok {
+					if key, ok := goExternalValueKey(dir, info.Uses[n], listed, pkg); ok {
 						line, col := lines(n.Pos())
 						extRefs.add(caller.ID, key, line, col)
 					}
@@ -1450,7 +1456,7 @@ func goSemanticPackageEdges(root, pkgPath, dir string, files []string, symbolIdx
 				case *ast.SelectorExpr:
 					// x.Field on another module's struct.
 					if sel := info.Selections[n]; sel != nil && sel.Kind() == types.FieldVal && len(sel.Index()) == 1 {
-						if key, ok := goExternalFieldKey(dir, sel.Obj(), sel.Recv(), pkgDirsByImport, pkg); ok {
+						if key, ok := goExternalFieldKey(dir, sel.Obj(), sel.Recv(), listed, pkg); ok {
 							line, col := lines(n.Sel.Pos())
 							extRefs.add(caller.ID, key, line, col)
 						}
@@ -1732,13 +1738,14 @@ func goCalledFunc(expr ast.Expr, info *types.Info) *types.Func {
 	return nil
 }
 
-// goExternalConcrete: fn is a concrete function or method of a package
-// outside the project (stdlib or a dependency). An interface method is not
+// goSettledElsewhere: fn, which has no symbol, is a concrete function or
+// method, of a package outside the project (stdlib or a dependency) or of a
+// project file that is not indexed. No declaration of its name is meant. An interface method is not
 // one: its dynamic target may be a project type. A package go list did not
 // map but whose last path element names a project directory declaring the
 // same callable is treated as possibly the project's own.
-func goExternalConcrete(currentDir string, fn *types.Func, symbolIdx goSymbolIndex, pkgDirsByImport map[string][]string, selfPkg *types.Package) bool {
-	if fn.Pkg() == nil || goObjectDirs(currentDir, fn.Pkg(), pkgDirsByImport, selfPkg) != nil {
+func goSettledElsewhere(currentDir string, fn *types.Func, symbolIdx goSymbolIndex, pkgDirsByImport map[string][]string, selfPkg *types.Package) bool {
+	if fn.Pkg() == nil {
 		return false
 	}
 	sig, ok := fn.Type().(*types.Signature)
@@ -1747,6 +1754,9 @@ func goExternalConcrete(currentDir string, fn *types.Func, symbolIdx goSymbolInd
 	}
 	if recv := sig.Recv(); recv != nil && types.IsInterface(recv.Type()) {
 		return false
+	}
+	if goObjectDirs(currentDir, fn.Pkg(), pkgDirsByImport, selfPkg) != nil {
+		return true
 	}
 	return !symbolIdx.byBaseFunc[goCallableKey(path.Base(fn.Pkg().Path()), goFuncReceiverName(fn), fn.Name())]
 }
@@ -2427,8 +2437,8 @@ func goExportData(ctx context.Context, root, topoKey string) (goDeps, string) {
 				// take many minutes. Type the dependencies from source this
 				// time; the listing keeps compiling in the background and is
 				// cached for the next index.
-				if src := goSourceDeps(ctx, root); src != nil {
-					return goDeps{source: src}, "go list -export still compiling dependencies (cold build cache); this index typed them from source"
+				if src, dirs := goSourceDeps(ctx, root); src != nil {
+					return goDeps{source: src, dirs: dirs}, "go list -export still compiling dependencies (cold build cache); this index typed them from source"
 				}
 				return goDeps{}, "go list -export still compiling dependencies (cold build cache) and the dependency listing failed"
 			}
@@ -2436,17 +2446,18 @@ func goExportData(ctx context.Context, root, topoKey string) (goDeps, string) {
 				return goDeps{}, err.Error()
 			}
 		}
-		exports := map[string]string{}
+		exports, dirs := map[string]string{}, map[string]string{}
 		stale := false
 		dec := json.NewDecoder(bytesReader(out))
 		for {
-			var pkg struct{ ImportPath, Export string }
+			var pkg struct{ ImportPath, Dir, Export string }
 			if err := dec.Decode(&pkg); err != nil {
 				if err == io.EOF {
 					break
 				}
 				return goDeps{}, "go list -export JSON decode failed: " + err.Error()
 			}
+			dirs[pkg.ImportPath] = pkg.Dir
 			if pkg.Export == "" {
 				continue
 			}
@@ -2462,7 +2473,7 @@ func goExportData(ctx context.Context, root, topoKey string) (goDeps, string) {
 		if !hit {
 			saveGoListCache(root, goExportCache, topoKey, out)
 		}
-		return goDeps{exports: exports, root: root}, ""
+		return goDeps{exports: exports, root: root, dirs: dirs}, ""
 	}
 	return goDeps{}, ""
 }
@@ -2496,7 +2507,7 @@ func goExportWait(ctx context.Context) time.Duration {
 // goExportWait. Past it, the command keeps running in the background and
 // saves its listing to the cache when it finishes (until ctx ends).
 func goListExportBounded(ctx context.Context, root, topoKey string) ([]byte, bool, error) {
-	cmd := goCommand(ctx, root, "list", "-e", "-deps", "-export", "-json=ImportPath,Export", "./...")
+	cmd := goCommand(ctx, root, "list", "-e", "-deps", "-export", "-json=ImportPath,Dir,Export", "./...")
 	var stdout bytes.Buffer
 	var stderr strings.Builder
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
@@ -2527,13 +2538,14 @@ func goListExportBounded(ctx context.Context, root, topoKey string) ([]byte, boo
 
 // goSourceDeps lists the dependency packages' source (`go list -deps`
 // without -export compiles nothing) for goSourceImporter.
-func goSourceDeps(ctx context.Context, root string) types.Importer {
+func goSourceDeps(ctx context.Context, root string) (types.Importer, map[string]string) {
 	cmd := goCommand(ctx, root, "list", "-e", "-deps", "-json=ImportPath,Dir,GoFiles,CgoFiles,ImportMap", "./...")
 	out, err := cmd.Output()
 	if err != nil {
-		return nil
+		return nil, nil
 	}
 	var pkgs []goDepPackage
+	dirs := map[string]string{}
 	dec := json.NewDecoder(bytesReader(out))
 	for {
 		var p goDepPackage
@@ -2541,11 +2553,12 @@ func goSourceDeps(ctx context.Context, root string) types.Importer {
 			break
 		}
 		pkgs = append(pkgs, p)
+		dirs[p.ImportPath] = p.Dir
 	}
 	if len(pkgs) == 0 {
-		return nil
+		return nil, nil
 	}
-	return newGoSourceImporter(pkgs)
+	return newGoSourceImporter(pkgs), dirs
 }
 
 // goFuncSlotKey keys a project function's parameter or result slot for the

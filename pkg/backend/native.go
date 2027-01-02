@@ -53,7 +53,8 @@ func AnalyzeScreened(ctx context.Context, root string, symbols []Symbol, files, 
 // AnalyzeCheckout runs the passes in the checkout itself, with its own build
 // tools, exactly as the SQLite indexer does for a trusted repository. The
 // tools see every file on disk. Nothing they say about a file outside files
-// leaves this function: neither its declarations nor its path.
+// leaves this function: neither its declarations nor its path, nor a name that
+// only such files hold (see conceal).
 // The caller decides on trust. An operator's GROVE_UNTRUSTED still applies.
 func AnalyzeCheckout(ctx context.Context, root string, symbols []Symbol, files, passes []string) (NativePass, error) {
 	// A compiler types a package from all of its files. Name the withheld
@@ -62,7 +63,7 @@ func AnalyzeCheckout(ctx context.Context, root string, symbols []Symbol, files, 
 	for _, f := range files {
 		admitted[f] = true
 	}
-	var withheld []string
+	var withheld, unread []string
 	filter := NewFilter(root)
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil || path == root {
@@ -74,22 +75,29 @@ func AnalyzeCheckout(ctx context.Context, root string, symbols []Symbol, files, 
 			}
 			return ctx.Err()
 		}
-		if !d.Type().IsRegular() || !Supported(path) || filter.FileIgnored(path) {
-			return nil
-		}
-		if info, err := d.Info(); err != nil || info.Size() > MaxFile {
+		if !d.Type().IsRegular() || !Supported(path) {
 			return nil
 		}
 		rel, err := filepath.Rel(root, path)
-		if rel = filepath.ToSlash(rel); err == nil && !admitted[rel] {
+		if rel = filepath.ToSlash(rel); err != nil || admitted[rel] {
+			return err
+		}
+		info, err := d.Info()
+		if filter.FileIgnored(path) || err != nil || info.Size() > MaxFile {
+			unread = append(unread, rel) // not handed over, and yet a compiler can find it
+		} else {
 			withheld = append(withheld, rel)
 		}
-		return err
+		return nil
 	})
 	if err != nil {
 		return NativePass{}, err
 	}
-	return analyze(ctx, root, symbols, files, withheld, passes)
+	pass, err := analyze(ctx, root, symbols, files, withheld, passes)
+	if err != nil {
+		return NativePass{}, err
+	}
+	return pass, pass.conceal(ctx, root, files, slices.Concat(withheld, unread))
 }
 
 // analyze reports on files only. The passes may also read withheld.

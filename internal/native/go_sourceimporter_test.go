@@ -15,7 +15,7 @@ func TestGoSourceImporterTypesDependencies(t *testing.T) {
 	root := t.TempDir()
 	_ = os.WriteFile(filepath.Join(root, "go.mod"), []byte("module ex\n\ngo 1.22\n"), 0o644)
 	_ = os.WriteFile(filepath.Join(root, "main.go"), []byte("package main\n\nimport \"net/http\"\n\nfunc main() { _ = http.Client{} }\n"), 0o644)
-	imp := goSourceDeps(context.Background(), root)
+	imp, _ := goSourceDeps(context.Background(), root)
 	if imp == nil {
 		t.Skip("go list unavailable")
 	}

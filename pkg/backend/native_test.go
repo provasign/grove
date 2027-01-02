@@ -72,12 +72,15 @@ func TestAnalyzeScreenedInvalidInputs(t *testing.T) {
 // and leave no trace in the result.
 func TestAnalyzeCheckoutWithholds(t *testing.T) {
 	t.Setenv("GOWORK", "off")
-	root := t.TempDir()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	for name, data := range map[string]string{
 		"go.mod":         "module demo.test/m\n\ngo 1.23\n",
-		"m.go":           "package m\n\nimport \"demo.test/m/held\"\n\ntype T struct{}\n\nfunc (T) Hit() {}\n\ntype U struct{}\n\nfunc (U) Hit() {}\n\nfunc F() { held.Pick(T{}).Hit() }\n\nfunc G() { zqHelper().Hit() }\n",
+		"m.go":           "package m\n\nimport \"demo.test/m/held\"\n\ntype T struct{}\n\nfunc (T) Hit() {}\n\ntype U struct{}\n\nfunc (U) Hit() {}\n\nfunc F() { held.Pick(T{}).Hit() }\n\nfunc G() { zqHelper().Hit() }\n\nfunc H() { held.New().Hit() }\n",
 		"hidden.go":      "package m\n\nfunc zqHelper() T { return T{} }\n",
-		"held/hidden.go": "package held\n\nfunc Pick[V any](v V) V { type inner struct{}; return v }\n",
+		"held/hidden.go": "package held\n\nfunc Pick[V any](v V) V { type inner struct{}; return v }\n\ntype W struct{}\n\nfunc (W) Hit() {}\n\nfunc New() W { return W{} }\n",
 	} {
 		if err := os.MkdirAll(filepath.Dir(filepath.Join(root, name)), 0700); err != nil {
 			t.Fatal(err)
@@ -86,7 +89,7 @@ func TestAnalyzeCheckoutWithholds(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	err := IndexBatch(t.Context(), Batch{Count: 1, Root: root, Path: func(int) string { return filepath.Join(root, "m.go") },
+	err = IndexBatch(t.Context(), Batch{Count: 1, Root: root, Path: func(int) string { return filepath.Join(root, "m.go") },
 		Prepare: func(rows []Extraction) (*Resolution, error) {
 			symbols := rows[0].Symbols
 			pass, err := AnalyzeCheckout(t.Context(), root, symbols, []string{"go.mod", "m.go"}, Analyzers())
@@ -103,6 +106,11 @@ func TestAnalyzeCheckoutWithholds(t *testing.T) {
 					}
 					if e.Type == "calls" && e.Source == "native" && strings.Contains(e.To, "T.Hit") {
 						typed[e.From] = true
+					}
+					// The compiler knows that H calls a withheld method, so
+					// it calls no admitted one of that name.
+					if e.Type == "calls" && strings.Contains(e.From, "::H@") {
+						t.Errorf("guess where the compiler knew better: %+v", e)
 					}
 				}
 				if len(typed) != 2 {
