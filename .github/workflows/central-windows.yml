@@ -6,6 +6,9 @@ permissions:
   contents: read
 jobs:
   windows:
+    # A quarter of an hour: not on every push. Put [windows] in the message of
+    # the newest commit to run it, and do so before a merge into main.
+    if: contains(github.event.head_commit.message, '[windows]')
     runs-on: windows-latest
     timeout-minutes: 55
     env:

@@ -4,7 +4,7 @@ build:
 	go build -o bin/grove ./cmd/grove
 
 test:
-	go test ./...
+	bash scripts/test.sh
 
 lint:
 	go vet ./...
