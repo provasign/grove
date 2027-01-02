@@ -135,7 +135,7 @@ func (kotlinAnalyzer) Analyze(ctx context.Context, req Request) Result {
 	}
 	diags := []string{"recorded " + itoa(sites) + " Kotlin library reference(s) from source; " + itoa(len(edges)) + " symbol(s) re-recorded"}
 	if note != "" {
-		diags = append(diags, note)
+		diags = append(diags, missingTypes(ctx, note))
 	}
 	return Result{Edges: edges, Diagnostics: diags}
 }

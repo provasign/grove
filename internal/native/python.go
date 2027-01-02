@@ -355,7 +355,7 @@ print(json.dumps({"edges": edges, "calls": calls, "types": types, "skipped": ski
 		},
 	}
 	if len(payload.Skipped) > 0 {
-		res.Diagnostics = append(res.Diagnostics, name+" could not follow "+itoa(len(payload.Skipped))+" file(s) nested too deeply: "+strings.Join(payload.Skipped, ", "))
+		res.Diagnostics = append(res.Diagnostics, missingTypes(ctx, name+" could not follow "+itoa(len(payload.Skipped))+" file(s) nested too deeply: "+strings.Join(payload.Skipped, ", ")))
 	}
 	if scopedDirs != nil {
 		res.Partial = map[string][]string{"python": scopedDirs}

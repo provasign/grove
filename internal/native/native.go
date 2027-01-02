@@ -231,6 +231,9 @@ type Result struct {
 	// not get through them: unavailable, failed or timed out. The indexer
 	// schedules their retry.
 	Incomplete map[string]Incomplete
+	// MissingTypes says, by analyzer, why a pass that ran lacks some types:
+	// every reason it met, in order.
+	MissingTypes map[string][]string
 	// NoFiles names analyzers the repository has no file for.
 	NoFiles []string
 	// Disabled names analyzers the configuration turns off. Their edges are
@@ -405,6 +408,7 @@ func AnalyzeChangedFiles(ctx context.Context, root string, symbols []core.Symbol
 			timeout = owed.budget(timeout)
 		}
 		runCtx, cancel := context.WithTimeout(ctx, timeout)
+		runCtx, missing := withMissingTypes(runCtx)
 		req := Request{Root: root, Symbols: symbols, Files: reqFiles, ChangedFiles: changedFiles, FileSetChanged: cfg.FileSetChanged, LinkedRoots: cfg.LinkedRoots, Resident: cfg.Resident, PrevChanged: cfg.PrevChanged, CallerFiles: cfg.CallerFiles, CompilerFacts: cfg.CompilerFacts}
 		if full {
 			req.ChangedFiles = nil // a full pass analyzes every package
@@ -453,6 +457,12 @@ func AnalyzeChangedFiles(ctx context.Context, root string, symbols []core.Symbol
 				combined.Unavailable = append(combined.Unavailable, analyzer.Name())
 			}
 			continue
+		}
+		if len(*missing) > 0 {
+			if combined.MissingTypes == nil {
+				combined.MissingTypes = map[string][]string{}
+			}
+			combined.MissingTypes[analyzer.Name()] = *missing
 		}
 		combined.Edges = append(combined.Edges, result.Edges...)
 		combined.Symbols = append(combined.Symbols, result.Symbols...)

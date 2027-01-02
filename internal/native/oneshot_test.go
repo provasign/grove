@@ -314,6 +314,45 @@ func TestPartialClasspathIsAskedForOnline(t *testing.T) {
 	}
 }
 
+// A module whose libraries do not resolve offline is listed from POMs alone. The
+// list names jars that nobody downloaded: no complete classpath, and one more
+// reason to ask online.
+func TestListedJarsAreDownloaded(t *testing.T) {
+	root, bin, repo := t.TempDir(), t.TempDir(), t.TempDir()
+	here, late := filepath.Join(repo, "g", "here", "1", "here-1.jar"), filepath.Join(repo, "g", "late", "1", "late-1.jar")
+	source(t, repo, map[string]string{"g/here/1/here-1.jar": "x"})
+	source(t, root, map[string]string{
+		"pom.xml":   "<project><artifactId>p</artifactId><modules><module>a</module><module>b</module></modules></project>",
+		"a/pom.xml": "<project><artifactId>a</artifactId></project>",
+		"b/pom.xml": "<project><artifactId>b</artifactId></project>",
+	})
+	down := filepath.Join(bin, "down")
+	header := func(goal, module string) string {
+		return "echo '[INFO] --- dependency:3.6.1:" + goal + " (default-cli) @ " + module + " ---'\n"
+	}
+	script(t, filepath.Join(bin, "mvn"), "case \"$*\" in *collect*)\n"+header("collect", "b")+"echo '[INFO]    g:late:jar:1:compile'\nexit 0;;\nesac\n"+
+		header("build-classpath", "a")+"echo '[INFO] Dependencies classpath:'\necho "+here+"\n"+header("build-classpath", "b")+
+		"case \"$*\" in *'-o '*) off=1;; esac\n"+
+		"if [ -n \"$off\" ] || [ -e "+down+" ]; then echo '[ERROR] Failed to execute goal on project b: Could not resolve dependencies'; exit 1; fi\n"+
+		"mkdir -p "+filepath.Dir(late)+"; echo x > "+late+"\necho '[INFO] Dependencies classpath:'\necho "+late+"\n")
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("GROVE_MAVEN_ARGS", "-Dmaven.repo.local="+repo)
+	ask := func() (string, string) {
+		cp, note, _ := javacClasspathCachedContexts(withClasspathMemo(t.Context()), &jdk{home: "/nonexistent", java: "/nonexistent/java"}, root, t.TempDir(), true)
+		return cp, note
+	}
+	source(t, bin, map[string]string{"down": ""})
+	if cp, note := ask(); cp != here || !strings.Contains(note, "late-1.jar") {
+		t.Errorf("registry down: %q, %q", cp, note)
+	}
+	if err := os.Remove(down); err != nil {
+		t.Fatal(err)
+	}
+	if cp, note := ask(); cp != here+string(os.PathListSeparator)+late || note != "" {
+		t.Errorf("registry back: %q, %q", cp, note)
+	}
+}
+
 // The script Grove gives Gradle reports what it cannot resolve and goes on, so
 // Gradle exits 0 with an empty cache too. Each run here writes the answer
 // named for it; the project's own wrapper is what runs, on Windows as well.

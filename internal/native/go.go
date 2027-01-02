@@ -301,6 +301,9 @@ func (goAnalyzer) Analyze(ctx context.Context, req Request) Result {
 	if rooted {
 		var deps goDeps
 		deps, exportDiag = goExportData(ctx, req.Root, "dirs\x00"+topoKey+modules.replacedSources(req.Symbols))
+		if deps.exports == nil && deps.source == nil {
+			missingTypes(ctx, exportDiag)
+		}
 		semanticEdges, decls, semanticDiagnostics, unchecked = goSemanticEdges(ctx, req.Root, semFiles, req.Symbols, pkgs, deps)
 	}
 	unfinished := ""
@@ -348,11 +351,15 @@ func (goAnalyzer) Analyze(ctx context.Context, req Request) Result {
 	edges = append(edges, typeUseEdges...)
 
 	head := []string{"go list resolved " + itoa(len(pkgs)) + " package(s)"}
+	if rooted && len(pkgs) == 0 {
+		missingTypes(ctx, head[0])
+	}
 	if cacheHit {
 		head[0] += " (topology cache hit)"
 	}
 	if !rooted {
 		head[0] = "no go.mod or go.work at the repository root: calls in its " + itoa(len(modules.mods)) + " nested module(s) are resolved from source, not type-checked"
+		missingTypes(ctx, head[0])
 	}
 	head = append(head,
 		"resolved "+itoa(countEdgesOfType(callSiteEdges, core.EdgeCalls))+" native call-site edge(s)",
@@ -364,7 +371,7 @@ func (goAnalyzer) Analyze(ctx context.Context, req Request) Result {
 		head = append(head, "built with GOEXPERIMENT="+e+": the repository imports packages the toolchain ships behind it")
 	}
 	if n, first := goListLoadErrors(pkgs); n > 0 {
-		head = append(head, "go list: "+itoa(n)+" package(s) did not fully load ("+clip(first, 200)+"); they are type-checked partially")
+		head = append(head, missingTypes(ctx, "go list: "+itoa(n)+" package(s) did not fully load ("+clip(first, 200)+"); they are type-checked partially"))
 	}
 	head = append(head, scopeDiag...)
 	return Result{
@@ -758,7 +765,7 @@ func goSemanticEdges(ctx context.Context, root string, files []string, symbols [
 	for _, d := range projectImporter.preloadProjectImports(analyzedImports, unlistedImports) {
 		if !seenDiag[d] {
 			seenDiag[d] = true
-			diagnostics = append(diagnostics, d)
+			diagnostics = append(diagnostics, missingTypes(ctx, d))
 		}
 	}
 	// Per-package type-checks are independent and symbolIdx/pkgDirsByImport
@@ -845,13 +852,13 @@ func goSemanticEdges(ctx context.Context, root string, files []string, symbols [
 			continue
 		}
 		if o.err != nil {
-			diagnostics = append(diagnostics, "semantic package "+units[di].dir+" skipped: "+o.err.Error())
+			diagnostics = append(diagnostics, missingTypes(ctx, "semantic package "+units[di].dir+" skipped: "+o.err.Error()))
 			continue
 		}
 		if o.typeErr != "" {
 			// Same form as an imported package's partial check, so readers
 			// (prism's partialTypeCheck) see the analysed package too.
-			diagnostics = append(diagnostics, "project import "+units[di].pkgPath+" type-checked partially: "+clip(o.typeErr, 300))
+			diagnostics = append(diagnostics, missingTypes(ctx, "project import "+units[di].pkgPath+" type-checked partially: "+clip(o.typeErr, 300)))
 		}
 		edges = append(edges, o.edges...)
 		decls = append(decls, o.decls...)
@@ -863,7 +870,7 @@ func goSemanticEdges(ctx context.Context, root string, files []string, symbols [
 		_, failing := projectImporter.fallback.(failingImporter)
 		projectImporter.fallbackMu.Unlock()
 		if failing {
-			diagnostics = append(diagnostics, "go export data unreadable and the dependency listing failed; dependency types are missing: "+clip(msg, 300))
+			diagnostics = append(diagnostics, missingTypes(ctx, "go export data unreadable and the dependency listing failed; dependency types are missing: "+clip(msg, 300)))
 		} else {
 			diagnostics = append(diagnostics, "go export data unreadable; dependencies typed from source instead: "+clip(msg, 300))
 		}

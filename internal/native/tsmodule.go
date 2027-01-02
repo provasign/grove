@@ -67,6 +67,18 @@ func tsUsableModule(dir string) bool {
 	return v != "" && tsMajor(v) < 7
 }
 
+// tsResolvedFrom is the file that require('typescript') loads in dir, or "".
+func tsResolvedFrom(dir string) string {
+	cmd := exec.Command("node", "-e", "process.stdout.write(require.resolve('typescript'))")
+	cmd.Dir = dir
+	cmd.Env = scrubbedEnv()
+	out, err := cmd.Output()
+	if err != nil {
+		return ""
+	}
+	return string(out)
+}
+
 // tsModuleFor is the typescript the analyzer loads for root: "" for the
 // project's own (resolved by require from the run directory), else the
 // path of an external one. ok is false when neither serves; reason then
@@ -76,13 +88,9 @@ func tsModuleFor(root string) (module string, ok bool, reason string) {
 	if untrustedMode(root) {
 		cwd = neutralNodeCWD(root)
 	}
-	cmd := exec.Command("node", "-e", "process.stdout.write(require.resolve('typescript'))")
-	cmd.Dir = cwd
-	cmd.Env = scrubbedEnv()
-	resolved, err := cmd.Output()
 	own := ""
-	if err == nil {
-		if v := typescriptVersion(string(resolved)); tsMajor(v) >= 7 {
+	if resolved := tsResolvedFrom(cwd); resolved != "" {
+		if v := typescriptVersion(resolved); tsMajor(v) >= 7 {
 			own = v
 		} else {
 			return "", true, ""

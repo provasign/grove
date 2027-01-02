@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"os/exec"
 	"path"
@@ -220,12 +221,41 @@ func javacClasspathContexts(ctx context.Context, j *jdk, root, tmp string) (stri
 	if note == "" {
 		note = failedContextsNote(contexts)
 	}
+	if jars := notDownloaded(root, contexts); note == "" && len(jars) > 0 {
+		n := len(jars)
+		if n > 5 {
+			jars = append(jars[:5:5], "and "+itoa(n-5)+" more")
+		}
+		note = itoa(n) + " library jar(s) not downloaded; their types are unresolved: " + strings.Join(jars, ", ")
+	}
 	if note != "" {
 		if why := buildRunOf(ctx).withheldNote(); why != "" {
 			note += "; " + why
 		}
 	}
 	return cp, note, contexts
+}
+
+// notDownloaded names the library jars that a build lists and the disk does not
+// have. Listing a module's dependencies downloads none (mavenCollectFailed), so
+// the list alone is no classpath. What the build itself makes is left out: its
+// sources stand in for it.
+func notDownloaded(root string, contexts []JavaClasspathContext) []string {
+	gone := map[string]bool{}
+	for _, c := range contexts {
+		for _, e := range c.Classpath {
+			if !strings.HasSuffix(e, ".jar") {
+				continue
+			}
+			if rel, err := filepath.Rel(root, e); err == nil && filepath.IsLocal(rel) {
+				continue
+			}
+			if _, err := os.Stat(e); errors.Is(err, fs.ErrNotExist) {
+				gone[filepath.Base(e)] = true
+			}
+		}
+	}
+	return slices.Sorted(maps.Keys(gone))
 }
 
 // buildClasspathAt asks the build at dir (Maven's pom.xml, else Gradle)
@@ -280,8 +310,12 @@ func buildClasspathAt(ctx context.Context, j *jdk, root, tmp string) (string, st
 			raw, printed = string(b), true
 		}
 		if cp := normalizeClasspath(raw); cp != "" {
-			if runErr != nil && (anyFailedContext(contexts) || !collected) {
-				const note = "Maven classpath resolved for some modules only; types from the rest are unresolved"
+			unresolved := anyFailedContext(contexts) || !collected
+			if runErr != nil && (unresolved || len(notDownloaded(root, contexts)) > 0) {
+				note := "" // the caller names the jars
+				if unresolved {
+					note = "Maven classpath resolved for some modules only; types from the rest are unresolved"
+				}
 				if offline {
 					// The local repository lacks some: ask once online too.
 					partial = func() (string, string, []JavaClasspathContext) { return cp, note, contexts }
@@ -1263,8 +1297,9 @@ func javacClasspathCachedContexts(ctx context.Context, j *jdk, root, tmp string,
 	// stays failed, 9 Gradle projects' entries no longer interleaved (one
 	// output file per project), 10 builds below the root that the root's
 	// build does not include, 11 Gradle source sets other than main and
-	// test; an older entry is gathered again.
-	const format = 11
+	// test, 12 jars that were listed and never downloaded are asked for; an
+	// older entry is gathered again.
+	const format = 12
 	usable := false
 	var cached struct {
 		Key, Classpath, Note string
@@ -1283,7 +1318,7 @@ func javacClasspathCachedContexts(ctx context.Context, j *jdk, root, tmp string,
 			}
 		}
 		usable = true
-		if !again || cached.Note == "" && !anyFailedContext(cached.Contexts) {
+		if !again || cached.Note == "" && !anyFailedContext(cached.Contexts) && len(notDownloaded(root, cached.Contexts)) == 0 {
 			return cached.Classpath, cached.Note, cached.Contexts
 		}
 	}
@@ -2126,13 +2161,16 @@ func javacResolveScoped(ctx context.Context, req Request) (edges []core.Edge, di
 	diags = []string{"javac attributed " + itoa(payload.Files) + " file(s)" + batchNote + " (" + itoa(payload.Errors) + " compile error(s) tolerated); " +
 		itoa(len(payload.Calls)) + " call and " + itoa(len(payload.Members)) + " field reference candidate(s)"}
 	if cpNote != "" {
-		diags = append(diags, cpNote)
+		diags = append(diags, missingTypes(ctx, cpNote))
+	}
+	if payload.Errors > 0 {
+		missingTypes(ctx, diags[0])
 	}
 	if unplaced > 0 {
 		diags = append(diags, itoa(unplaced)+" use(s) that javac resolved are at no indexed declaration and in no answer")
 	}
 	if n := len(payload.Crashed); n > 0 {
-		diags = append(diags, "javac failed on "+itoa(n)+" file(s) that do not compile ("+clip(strings.Join(payload.Crashed, ", "), 300)+"); their calls may be missing, the other files' are resolved")
+		diags = append(diags, missingTypes(ctx, "javac failed on "+itoa(n)+" file(s) that do not compile ("+clip(strings.Join(payload.Crashed, ", "), 300)+"); their calls may be missing, the other files' are resolved"))
 	}
 	if scopedDirs != nil {
 		diags = append(diags, "scoped to "+itoa(len(scopedDirs))+" affected package dir(s); other packages' compiler edges carried forward")

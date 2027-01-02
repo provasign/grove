@@ -128,7 +128,7 @@ func TestJavacClasspathCacheFollowsBuildFiles(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(cache), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	b, _ := json.Marshal(map[string]any{"Key": key, "Classpath": jar, "Format": 11})
+	b, _ := json.Marshal(map[string]any{"Key": key, "Classpath": jar, "Format": 12})
 	if err := os.WriteFile(cache, b, 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -138,7 +138,7 @@ func TestJavacClasspathCacheFollowsBuildFiles(t *testing.T) {
 	// A module's jar that was not on disk when the merged list was made
 	// joins it once it is, and the cache is rewritten.
 	late := filepath.Join(root, "late.jar")
-	b, _ = json.Marshal(map[string]any{"Key": key, "Classpath": jar, "Format": 11,
+	b, _ = json.Marshal(map[string]any{"Key": key, "Classpath": jar, "Format": 12,
 		"Contexts": []map[string]any{{"dir": "m", "scope": "main", "classpath": []string{jar, late}}}})
 	if err := os.WriteFile(cache, b, 0o644); err != nil {
 		t.Fatal(err)

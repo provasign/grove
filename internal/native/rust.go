@@ -152,7 +152,7 @@ func (rustAnalyzer) Analyze(ctx context.Context, req Request) Result {
 		// rust-analyzer (resident or scip) runs the crate's build scripts and
 		// proc macros: repository code. Untrusted mode keeps the cargo
 		// metadata and parser edges only (SEC-01).
-		res.Diagnostics = append(res.Diagnostics, "rust-analyzer pass skipped: untrusted mode will not run this repository's build scripts or proc macros")
+		res.Diagnostics = append(res.Diagnostics, missingTypes(ctx, "rust-analyzer pass skipped: untrusted mode will not run this repository's build scripts or proc macros"))
 		reuse("untrusted mode")
 		res.Edges = edges
 		return rustPartialAll(req, res)
@@ -173,7 +173,7 @@ func (rustAnalyzer) Analyze(ctx context.Context, req Request) Result {
 	if rustScipNeeded(req, macroFiles, record) {
 		rustWorkerWarm(req)
 		if bin, reason := rustAnalyzerBin(); bin == "" {
-			res.Diagnostics = append(res.Diagnostics, "rust-analyzer pass skipped: "+reason)
+			res.Diagnostics = append(res.Diagnostics, missingTypes(ctx, "rust-analyzer pass skipped: "+reason))
 			reuse("rust-analyzer unavailable")
 		} else if raw, err := runRustAnalyzerScip(ctx, bin, req.Root); err != nil {
 			res.Unfinished = "rust-analyzer scip failed: " + err.Error()

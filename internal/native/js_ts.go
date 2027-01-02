@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -346,6 +347,7 @@ func (jsTSAnalyzer) Analyze(ctx context.Context, req Request) Result {
 			VisitMs   int `json:"visitMs"`
 		} `json:"timing"`
 		ConfigErrors []string `json:"configErrors"`
+		Unresolved   []string `json:"unresolved"`
 		CacheSheds   int64    `json:"cacheSheds"`
 		Edges        []struct {
 			From string `json:"from"`
@@ -530,6 +532,16 @@ func (jsTSAnalyzer) Analyze(ctx context.Context, req Request) Result {
 			"resolved " + itoa(len(payload.Types)) + " native type-use candidate(s)",
 			"resolved " + itoa(len(payload.Members)) + " native member-reference candidate(s)",
 		}, payload.ConfigErrors...),
+	}
+	for _, e := range payload.ConfigErrors {
+		missingTypes(ctx, e)
+	}
+	if n := len(payload.Unresolved); n > 0 {
+		list := payload.Unresolved
+		if n > 5 {
+			list = append(slices.Clone(list[:5]), "and "+itoa(n-5)+" more")
+		}
+		res.Diagnostics = append(res.Diagnostics, missingTypes(ctx, "imported package(s) not installed: "+strings.Join(list, ", ")))
 	}
 	if len(declared) > 0 {
 		res.Symbols = declared
@@ -799,6 +811,7 @@ const edgeKeys = new Set();
 const callKeys = new Set();
 const typeKeys = new Set();
 const configErrors = [];
+const unresolved = new Set();
 const configByPath = new Map();
 const configs = [];
 const rootAbs = path.resolve(root);
@@ -926,7 +939,13 @@ function projectHost(project) {
 function addModuleEdge(spec, abs, from, options, host) {
   if (!spec) return;
   const resolved = ts.resolveModuleName(spec, abs, options, host).resolvedModule;
-  if (!resolved || !resolved.resolvedFileName) return;
+  if (!resolved || !resolved.resolvedFileName) {
+    // A package nobody installed: everything it declares is typed any. An
+    // asset, a bundler's virtual module or Node's own is no such package.
+    const name = spec.split('/').slice(0, spec[0] === '@' ? 2 : 1).join('/');
+    if (/^@?[a-z0-9]/i.test(spec) && !spec.includes(':') && !require('module').builtinModules.includes(name)) unresolved.add(name);
+    return;
+  }
   const targetRel = rel(resolved.resolvedFileName);
   if (targetRel.startsWith('..') || path.isAbsolute(targetRel)) return;
   const key = from + '\0' + targetRel;
@@ -1761,7 +1780,7 @@ if (uncovered.length > 0) {
 }
 return {files: loadedFiles.size, configs: configs.length, solutionConfigs, inferredFiles, timing, narrowed,
   scopedDirs: visitDirs === null ? null : [...visitDirs], cacheSheds: STATE.sheds,
-  configErrors, edges, calls, types, exts, members, decls};
+  configErrors, unresolved: [...unresolved].sort(), edges, calls, types, exts, members, decls};
 }
 if (process.env.GROVE_TS_WORKER === '1') {
   const rl = require('readline').createInterface({input: process.stdin, crlfDelay: Infinity});
