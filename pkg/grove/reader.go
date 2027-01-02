@@ -3,7 +3,6 @@ package grove
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"path"
 	"path/filepath"
 	"regexp"
@@ -93,31 +92,6 @@ const (
 
 func ParseArgOrigin(s string) (kind byte, a, b int, ok bool) { return core.ParseArgOrigin(s) }
 
-// withDeclaringCopies fills ExternalRef.Declared from the declaring-copy
-// records (few: only re-exported targets have one).
-func (r *Reader) withDeclaringCopies(ctx context.Context, refs []ExternalRef) ([]ExternalRef, error) {
-	records, err := r.st.AllExternalCopyRecords(ctx)
-	if err != nil || len(records) == 0 {
-		return refs, err
-	}
-	type site struct {
-		file, from, key string
-		line, col       int
-	}
-	dirs := map[site]string{}
-	for _, x := range parseExternalRefs(records, nil) {
-		key, dir, ok := strings.Cut(x.Key, "=")
-		if ok {
-			dirs[site{x.File, x.From, key, x.Line, x.Col}] = dir
-		}
-	}
-	for i := range refs {
-		x := &refs[i]
-		x.Declared = dirs[site{x.File, x.From, x.Key, x.Line, x.Col}]
-	}
-	return refs, nil
-}
-
 // externalRefScanKeys is the number of keys above which ExternalRefs reads
 // every record once and filters in memory. The store's key filter is a
 // substring test per key over every record: on grafana (296k sites) one key
@@ -149,7 +123,7 @@ func (r *Reader) ExternalRefs(ctx context.Context, keys []string) ([]ExternalRef
 	for _, k := range keys {
 		want[k] = true
 	}
-	return r.withDeclaringCopies(ctx, parseExternalRefs(records, want))
+	return withDeclaringCopies(ctx, r.st, parseExternalRefs(records, want))
 }
 
 // parseExternalRefs expands marker records into sites, keeping the keys in
@@ -218,15 +192,7 @@ func (r *Reader) ExternalImplementers(ctx context.Context, ifaces []string) ([]E
 // AllExternalRefs returns every external reference the index records, in
 // the order of ExternalRefs. It is what a link bundle is built from.
 func (r *Reader) AllExternalRefs(ctx context.Context) ([]ExternalRef, error) {
-	records, err := r.st.AllExternalRefRecords(ctx)
-	if err != nil {
-		return nil, err
-	}
-	refs, err := r.withDeclaringCopies(ctx, parseExternalRefs(records, nil))
-	if err != nil {
-		return nil, err
-	}
-	return r.withArgs(ctx, refs)
+	return allExternalRefs(ctx, r.st)
 }
 
 // CapabilityRefs returns every call the index records into the
@@ -239,7 +205,7 @@ func (r *Reader) CapabilityRefs(ctx context.Context) ([]ExternalRef, error) {
 	if err != nil {
 		return nil, err
 	}
-	return r.withArgs(ctx, parseExternalRefs(records, nil))
+	return withArgs(ctx, r.st, parseExternalRefs(records, nil))
 }
 
 // InheritedMapping is what a supertype declared outside the repository
@@ -252,50 +218,7 @@ type InheritedMapping = core.InheritedMapping
 // outside the repository, as the compiler read them. Nil when none was
 // recorded: the libraries were not on the classpath, or nothing inherits.
 func (r *Reader) InheritedMappings(ctx context.Context) (map[string][]InheritedMapping, error) {
-	records, err := r.st.AllInheritedMappingRecords(ctx)
-	if err != nil || len(records) == 0 {
-		return nil, err
-	}
-	out := make(map[string][]InheritedMapping, len(records))
-	for _, e := range records {
-		var list []InheritedMapping
-		if err := json.Unmarshal([]byte(e.Lines), &list); err != nil {
-			return nil, fmt.Errorf("inherited mappings of %s: %w", e.From, err)
-		}
-		out[e.From] = list
-	}
-	return out, nil
-}
-
-// withArgs fills each reference's recorded arguments and receiver.
-func (r *Reader) withArgs(ctx context.Context, refs []ExternalRef) ([]ExternalRef, error) {
-	argRecords, err := r.st.AllCapabilityArgRecords(ctx)
-	if err != nil || len(argRecords) == 0 {
-		return refs, err
-	}
-	type site struct {
-		file, from, key string
-		line, col       int
-	}
-	args := map[site][]string{}
-	for _, x := range parseExternalRefs(argRecords, nil) {
-		if key, values, ok := core.ParseCapabilityArgKey(x.Key); ok {
-			args[site{x.File, x.From, key, x.Line, x.Col}] = values
-		}
-	}
-	for i := range refs {
-		x := &refs[i]
-		values := args[site{x.File, x.From, x.Key, x.Line, x.Col}]
-		if n := len(values); n > 0 {
-			if kind, line, col, ok := core.ParseArgOrigin(values[n-1]); ok && kind == 'r' {
-				x.RecvLine, x.RecvCol, values = line, col, values[:n-1]
-			}
-		}
-		if len(values) > 0 {
-			x.Args = values
-		}
-	}
-	return refs, nil
+	return inheritedMappings(ctx, r.st)
 }
 
 // FileSymbols returns the indexed symbols of the given repository-relative
@@ -373,84 +296,7 @@ type CallEdge struct {
 // this", for a caller that walks the graph; CallSitesInto answers "which
 // call sites are certain".
 func (r *Reader) CallersInto(ctx context.Context, ids []string) ([]CallEdge, error) {
-	// via: a declaration -> the asked targets that override it, directly or
-	// through a chain of overrides.
-	via := map[string][]string{}
-	asked := map[string]bool{}
-	for _, id := range ids {
-		asked[id] = true
-	}
-	ask := append([]string{}, ids...)
-	inAsk := map[string]bool{}
-	for _, id := range ids {
-		inAsk[id] = true
-	}
-	frontier := ids
-	for depth := 0; depth < 4 && len(frontier) > 0; depth++ {
-		over, err := r.st.Overridden(ctx, frontier)
-		if err != nil {
-			return nil, err
-		}
-		var next []string
-		for _, impl := range frontier {
-			targets := via[impl]
-			if asked[impl] {
-				targets = append([]string{impl}, targets...)
-			}
-			for _, decl := range over[impl] {
-				for _, t := range targets {
-					if t != decl && !slices.Contains(via[decl], t) {
-						via[decl] = append(via[decl], t)
-					}
-				}
-				if !inAsk[decl] {
-					inAsk[decl] = true
-					ask = append(ask, decl)
-					next = append(next, decl)
-				}
-			}
-		}
-		frontier = next
-	}
-	edges, err := r.st.CallsInto(ctx, ask)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]CallEdge, 0, len(edges))
-	for _, e := range edges {
-		file, _ := splitSymbolID(e.From)
-		ce := CallEdge{From: e.From, To: e.To, File: file, Source: string(e.Source), Reason: string(e.Reason)}
-		for _, item := range strings.Split(e.Lines, ",") {
-			lineStr, _, _ := strings.Cut(item, ":")
-			if line, _ := strconv.Atoi(lineStr); line > 0 && (len(ce.Lines) == 0 || ce.Lines[len(ce.Lines)-1] != line) {
-				ce.Lines = append(ce.Lines, line)
-			}
-		}
-		if asked[e.To] {
-			out = append(out, ce)
-		}
-		for _, t := range via[e.To] {
-			if t != e.From {
-				o := ce
-				o.To, o.Reason = t, "override"
-				out = append(out, o)
-			}
-		}
-	}
-	sort.Slice(out, func(i, j int) bool {
-		a, b := out[i], out[j]
-		if a.To != b.To {
-			return a.To < b.To
-		}
-		if a.From != b.From {
-			return a.From < b.From
-		}
-		if a.Source != b.Source {
-			return a.Source < b.Source
-		}
-		return a.Reason < b.Reason
-	})
-	return out, nil
+	return callersInto(ctx, r.st, ids)
 }
 
 // FileImports returns, per indexed file, the modules and packages it
@@ -462,27 +308,7 @@ func (r *Reader) FileImports(ctx context.Context) (map[string][]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	out := make(map[string][]string, len(raw))
-	for f, list := range raw {
-		seen := map[string]bool{}
-		var kept []string
-		for _, imp := range list {
-			if _, own := core.ParseJavaPackage(imp); own {
-				continue // the package of the file itself
-			}
-			if strings.HasPrefix(imp, "@") && strings.Contains(imp, ":") && strings.Contains(imp, "=") {
-				// "@go-alias:g=github.com/x/y", "@js-package:Name=pkg"
-				_, path, _ := strings.Cut(imp, "=")
-				imp = path
-			}
-			if imp != "" && !seen[imp] {
-				seen[imp] = true
-				kept = append(kept, imp)
-			}
-		}
-		out[f] = kept
-	}
-	return out, nil
+	return importedPaths(raw), nil
 }
 
 // AllSymbols returns every indexed symbol.

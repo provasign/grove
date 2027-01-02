@@ -810,6 +810,15 @@ func (s *Store) UpsertFile(ctx context.Context, filePath, blobSHA, language stri
 	return tx.Commit()
 }
 
+// FileImports is the import list an index records for the file of symbols.
+func FileImports(symbols []core.SymbolRecord) []string {
+	var list []string
+	if js, err := commonImports(symbols); err == nil {
+		_ = json.Unmarshal([]byte(js), &list)
+	}
+	return list
+}
+
 // InsertSymbols adds symbols the native analyzers declared beside the
 // parsed ones (compiler-declared symbols, see native.Result.Symbols). An
 // existing ID is left as it is: a scoped re-attribution reports the same
@@ -1428,8 +1437,13 @@ func (s *Store) AllSymbols(ctx context.Context) ([]core.SymbolRecord, error) {
 	if err != nil {
 		return nil, err
 	}
-	sort.Slice(symbols, func(i, j int) bool { return symbolStoreLess(&symbols[i], &symbols[j]) })
+	SortSymbols(symbols)
 	return symbols, nil
+}
+
+// SortSymbols puts symbols in the order AllSymbols gives them.
+func SortSymbols(symbols []core.SymbolRecord) {
+	sort.Slice(symbols, func(i, j int) bool { return symbolStoreLess(&symbols[i], &symbols[j]) })
 }
 
 // EdgeCountBySource returns the number of stored edges with the given
