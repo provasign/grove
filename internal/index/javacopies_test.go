@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/provasign/grove/internal/graph"
+	"github.com/provasign/grove/internal/native"
 	"github.com/provasign/grove/internal/parser"
 	"github.com/provasign/grove/internal/store"
 )
@@ -109,6 +110,11 @@ func wantOwnCopy(t *testing.T, links map[string]bool) {
 
 func javaCopiesTree(t *testing.T) (string, func(rel, body string)) {
 	root := t.TempDir()
+	// The modules are read from the build files; Maven itself has nothing to
+	// add here and is started several times for each index (minutes on a slow
+	// machine, and then the Java pass ran out of its time).
+	native.SetUntrusted(root, true)
+	t.Cleanup(func() { native.SetUntrusted(root, false) })
 	write := func(rel, body string) {
 		p := filepath.Join(root, filepath.FromSlash(rel))
 		if body == "" {
